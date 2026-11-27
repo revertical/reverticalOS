@@ -37,7 +37,11 @@ static void calibrate(void)
     u64 t1 = rdtsc();
 
     u64 delta = t1 - t0;
-    if (delta > 100000u)
+    /* A plausible TSC is between 100 MHz and 6 GHz.  If the PIT channel 2
+       output never toggled (some laptops gate it in the EC), the guard loop
+       runs to its limit and delta is enormous; dividing that by 50 would make
+       timer_ms() advance far slower than real time and stall the UI. */
+    if (delta > 100000u && delta < 50ull * 6000000ull)
         tsc_per_ms = delta / 50;
 }
 

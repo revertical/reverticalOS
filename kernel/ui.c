@@ -171,6 +171,24 @@ static u64 last_rtc_ms;
 static u64 last_anim_ms;
 static u64 ui_now;
 
+/* Dirty kinds returned by ui_update(): a pointer move only needs the cursor
+   recomposited, everything else needs the scene repainted. */
+#define UI_DIRTY_NONE   0
+#define UI_DIRTY_SCENE  1
+#define UI_DIRTY_CURSOR 2
+static int cursor_pending;
+static int scene_pending;
+
+/* The pointer is composited separately from the desktop: the pixels it covers
+   are saved before it is drawn and restored when it moves.  A mouse move then
+   costs two tiny copies instead of a full repaint, which is what made the
+   cursor lag on real hardware. */
+#define CURSOR_SAVE_MAX 128
+static u32 cursor_under[CURSOR_SAVE_MAX * CURSOR_SAVE_MAX];
+static int cursor_saved;
+static int cursor_sx, cursor_sy, cursor_sw, cursor_sh;
+static int cursor_composited;
+
 static char clock_text[12] = "10:09 AM";
 static char date_text[16] = "14/11/2026";
 static int clock_hour = -1, clock_minute = -1, clock_day = -1;
@@ -471,6 +489,10 @@ void ui_init(void)
     load_image(&a_wifi, ASSET_WIFI);
     load_image(&a_bars, ASSET_BARS);
     load_image(&a_cursor, ASSET_CURSOR);
+    cursor_composited = a_cursor.pixels &&
+        a_cursor.width <= CURSOR_SAVE_MAX &&
+        a_cursor.height <= CURSOR_SAVE_MAX;
+    cursor_saved = 0;
 
     for (int i = 0; i < APP_COUNT; i++) {
         window_defaults(i);
@@ -3136,9 +3158,59 @@ static void draw_notifications(void)
 /* ------------------------------------------------------------------------- */
 /*  Cursor                                                                    */
 /* ------------------------------------------------------------------------- */
+/* The pointer is drawn here, using the save-under buffer declared with the
+   other frame state above. */
+static int cursor_bounds(int *x, int *y, int *w, int *h)
+{
+    if (!a_cursor.pixels || !a_cursor.width || !a_cursor.height)
+        return 0;
+    int x0 = mouse_x < 0 ? 0 : mouse_x;
+    int y0 = mouse_y < 0 ? 0 : mouse_y;
+    int x1 = mouse_x + (int)a_cursor.width;
+    int y1 = mouse_y + (int)a_cursor.height;
+    if (x1 > (int)gfx.width) x1 = (int)gfx.width;
+    if (y1 > (int)gfx.height) y1 = (int)gfx.height;
+    if (x0 >= x1 || y0 >= y1)
+        return 0;
+    *x = x0;
+    *y = y0;
+    *w = x1 - x0;
+    *h = y1 - y0;
+    return 1;
+}
+
+static void draw_cursor_hide(void)
+{
+    if (!cursor_saved)
+        return;
+    for (int row = 0; row < cursor_sh; row++) {
+        memcpy(gfx.back + (u32)(cursor_sy + row) * gfx.width + (u32)cursor_sx,
+               cursor_under + (u32)row * (u32)cursor_sw,
+               (size_t)cursor_sw * 4);
+    }
+    cursor_saved = 0;
+}
+
 static void draw_cursor(void)
 {
     if (!a_cursor.pixels) return;
+    if (!cursor_composited) {
+        gfx_blit(&a_cursor, mouse_x, mouse_y);
+        return;
+    }
+    int x, y, w, h;
+    if (cursor_bounds(&x, &y, &w, &h)) {
+        for (int row = 0; row < h; row++) {
+            memcpy(cursor_under + (u32)row * (u32)w,
+                   gfx.back + (u32)(y + row) * gfx.width + (u32)x,
+                   (size_t)w * 4);
+        }
+        cursor_sx = x;
+        cursor_sy = y;
+        cursor_sw = w;
+        cursor_sh = h;
+        cursor_saved = 1;
+    }
     gfx_blit(&a_cursor, mouse_x, mouse_y);
 }
 
@@ -4103,11 +4175,20 @@ static int ui_update(void)
     ui_now = timer_ms();
     int dirty = ui_keyboard();
 
+    /* The diagnostics banner counts bytes and packets, so it needs a repaint
+       whenever those change - but only while it is on screen.  Watching the
+       counters unconditionally made every pointer packet mark the whole scene
+       dirty, which defeated cursor compositing and made the desktop crawl
+       whenever the mouse moved. */
     int diag_now = input_diag_visible();
-    if (diag_now != diag_was_visible ||
-        mouse_byte_count() != diag_bytes ||
-        mouse_packet_count() != diag_packets) {
+    if (diag_now != diag_was_visible) {
         diag_was_visible = diag_now;
+        diag_bytes = mouse_byte_count();
+        diag_packets = mouse_packet_count();
+        dirty = 1;
+    } else if (diag_now &&
+               (mouse_byte_count() != diag_bytes ||
+                mouse_packet_count() != diag_packets)) {
         diag_bytes = mouse_byte_count();
         diag_packets = mouse_packet_count();
         dirty = 1;
@@ -4188,7 +4269,7 @@ static int ui_update(void)
     if (moved) {
         last_mx = mouse_x;
         last_my = mouse_y;
-        dirty = 1;
+        cursor_pending = 1;
     }
 
     int old_nav = nav_hover, old_dock = dock_hover;
@@ -4243,7 +4324,13 @@ static int ui_update(void)
     }
     toast_was_active = toasting;
 
-    return dirty;
+    if (dirty)
+        scene_pending = 1;
+    if (scene_pending)
+        return UI_DIRTY_SCENE;
+    if (cursor_pending)
+        return cursor_composited ? UI_DIRTY_CURSOR : UI_DIRTY_SCENE;
+    return UI_DIRTY_NONE;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -4271,6 +4358,10 @@ static void draw_input_diag(void)
 
 void ui_render(void)
 {
+    /* Remove the pointer before repainting so its save-under buffer never
+       outlives the pixels it belongs to. */
+    draw_cursor_hide();
+
     if (screen_mode == SCREEN_LOGIN) {
         draw_login_screen();
         draw_cursor();
@@ -4305,16 +4396,52 @@ void ui_render(void)
 
 void ui_run(void)
 {
-    u64 last_draw = 0;
     for (;;) {
         usb_poll();
         mouse_poll();
         ui_now = timer_ms();
         int dirty = ui_update();
-        if (dirty && (ui_now - last_draw >= 16 || ui_now < last_draw)) {
+
+        if (dirty == UI_DIRTY_SCENE) {
             ui_render();
             gfx_present();
-            last_draw = ui_now;
+            scene_pending = 0;
+            cursor_pending = 0;
+        } else if (dirty == UI_DIRTY_CURSOR) {
+            /* Pointer-only update: restore the pixels under the old cursor,
+               draw the new one, and post just those two small rectangles. */
+            int ox = cursor_sx, oy = cursor_sy;
+            int ow = cursor_sw, oh = cursor_sh;
+            int had_old = cursor_saved;
+
+            gfx_reset_clip();
+            draw_cursor_hide();
+            draw_cursor();
+
+            int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+            if (had_old && ow > 0 && oh > 0) {
+                x0 = ox;
+                y0 = oy;
+                x1 = ox + ow;
+                y1 = oy + oh;
+            }
+            if (cursor_saved && cursor_sw > 0 && cursor_sh > 0) {
+                if (x1 == x0 && y1 == y0) {
+                    x0 = cursor_sx;
+                    y0 = cursor_sy;
+                    x1 = x0 + cursor_sw;
+                    y1 = y0 + cursor_sh;
+                } else {
+                    if (cursor_sx < x0) x0 = cursor_sx;
+                    if (cursor_sy < y0) y0 = cursor_sy;
+                    if (cursor_sx + cursor_sw > x1) x1 = cursor_sx + cursor_sw;
+                    if (cursor_sy + cursor_sh > y1) y1 = cursor_sy + cursor_sh;
+                }
+            }
+            if (x1 > x0 && y1 > y0)
+                gfx_present_rect(x0, y0, x1 - x0, y1 - y0);
+
+            cursor_pending = 0;
         } else {
             __asm__ volatile ("pause");
         }

@@ -13,6 +13,7 @@ static u32 buffer_boot[MAX_W * MAX_H];
 Gfx gfx;
 
 static int clip_x0, clip_y0, clip_x1, clip_y1;
+static int root_x0, root_y0, root_x1, root_y1;
 
 /* ------------------------------------------------------------------------- */
 /*  Low level colour helpers                                                  */
@@ -45,20 +46,43 @@ static inline void plot(int x, int y, u32 color, u32 alpha)
 
 void gfx_set_clip(int x, int y, int w, int h)
 {
-    clip_x0 = imax(0, x);
-    clip_y0 = imax(0, y);
-    clip_x1 = imin((int)gfx.width, x + w);
-    clip_y1 = imin((int)gfx.height, y + h);
+    clip_x0 = imax(root_x0, imax(0, x));
+    clip_y0 = imax(root_y0, imax(0, y));
+    clip_x1 = imin(root_x1, imin((int)gfx.width, x + w));
+    clip_y1 = imin(root_y1, imin((int)gfx.height, y + h));
     if (clip_x1 < clip_x0) clip_x1 = clip_x0;
     if (clip_y1 < clip_y0) clip_y1 = clip_y0;
 }
 
 void gfx_reset_clip(void)
 {
-    clip_x0 = 0;
-    clip_y0 = 0;
-    clip_x1 = (int)gfx.width;
-    clip_y1 = (int)gfx.height;
+    clip_x0 = root_x0;
+    clip_y0 = root_y0;
+    clip_x1 = root_x1;
+    clip_y1 = root_y1;
+}
+
+/* A root clip limits every drawing operation to a rectangle, including code
+   that sets and resets its own (nested) clip.  Partial repaints use it so a
+   small update never touches the rest of the screen. */
+void gfx_set_root_clip(int x, int y, int w, int h)
+{
+    root_x0 = imax(0, x);
+    root_y0 = imax(0, y);
+    root_x1 = imin((int)gfx.width, x + w);
+    root_y1 = imin((int)gfx.height, y + h);
+    if (root_x1 < root_x0) root_x1 = root_x0;
+    if (root_y1 < root_y0) root_y1 = root_y0;
+    gfx_reset_clip();
+}
+
+void gfx_clear_root_clip(void)
+{
+    root_x0 = 0;
+    root_y0 = 0;
+    root_x1 = (int)gfx.width;
+    root_y1 = (int)gfx.height;
+    gfx_reset_clip();
 }
 
 /* ------------------------------------------------------------------------- */
@@ -70,7 +94,7 @@ void gfx_init(const BootInfo *bi)
     gfx.height = bi->height;
     gfx.stride = bi->pitch / 4;
     gfx.fb = (u32 *)(uintptr_t)bi->fb_phys;
-    gfx_reset_clip();
+    gfx_clear_root_clip();
     gfx.back = buffer_back;
     gfx.wallpaper = buffer_wall;
     gfx.bootbg = buffer_boot;
@@ -156,11 +180,80 @@ void gfx_load_backgrounds(void)
     serial_write("gfx: backgrounds ready\r\n");
 }
 
+/* Copy one scanline of pixels to the framebuffer.  The store must be
+   non-temporal for *every* size, not just large frames: the aperture is
+   write-combining, and ordinary stores into a WC buffer can sit there until
+   something else flushes them.  That is what made a cursor update visible
+   only in bursts.  The caller issues one sfence after the whole rectangle. */
+static void copy_row(u32 *dst, const u32 *src, int count)
+{
+    int i = 0;
+
+    /* Align the destination to 8 bytes with ordinary stores. */
+    while (i < count && (((uintptr_t)(dst + i)) & 7u)) {
+        dst[i] = src[i];
+        i++;
+    }
+
+    int remaining = count - i;
+    if (remaining < 8) {
+        for (; i < count; i++)
+            dst[i] = src[i];
+        return;
+    }
+
+    /* Pick up the source at the same offset so both sides stay 8-byte
+       aligned; the framebuffer row and the back buffer row differ only by
+       their strides. */
+    const u64 *s = (const u64 *)(const void *)(src + i);
+    u64 *d = (u64 *)(void *)(dst + i);
+    int words = remaining / 2;
+    int w = 0;
+    for (; w + 4 <= words; w += 4) {
+        u64 v0 = s[w], v1 = s[w + 1], v2 = s[w + 2], v3 = s[w + 3];
+        __asm__ volatile (
+            "movnti %0, 0(%4)\n\t"
+            "movnti %1, 8(%4)\n\t"
+            "movnti %2, 16(%4)\n\t"
+            "movnti %3, 24(%4)"
+            :
+            : "r"(v0), "r"(v1), "r"(v2), "r"(v3), "r"(d + w)
+            : "memory");
+    }
+    for (; w < words; w++) {
+        u64 v = s[w];
+        __asm__ volatile ("movnti %0, %1"
+                          :
+                          : "r"(v), "m"(d[w])
+                          : "memory");
+    }
+    i += words * 2;
+    for (; i < count; i++)
+        dst[i] = src[i];
+}
+
+void gfx_present_rect(int x, int y, int w, int h)
+{
+    int x0 = imax(0, x);
+    int y0 = imax(0, y);
+    int x1 = imin((int)gfx.width, x + w);
+    int y1 = imin((int)gfx.height, y + h);
+    if (x0 >= x1 || y0 >= y1)
+        return;
+
+    for (int yy = y0; yy < y1; yy++)
+        copy_row(gfx.fb + (u32)yy * gfx.stride + (u32)x0,
+                 gfx.back + (u32)yy * gfx.width + (u32)x0,
+                 x1 - x0);
+
+    /* One fence after the update, including small cursor rectangles whose
+       rows are too short to fill a write-combining buffer on their own. */
+    __asm__ volatile ("sfence" ::: "memory");
+}
+
 void gfx_present(void)
 {
-    for (u32 y = 0; y < gfx.height; y++)
-        memcpy(gfx.fb + (u32)y * gfx.stride, gfx.back + (u32)y * gfx.width,
-               gfx.width * 4);
+    gfx_present_rect(0, 0, (int)gfx.width, (int)gfx.height);
 }
 
 void gfx_present_fade(const u32 *from, u8 t)
@@ -186,6 +279,21 @@ void gfx_copy_wallpaper(void)
     memcpy(gfx.back, gfx.wallpaper, gfx.width * gfx.height * 4);
 }
 
+void gfx_copy_wallpaper_rect(int x, int y, int w, int h)
+{
+    int x0 = imax(clip_x0, x);
+    int y0 = imax(clip_y0, y);
+    int x1 = imin(clip_x1, x + w);
+    int y1 = imin(clip_y1, y + h);
+    if (x0 >= x1 || y0 >= y1)
+        return;
+    for (int yy = y0; yy < y1; yy++) {
+        memcpy(gfx.back + (u32)yy * gfx.width + (u32)x0,
+               gfx.wallpaper + (u32)yy * gfx.width + (u32)x0,
+               (size_t)(x1 - x0) * 4);
+    }
+}
+
 void gfx_clear(u32 color)
 {
     for (u32 i = 0; i < gfx.width * gfx.height; i++)
@@ -205,6 +313,24 @@ void gfx_fill_rect(int x, int y, int w, int h, u32 color)
     gfx_fill_rect_a(x, y, w, h, color, 255);
 }
 
+/* Opaque horizontal span.  Filling 8 bytes at a time roughly halves the
+   store count for the large panels, which dominate a full repaint. */
+static void fill_span(u32 *row, int x0, int x1, u32 color)
+{
+    int x = x0;
+    while (x < x1 && (((uintptr_t)(row + x)) & 7u))
+        row[x++] = color;
+
+    u64 pair = ((u64)color << 32) | color;
+    int words = (x1 - x) / 2;
+    u64 *p = (u64 *)(void *)(row + x);
+    for (int w = 0; w < words; w++)
+        p[w] = pair;
+    x += words * 2;
+    while (x < x1)
+        row[x++] = color;
+}
+
 void gfx_fill_rect_a(int x, int y, int w, int h, u32 color, u8 alpha)
 {
     int x0 = imax(x, clip_x0);
@@ -214,10 +340,8 @@ void gfx_fill_rect_a(int x, int y, int w, int h, u32 color, u8 alpha)
     if (x0 >= x1 || y0 >= y1 || alpha == 0) return;
     u32 c = color & 0xFFFFFFu;
     if (alpha == 255) {
-        for (int yy = y0; yy < y1; yy++) {
-            u32 *row = gfx.back + (u32)yy * gfx.width;
-            for (int xx = x0; xx < x1; xx++) row[xx] = c;
-        }
+        for (int yy = y0; yy < y1; yy++)
+            fill_span(gfx.back + (u32)yy * gfx.width, x0, x1, c);
     } else {
         for (int yy = y0; yy < y1; yy++) {
             u32 *row = gfx.back + (u32)yy * gfx.width;
@@ -226,7 +350,18 @@ void gfx_fill_rect_a(int x, int y, int w, int h, u32 color, u8 alpha)
     }
 }
 
-static u8 corner_coverage(int px, int py, int r)
+/* Anti-aliased corner coverage is expensive (16 subsamples with multiplies)
+   and the same handful of radii is used by every panel, button and shadow, so
+   the masks are computed once per radius and reused.  The cache is keyed by
+   radius: a single shared mask would hand a panel the corners of whichever
+   radius happened to be computed last. */
+#define COV_MAX 64
+#define COV_SLOTS 8
+static u8 cov_cache[COV_SLOTS][COV_MAX * COV_MAX];
+static u8 cov_radius[COV_SLOTS];
+static u8 cov_used[COV_SLOTS];
+
+static u8 corner_coverage_compute(int px, int py, int r)
 {
     int inside = 0;
     int rr = r * 4;
@@ -240,6 +375,23 @@ static u8 corner_coverage(int px, int py, int r)
         }
     }
     return (u8)(inside * 255 / 16);
+}
+
+static u8 corner_coverage(int px, int py, int r)
+{
+    if (r <= 0 || r >= COV_MAX)
+        return corner_coverage_compute(px, py, r);
+
+    int slot = r & (COV_SLOTS - 1);
+    if (!cov_used[slot] || cov_radius[slot] != (u8)r) {
+        for (int y = 0; y < r; y++)
+            for (int x = 0; x < r; x++)
+                cov_cache[slot][y * COV_MAX + x] =
+                    corner_coverage_compute(x, y, r);
+        cov_radius[slot] = (u8)r;
+        cov_used[slot] = 1;
+    }
+    return cov_cache[slot][py * COV_MAX + px];
 }
 
 void gfx_fill_round(int x, int y, int w, int h, int radius, u32 color, u8 alpha)
@@ -282,14 +434,64 @@ void gfx_panel(int x, int y, int w, int h, int radius, u32 fill, u8 fill_alpha,
     }
 }
 
+/* A drop shadow is only visible outside the panel that covers its centre.
+   Filling every layer as a full rectangle therefore blends hundreds of
+   thousands of pixels per frame that are immediately overwritten.  For large
+   elements the layers are clipped to the four bands around the panel and the
+   centre tint is composited in one pass, which keeps the same look for a
+   fraction of the work.  Small elements keep the simple path. */
 void gfx_shadow_round(int x, int y, int w, int h, int radius, int spread,
                       u32 color, u8 max_alpha)
 {
     int layers = 5;
+    int bands = w * h > 4096;
+    int sx0 = clip_x0, sy0 = clip_y0, sx1 = clip_x1, sy1 = clip_y1;
+    u8 alphas[5];
+
+    for (int i = layers; i >= 1; i--)
+        alphas[i - 1] = (u8)((u32)max_alpha * (u32)(layers + 1 - i) /
+                             ((u32)layers * 3));
+
+    if (bands) {
+        /* One flat pass reproduces the composited tint of all five layers
+           under the (possibly translucent) panel. */
+        u32 keep = 255;
+        for (int i = 0; i < layers; i++)
+            keep = keep * (u32)(255 - alphas[i]) / 255u;
+        u8 centre = (u8)(255u - keep);
+        if (centre)
+            gfx_fill_round(x, y, w, h, radius, color, centre);
+    }
+
     for (int i = layers; i >= 1; i--) {
         int e = spread * i / layers;
-        u8 a = (u8)((u32)max_alpha * (u32)(layers + 1 - i) / ((u32)layers * 3));
-        gfx_fill_round(x - e, y - e + 4, w + e * 2, h + e * 2, radius + e, color, a);
+        int rx = x - e;
+        int ry = y - e + 4;
+        int rw = w + e * 2;
+        int rh = h + e * 2;
+        int rr = radius + e;
+        u8 a = alphas[i - 1];
+
+        if (!bands) {
+            gfx_fill_round(rx, ry, rw, rh, rr, color, a);
+            continue;
+        }
+
+        /* Above the panel, below it, then the two side bands. */
+        gfx_set_clip(rx, ry, rw, y - ry);
+        gfx_fill_round(rx, ry, rw, rh, rr, color, a);
+
+        gfx_set_clip(rx, y + h, rw, ry + rh - (y + h));
+        gfx_fill_round(rx, ry, rw, rh, rr, color, a);
+
+        gfx_set_clip(rx, y, x - rx, h);
+        gfx_fill_round(rx, ry, rw, rh, rr, color, a);
+
+        gfx_set_clip(x + w, y, rx + rw - (x + w), h);
+        gfx_fill_round(rx, ry, rw, rh, rr, color, a);
+
+        clip_x0 = sx0; clip_y0 = sy0;
+        clip_x1 = sx1; clip_y1 = sy1;
     }
 }
 
@@ -436,6 +638,7 @@ typedef struct {
     const FontDef *def;
     RvImage atlas;
     int loaded;
+    u16 index[256];     /* codepoint -> glyph index, 0xFFFF when absent */
 } FontCache;
 
 static FontCache fonts[8];
@@ -453,6 +656,15 @@ static FontCache *font_cache(const FontDef *def)
         serial_write("gfx: missing font atlas\r\n");
         for (;;) __asm__ volatile ("cli; hlt");
     }
+    /* Text is ASCII, so a flat table removes the linear glyph scan that used
+       to run for every character of every label on every frame. */
+    for (int c = 0; c < 256; c++)
+        fc->index[c] = 0xFFFF;
+    for (u16 i = 0; i < def->count; i++) {
+        u16 cp = def->glyphs[i].cp;
+        if (cp < 256 && fc->index[cp] == 0xFFFF)
+            fc->index[cp] = i;
+    }
     return fc;
 }
 
@@ -464,8 +676,13 @@ void gfx_fonts_init(void)
     font_cache(&g_font_title19);
 }
 
-static const GlyphMetric *find_glyph(const FontDef *font, u16 cp)
+static const GlyphMetric *glyph_lookup(const FontDef *font, FontCache *fc,
+                                       u16 cp)
 {
+    if (fc && cp < 256) {
+        u16 i = fc->index[cp];
+        return i == 0xFFFF ? 0 : &font->glyphs[i];
+    }
     for (u16 i = 0; i < font->count; i++) {
         if (font->glyphs[i].cp == cp)
             return &font->glyphs[i];
@@ -475,9 +692,10 @@ static const GlyphMetric *find_glyph(const FontDef *font, u16 cp)
 
 int gfx_text_width(const FontDef *font, const char *text, int tracking)
 {
+    FontCache *fc = font_cache(font);
     int w = 0;
     for (const char *p = text; *p; p++) {
-        const GlyphMetric *g = find_glyph(font, (u8)*p);
+        const GlyphMetric *g = glyph_lookup(font, fc, (u8)*p);
         if (!g) continue;
         w += g->adv + tracking;
     }
@@ -495,7 +713,7 @@ int gfx_text(const FontDef *font, int x, int baseline, const char *text,
     u32 c = color & 0xFFFFFFu;
 
     for (const char *p = text; *p; p++) {
-        const GlyphMetric *g = find_glyph(font, (u8)*p);
+        const GlyphMetric *g = glyph_lookup(font, fc, (u8)*p);
         if (!g) continue;
         if (g->w && g->h) {
             int gx = pen + g->ox;
@@ -510,6 +728,12 @@ int gfx_text(const FontDef *font, int x, int baseline, const char *text,
                 for (int xx = x0; xx < x1; xx++) {
                     u32 cov = (srow[g->x + (xx - gx)] >> 16) & 0xFFu;
                     if (!cov) continue;
+                    /* Glyph interiors are fully covered; skipping the blend
+                       there keeps most of the text pixels single-store. */
+                    if (cov == 255 && alpha == 255) {
+                        drow[xx] = c;
+                        continue;
+                    }
                     u32 a = cov * alpha / 255;
                     put_pixel(&drow[xx], c, a);
                 }

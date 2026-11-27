@@ -537,6 +537,36 @@ when the interface advertises it; otherwise the parsed descriptor is used.
 `usb_poll()` runs from the UI loop, so hot-plugging a root-port device is picked
 up at runtime.
 
+## Rendering and performance
+
+The desktop is drawn in software into a back buffer and posted to the
+framebuffer as one frame (the renderer is in `kernel/gfx.c`, the compositor in
+`kernel/ui.c`). The work is arranged so that ordinary pointer movement never
+repaints the desktop:
+
+- **The pointer is composited separately.** The pixels under the cursor are
+  saved before it is drawn and restored when it moves, so a mouse move posts
+  only the union of the old and new cursor rectangles instead of a full frame.
+  Scene repaints still happen for hover changes, clicks, dragging and
+  animations.
+- **Framebuffer writes use non-temporal stores** (`movnti`) for every
+  rectangle, with a single `sfence` after each update. Posting to the graphics
+  aperture is the slowest step on real hardware, and small ordinary stores can
+  sit in a write-combining buffer until something else flushes them, which is
+  what makes a cursor appear to jump only after enough pixels accumulate.
+  `gfx_present_rect()` posts just a sub-rectangle.
+- **Small drawing primitives are cached.** Per-radius rounded-corner coverage
+  masks are computed once instead of 16 subsamples per pixel per panel, glyphs
+  are looked up through a per-font table instead of a linear scan, and
+  fully-covered text pixels take a single store instead of a blend.
+- **Shadows only shade their outline.** Drop shadows are clipped to the bands
+  around the panel they belong to, with the tint underneath the panel composited
+  in one pass instead of five, so a large window no longer blends five full
+  rectangles every frame.
+- Opaque spans are filled 8 bytes at a time. The UI loop renders as soon as
+  something changes and otherwise just polls input, so pointer updates are not
+  held back by a frame-rate timer.
+
 ## Storage: ATA, AHCI and NVMe
 
 `kernel/blk.c` is the single block layer used by `disk.c`, `rvfs.c` and the

@@ -23,10 +23,14 @@ void gfx_fonts_init(void);
 
 void gfx_set_clip(int x, int y, int w, int h);
 void gfx_reset_clip(void);
+void gfx_set_root_clip(int x, int y, int w, int h);
+void gfx_clear_root_clip(void);
 void gfx_present(void);
+void gfx_present_rect(int x, int y, int w, int h);
 void gfx_present_fade(const u32 *from, u8 t);
 void gfx_reload_wallpaper(void);
 void gfx_copy_wallpaper(void);
+void gfx_copy_wallpaper_rect(int x, int y, int w, int h);
 void gfx_clear(u32 color);
 
 void gfx_pixel(int x, int y, u32 color, u8 alpha);
