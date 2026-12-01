@@ -126,8 +126,16 @@ int net_ready(void) { return if_count > 0; }
 int net_link_up(void)
 {
     for (int i = 0; i < if_count; i++)
-        if (ifs[i]->up) return 1;
+        if (ifs[i]->up && ifs[i]->link) return 1;
     return 0;
+}
+
+const char *net_link_text(void)
+{
+    NetIf *eth = net_wired();
+    if (eth && eth->link) return "Link up";
+    if (eth) return "No carrier";
+    return "No adapter";
 }
 
 static int mac_equal(const u8 *a, const u8 *b)
@@ -487,6 +495,70 @@ int net_dhcp(NetIf *ifp, u32 timeout_ms)
     serial_write(net_ip_text(ifp->dns));
     serial_write("\r\n");
     return 0;
+}
+
+/* ---- Background link maintenance ----------------------------------------- */
+/* At boot the stack spends up to 1.6 s waiting for a lease.  A virtual NIC
+   with no network wired up yet, or one whose carrier comes up a moment after
+   the driver loads, misses that window and would otherwise report "Ethernet
+   down" until the next reboot.  The state machine below keeps retrying from
+   the desktop loop without ever blocking the pointer: one DISCOVER/REQUEST
+   per timer expiry, replies handled by net_poll(). */
+static u64 dhcp_next_ms;
+static u32 dhcp_stage;               /* 0 idle, 1 DISCOVER, 2 REQUEST */
+
+static void dhcp_service(NetIf *ifp, u64 now)
+{
+    u8 msg[300];
+
+    if (!ifp->link || ifp->ip) {
+        dhcp_stage = 0;
+        return;
+    }
+    if (now < dhcp_next_ms)
+        return;
+
+    if (dhcp_stage == 0) {
+        dhcp_xid = (u32)(now * 2654435761u) ^ 0x52564F53u;
+        dhcp_got_offer = 0;
+        dhcp_got_ack = 0;
+        dhcp_server_ip = 0;
+        dhcp_mask = dhcp_router = dhcp_dns = 0;
+        dhcp_offer_ip = 0;
+        dhcp_stage = 1;
+        dhcp_next_ms = now + 1200;
+        udp_send(ifp, 0, 0xFFFFFFFFu, 68, 67, msg,
+                 dhcp_build(ifp, 1, 0, msg));
+        serial_write("net: dhcp discover on ");
+        serial_write(ifp->name);
+        serial_write("\r\n");
+        return;
+    }
+    if (dhcp_stage == 1) {
+        dhcp_next_ms = now + 1500;
+        if (dhcp_got_offer) {
+            dhcp_stage = 2;
+            udp_send(ifp, 0, 0xFFFFFFFFu, 68, 67, msg,
+                     dhcp_build(ifp, 3, dhcp_offer_ip, msg));
+        } else {
+            udp_send(ifp, 0, 0xFFFFFFFFu, 68, 67, msg,
+                     dhcp_build(ifp, 1, 0, msg));
+        }
+        return;
+    }
+
+    if (ifp->dhcp_done) {
+        dhcp_stage = 0;
+        serial_write("net: dhcp lease ");
+        serial_write(net_ip_text(ifp->ip));
+        serial_write(" on ");
+        serial_write(ifp->name);
+        serial_write("\r\n");
+        return;
+    }
+    dhcp_next_ms = now + 2000;
+    udp_send(ifp, 0, 0xFFFFFFFFu, 68, 67, msg,
+             dhcp_build(ifp, 3, dhcp_offer_ip, msg));
 }
 
 /* ---- DNS ----------------------------------------------------------------- */
@@ -906,6 +978,19 @@ void net_poll(void)
     wifi_poll();
 }
 
+/* Called once per desktop frame: drains the receive rings and, when the
+   ethernet carrier is up but the interface still has no address, advances the
+   non-blocking DHCP state machine.  Never waits for the network. */
+int net_service(void)
+{
+    net_poll();
+
+    NetIf *eth = net_wired();
+    if (eth)
+        dhcp_service(eth, timer_ms());
+    return 0;
+}
+
 /* ------------------------------------------------------------------------- */
 /*  HTTP client                                                               */
 /* ------------------------------------------------------------------------- */
@@ -946,13 +1031,92 @@ static void tcp_close(TcpConn *c)
     c->used = 0;
 }
 
-static int http_strip(char *buf, int len, int *status_out)
+static char lc(char c)
+{
+    return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+}
+
+static int ci_prefix(const char *s, const char *prefix)
+{
+    while (*prefix)
+        if (lc(*s++) != lc(*prefix++))
+            return 0;
+    return 1;
+}
+
+static int ci_contains(const char *hay, const char *needle)
+{
+    for (; *hay; hay++)
+        if (ci_prefix(hay, needle))
+            return 1;
+    return 0;
+}
+
+/* Case-insensitive search for a header line inside the response head. */
+static int http_find_header(const char *buf, int hlen, const char *name,
+                            char *val, int vlen)
+{
+    int nlen = (int)strlen(name);
+    int i = 0;
+    while (i + nlen + 1 < hlen) {
+        if ((i == 0 || buf[i - 1] == '\n') && ci_prefix(buf + i, name)) {
+            int k = i + nlen;
+            while (k < hlen && (buf[k] == ' ' || buf[k] == '\t')) k++;
+            int o = 0;
+            while (k < hlen && buf[k] != '\r' && buf[k] != '\n' &&
+                   o < vlen - 1)
+                val[o++] = buf[k++];
+            val[o] = 0;
+            return 1;
+        }
+        i++;
+    }
+    return 0;
+}
+
+static int hex_digit(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* Transfer-Encoding: chunked bodies are decoded in place. */
+static int http_dechunk(char *buf, int len)
+{
+    int rd = 0, wr = 0;
+    while (rd < len) {
+        int size = 0, digits = 0;
+        for (;;) {
+            int d = hex_digit(buf[rd]);
+            if (d < 0) break;
+            size = size * 16 + d;
+            digits++;
+            if (++rd >= len) break;
+        }
+        if (!digits) break;
+        while (rd < len && buf[rd] != '\n') rd++;
+        if (rd < len) rd++;
+        if (size <= 0) break;
+        if (rd + size > len) size = len - rd;
+        for (int i = 0; i < size; i++) buf[wr++] = buf[rd++];
+        if (rd < len && buf[rd] == '\r') rd++;
+        if (rd < len && buf[rd] == '\n') rd++;
+    }
+    buf[wr] = 0;
+    return wr;
+}
+
+/* Split the response: parse the status code, drop the head, de-chunk and
+   honour Content-Length.  Returns the body length or -1. */
+static int http_split(char *buf, int len, int *status_out)
 {
     int i;
     *status_out = 0;
     if (len > 12 && memcmp(buf, "HTTP/", 5) == 0) {
         int code = 0;
-        for (int k = 9; k < len && buf[k] >= '0' && buf[k] <= '9'; k++)
+        for (int k = 9; k < len && k < 13 && buf[k] >= '0' && buf[k] <= '9'; k++)
             code = code * 10 + (buf[k] - '0');
         *status_out = code;
     }
@@ -961,8 +1125,26 @@ static int http_strip(char *buf, int len, int *status_out)
             buf[i + 2] == '\r' && buf[i + 3] == '\n') {
             int start = i + 4;
             int n = len - start;
+            char te[32];
+            char cl[24];
+            int chunked = http_find_header(buf, i, "Transfer-Encoding",
+                                           te, sizeof(te)) &&
+                          ci_contains(te, "chunked");
+            int want = -1;
+            if (!chunked && http_find_header(buf, i, "Content-Length",
+                                             cl, sizeof(cl))) {
+                want = 0;
+                for (const char *q = cl; *q >= '0' && *q <= '9'; q++)
+                    want = want * 10 + (*q - '0');
+            }
             memmove(buf, buf + start, (size_t)n);
             buf[n] = 0;
+            if (chunked)
+                return http_dechunk(buf, n);
+            if (want >= 0 && want < n) {
+                buf[want] = 0;
+                return want;
+            }
             return n;
         }
     }
@@ -970,31 +1152,72 @@ static int http_strip(char *buf, int len, int *status_out)
     return 0;
 }
 
-int net_http_get(NetIf *ifp, u32 host, const char *hostname,
-                 const char *path, char *out, int max, int timeout_ms)
+/* Append text to a bounded buffer; returns the new length. */
+static int buf_put(char *dst, int n, int max, const char *src)
 {
-    TcpConn *c = tcp_connect(ifp, host, 80, timeout_ms);
+    while (*src && n < max - 1)
+        dst[n++] = *src++;
+    dst[n] = 0;
+    return n;
+}
+
+static int buf_put_u32(char *dst, int n, int max, u32 v)
+{
+    char tmp[12];
+    int k = 0;
+    if (!v) tmp[k++] = '0';
+    while (v) { tmp[k++] = (char)('0' + v % 10u); v /= 10u; }
+    while (k--) {
+        if (n >= max - 1) break;
+        dst[n++] = tmp[k];
+    }
+    dst[n] = 0;
+    return n;
+}
+
+/* Send one HTTP/1.1 request and read the whole response, keeping the
+   connection open for exactly one request (Connection: close).  ``req->out``
+   receives the body; ``*status`` receives the numeric status code. */
+int net_http_request(NetIf *ifp, u32 host, u16 port,
+                     const HttpRequest *req, int *status)
+{
+    TcpConn *c = tcp_connect(ifp, host, port, req->timeout_ms);
     if (!c) return -1;
 
-    char request[256];
+    char head[768];
     int n = 0;
-    const char *a = "GET ";
-    while (*a && n < 250) request[n++] = *a++;
-    const char *p = path;
-    while (*p && n < 250) request[n++] = *p++;
-    a = " HTTP/1.0\r\nHost: ";
-    while (*a && n < 250) request[n++] = *a++;
-    p = hostname;
-    while (*p && n < 250) request[n++] = *p++;
-    a = "\r\nUser-Agent: ReverticalOS/1.0\r\nAccept: */*\r\n"
-        "Connection: close\r\n\r\n";
-    while (*a && n < 255) request[n++] = *a++;
+    n = buf_put(head, n, (int)sizeof(head),
+                req->method ? req->method : "GET");
+    n = buf_put(head, n, (int)sizeof(head), " ");
+    n = buf_put(head, n, (int)sizeof(head), req->path && req->path[0]
+                                                  ? req->path : "/");
+    n = buf_put(head, n, (int)sizeof(head), " HTTP/1.1\r\nHost: ");
+    n = buf_put(head, n, (int)sizeof(head), req->host ? req->host : "");
+    if (port != 80) {
+        n = buf_put(head, n, (int)sizeof(head), ":");
+        n = buf_put_u32(head, n, (int)sizeof(head), port);
+    }
+    n = buf_put(head, n, (int)sizeof(head),
+                "\r\nUser-Agent: ReverticalOS/1.1\r\nAccept: */*\r\n"
+                "Connection: close\r\n");
+    if (req->body && req->body_len) {
+        n = buf_put(head, n, (int)sizeof(head), "Content-Length: ");
+        n = buf_put_u32(head, n, (int)sizeof(head), req->body_len);
+        n = buf_put(head, n, (int)sizeof(head), "\r\n");
+    }
+    if (req->headers)
+        n = buf_put(head, n, (int)sizeof(head), req->headers);
+    n = buf_put(head, n, (int)sizeof(head), "\r\n");
 
-    tcp_send_data(c, request, (u32)n);
+    tcp_send_data(c, head, (u32)n);
+    if (req->body && req->body_len)
+        tcp_send_data(c, req->body, req->body_len);
 
+    char *out = req->out;
+    int max = req->max;
     int got = 0;
     u64 start = timer_ms();
-    while (timer_ms() - start < (u64)timeout_ms) {
+    while (timer_ms() - start < (u64)req->timeout_ms) {
         net_poll();
         int fresh = c->rxlen - got;
         if (fresh > 0) {
@@ -1011,12 +1234,37 @@ int net_http_get(NetIf *ifp, u32 host, const char *hostname,
     }
 
     tcp_close(c);
+    if (got <= 0 || !out) {
+        if (out && max > 0) out[0] = 0;
+        if (status) *status = 0;
+        return -1;
+    }
     out[got] = 0;
-    if (got == 0) return -1;
+
+    int code = 0;
+    int body = http_split(out, got, &code);
+    if (status) *status = code;
+    if (code == 0) return -2;
+    return body;
+}
+
+int net_http_get(NetIf *ifp, u32 host, const char *hostname,
+                 const char *path, char *out, int max, int timeout_ms)
+{
+    HttpRequest req;
+    req.method = "GET";
+    req.host = hostname;
+    req.path = path;
+    req.headers = 0;
+    req.body = 0;
+    req.body_len = 0;
+    req.out = out;
+    req.max = max;
+    req.timeout_ms = timeout_ms;
 
     int status = 0;
-    int body = http_strip(out, got, &status);
-    if (status == 0) return -2;
+    int body = net_http_request(ifp, host, 80, &req, &status);
+    if (body < 0) return body;
     if (status != 200)
         return -status;              /* -3xx/-4xx/-5xx: HTTP error */
     return body;
@@ -1039,54 +1287,66 @@ static int host_is_local(const char *host)
     return 1;
 }
 
-int net_http_url(const char *url, char *out, int max, char *err, int errlen,
-                 int timeout_ms)
+static void set_err(char *err, int errlen, const char *msg)
 {
-    if (errlen > 0) err[0] = 0;
+    if (!err || errlen <= 0) return;
+    int i = 0;
+    while (msg[i] && i < errlen - 1) { err[i] = msg[i]; i++; }
+    err[i] = 0;
+}
 
+/* Split http://host[:port]/path into its three fields. */
+static int http_parse_url(const char *url, char *host, int hostlen,
+                          char *path, int pathlen, int *port)
+{
     const char *p = url;
-    if (p[0] == 'h' && p[1] == 't' && p[2] == 't' && p[3] == 'p' &&
-        p[4] == ':' && p[5] == '/' && p[6] == '/')
-        p += 7;
-    else {
-        const char *e = "Only http:// URLs are supported";
-        int i = 0;
-        while (e[i] && i < errlen - 1) { err[i] = e[i]; i++; }
-        if (errlen) err[i] = 0;
+    if (!(p[0] == 'h' && p[1] == 't' && p[2] == 't' && p[3] == 'p' &&
+          p[4] == ':' && p[5] == '/' && p[6] == '/'))
         return -1;
-    }
+    p += 7;
 
-    char host[64];
-    char path[96];
     int hn = 0;
-    while (*p && *p != '/' && *p != ':' && hn < 60) host[hn++] = *p++;
+    while (*p && *p != '/' && *p != ':' && hn < hostlen - 1)
+        host[hn++] = *p++;
     host[hn] = 0;
-    if (!hn) {
-        const char *e = "Missing host name";
-        int i = 0;
-        while (e[i] && i < errlen - 1) { err[i] = e[i]; i++; }
-        if (errlen) err[i] = 0;
-        return -1;
-    }
-    int port = 80;
+    if (!hn) return -1;
+
+    *port = 80;
     if (*p == ':') {
         p++;
-        port = 0;
-        while (*p >= '0' && *p <= '9') { port = port * 10 + (*p - '0'); p++; }
+        *port = 0;
+        while (*p >= '0' && *p <= '9') { *port = *port * 10 + (*p - '0'); p++; }
     }
     int pn = 0;
-    if (*p != '/') path[pn++] = '/';
-    while (*p && pn < 90) path[pn++] = *p++;
+    if (*p != '/' && pn < pathlen - 1) path[pn++] = '/';
+    while (*p && pn < pathlen - 1) path[pn++] = *p++;
     path[pn] = 0;
+    return 0;
+}
 
+/* Resolve the URL to an interface and address, honouring the local .local
+   namespace served by the simulated wireless AP. */
+static int http_resolve_url(const char *url, const HttpRequest *req,
+                            NetIf **ifp_out, u32 *ip_out, int *port_out,
+                            char *host, int hostlen, char *path, int pathlen,
+                            char *err, int errlen)
+{
+    if (http_parse_url(url, host, hostlen, path, pathlen, port_out) < 0) {
+        const char *u = url;
+        if (u[0] == 'h' && (u[4] == 's'))
+            set_err(err, errlen, "HTTPS needs the TLS stack, which is not "
+                                 "built in yet");
+        else
+            set_err(err, errlen, "Only http:// URLs are supported");
+        return -1;
+    }
+
+    int timeout_ms = req->timeout_ms > 0 ? req->timeout_ms : 4000;
     NetIf *ifp = 0;
     u32 ip = 0;
     if (host_is_local(host)) {
         if (!net_wifi() || !net_wifi()->up) {
-            const char *e = "Connect to Wi-Fi in Settings first";
-            int i = 0;
-            while (e[i] && i < errlen - 1) { err[i] = e[i]; i++; }
-            if (errlen) err[i] = 0;
+            set_err(err, errlen, "Connect to Wi-Fi in Settings first");
             return -1;
         }
         ifp = net_wifi();
@@ -1095,38 +1355,112 @@ int net_http_url(const char *url, char *out, int max, char *err, int errlen,
         ifp = net_wired();
         if (!ifp || !ifp->up) ifp = net_wifi();
         if (!ifp || !ifp->up) {
-            const char *e = "No network link";
-            int i = 0;
-            while (e[i] && i < errlen - 1) { err[i] = e[i]; i++; }
-            if (errlen) err[i] = 0;
+            set_err(err, errlen, "No network link");
+            return -1;
+        }
+        if (!ifp->ip) {
+            set_err(err, errlen, "Waiting for a DHCP lease");
             return -1;
         }
         ip = net_resolve(ifp, host, timeout_ms);
     }
     if (!ip) {
-        const char *e = "DNS lookup failed";
-        int i = 0;
-        while (e[i] && i < errlen - 1) { err[i] = e[i]; i++; }
-        if (errlen) err[i] = 0;
+        set_err(err, errlen, "DNS lookup failed");
         return -1;
     }
-    if (port != 80) {
-        const char *e = "Only port 80 is supported";
-        int i = 0;
-        while (e[i] && i < errlen - 1) { err[i] = e[i]; i++; }
-        if (errlen) err[i] = 0;
-        return -1;
-    }
+    *ifp_out = ifp;
+    *ip_out = ip;
+    return 0;
+}
 
-    int rc = net_http_get(ifp, ip, host, path, out, max, timeout_ms);
-    if (rc < 0 && rc > -300 && errlen > 0) {
+int net_http_url(const char *url, char *out, int max, char *err, int errlen,
+                 int timeout_ms)
+{
+    if (errlen > 0) err[0] = 0;
+    char host[64], path[96];
+    int port = 80;
+    NetIf *ifp = 0;
+    u32 ip = 0;
+
+    HttpRequest req;
+    req.method = "GET";
+    req.host = host;
+    req.path = path;
+    req.headers = 0;
+    req.body = 0;
+    req.body_len = 0;
+    req.out = out;
+    req.max = max;
+    req.timeout_ms = timeout_ms;
+
+    if (http_resolve_url(url, &req, &ifp, &ip, &port, host, sizeof(host),
+                         path, sizeof(path), err, errlen) < 0)
+        return -1;
+
+    int status = 0;
+    int rc = net_http_request(ifp, ip, (u16)port, &req, &status);
+    if (rc < 0 && rc != -3 && errlen > 0) {
         const char *e = rc == -1 ? "Connection failed or timed out"
                                  : "Malformed HTTP response";
-        int i = 0;
-        while (e[i] && i < errlen - 1) { err[i] = e[i]; i++; }
-        err[i] = 0;
+        set_err(err, errlen, e);
     }
-    return rc;
+    if (rc >= 0 && status >= 300 && errlen > 0)
+        set_err(err, errlen, "HTTP error status");
+    return rc >= 0 && status >= 300 ? -status : rc;
+}
+
+/* Send an arbitrary method/body to an http:// URL.  Used by the AI app to
+   POST JSON and by anything else that needs more than a GET. */
+int net_http_url_ex(const char *url, const HttpRequest *req,
+                    char *err, int errlen)
+{
+    if (errlen > 0) err[0] = 0;
+    char host[64], path[96];
+    int port = 80;
+    NetIf *ifp = 0;
+    u32 ip = 0;
+
+    HttpRequest local = *req;
+    if (http_resolve_url(url, &local, &ifp, &ip, &port, host, sizeof(host),
+                         path, sizeof(path), err, errlen) < 0)
+        return -1;
+
+    local.host = host;
+    local.path = path;
+
+    int status = 0;
+    int rc = net_http_request(ifp, ip, (u16)port, &local, &status);
+    if (rc < 0 && errlen > 0) {
+        const char *e = rc == -1 ? "Connection failed or timed out"
+                                 : "Malformed HTTP response";
+        set_err(err, errlen, e);
+    }
+    return rc >= 0 && status >= 300 ? -status : rc;
+}
+
+int net_http_post(const char *url, const char *content_type,
+                  const char *body, char *out, int max,
+                  char *err, int errlen, int timeout_ms)
+{
+    char hdr[192];
+    int n = 0;
+    n = buf_put(hdr, n, (int)sizeof(hdr), "Content-Type: ");
+    n = buf_put(hdr, n, (int)sizeof(hdr),
+                content_type && content_type[0]
+                    ? content_type : "application/json");
+    n = buf_put(hdr, n, (int)sizeof(hdr), "\r\nAccept: application/json\r\n");
+
+    HttpRequest req;
+    req.method = "POST";
+    req.host = 0;
+    req.path = 0;
+    req.headers = hdr;
+    req.body = (const u8 *)body;
+    req.body_len = (u32)strlen(body ? body : "");
+    req.out = out;
+    req.max = max;
+    req.timeout_ms = timeout_ms;
+    return net_http_url_ex(url, &req, err, errlen);
 }
 
 const char *net_status_line(void)
@@ -1168,8 +1502,15 @@ void net_init(void)
 
     if (e1000_init() == 0) {
         NetIf *eth = net_wired();
-        if (eth && net_dhcp(eth, 1600) != 0)
-            serial_write("net: DHCP failed on eth0\r\n");
+        if (eth && !eth->link) {
+            /* Carrier is not up yet (some virtual switches take a moment).
+               The desktop loop retries once it is. */
+            serial_write("net: eth0 has no carrier yet\r\n");
+        } else if (eth && net_dhcp(eth, 1600) != 0) {
+            serial_write("net: no DHCP reply yet, retrying in background\r\n");
+        }
+        dhcp_stage = 0;
+        dhcp_next_ms = timer_ms() + 1500;
     } else {
         serial_write("net: no e1000 adapter found\r\n");
     }

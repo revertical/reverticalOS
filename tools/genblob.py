@@ -68,11 +68,16 @@ def main() -> int:
             raise SystemExit(f"bad --file {spec!r}, expected NAME=PATH")
         name, path = spec.split("=", 1)
         data = Path(path).read_bytes()
-        if name.endswith(".lib"):
+        if "/" in name:
+            # NAME may carry a directory, e.g. Testsuite/panic.rvx.
+            dest = "/" + name.strip("/")
+            sym = "rv_file_" + ident(name)
+        elif name.endswith(".lib"):
             dest = "/System/Libs/" + name
+            sym = "rv_file_" + ident(name)
         else:
             dest = "/System/Apps/" + name
-        sym = "rv_file_" + ident(name)
+            sym = "rv_file_" + ident(name)
         parts.append(c_array(sym, data))
         parts.append("\n\n")
         entries.append((dest, sym, len(data)))

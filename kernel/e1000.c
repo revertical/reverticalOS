@@ -56,6 +56,42 @@
 #define RX_COUNT 16
 #define RX_SIZE  2048
 
+/* Every Intel integrated/pro/desktop gigabit controller the legacy descriptor
+   rings drive correctly.  Laptop parts (I218-LM in the Latitude E7250, I219-V
+   in newer machines) are included; without them a real laptop reports
+   "Ethernet down" even though the adapter is right there on the bus. */
+static const u16 e1000_ids[] = {
+    0x1000, 0x1001, 0x1004, 0x1008, 0x1009, 0x100C, 0x100D, 0x100E,
+    0x100F, 0x1010, 0x1011, 0x1012, 0x1013, 0x1015, 0x1016, 0x1017,
+    0x1018, 0x1019, 0x101A, 0x101D, 0x1026, 0x1027, 0x1028, 0x105E,
+    0x105F, 0x1060, 0x1075, 0x1076, 0x1077, 0x1078, 0x1079, 0x107A,
+    0x107B, 0x107C, 0x108A, 0x1096, 0x1098, 0x10B5, 0x10B9, 0x10BA,
+    0x10BB, 0x10BC, 0x10BD, 0x10BF, 0x10C0, 0x10C2, 0x10C3, 0x10C4,
+    0x10C5, 0x10C9, 0x10CA, 0x10CB, 0x10CC, 0x10CD, 0x10CE, 0x10D0,
+    0x10D1, 0x10D3, 0x10D5, 0x10D6, 0x10D9, 0x10DA, 0x10DB, 0x10DC,
+    0x10DE, 0x10DF, 0x10E1, 0x10E4, 0x10E5, 0x10E6, 0x10E7, 0x10E8,
+    0x10EA, 0x10EB, 0x10EF, 0x10F6, 0x150A, 0x150C, 0x150D, 0x1510,
+    0x1511, 0x1512, 0x1516, 0x1521, 0x1522, 0x1523, 0x1524, 0x1525,
+    0x1526, 0x1527, 0x1533, 0x1534, 0x1535, 0x1536, 0x1537, 0x1538,
+    0x1539, 0x153A, 0x153B, 0x1559, 0x155A, 0x155C, 0x1560, 0x1561,
+    0x1562, 0x1563, 0x1564, 0x1565, 0x1566, 0x1567, 0x1568, 0x1569,
+    0x156A, 0x156B, 0x156C, 0x156D, 0x156E, 0x156F, 0x1570, 0x1571,
+    0x1572, 0x1573, 0x15A0, 0x15A1, 0x15A2, 0x15A3, 0x15A4, 0x15A5,
+    0x15B7, 0x15B8, 0x15B9, 0x15BB, 0x15BC, 0x15BD, 0x15BE, 0x15C2,
+    0x15C3, 0x15C4, 0x15C5, 0x15C6, 0x15C7, 0x15C8, 0x15D6, 0x15D7,
+    0x15D8, 0x15E3, 0x15E4, 0x15E5, 0x15F4, 0x15F5, 0x15F6, 0x15F9,
+    0x15FA, 0x15FB, 0x0D4E, 0x0D4F, 0x0D50, 0x0D53, 0x0D55, 0x0D5A,
+    0x0D5B,
+};
+
+static int e1000_supported(u16 id)
+{
+    for (unsigned i = 0; i < sizeof(e1000_ids) / sizeof(e1000_ids[0]); i++)
+        if (e1000_ids[i] == id)
+            return 1;
+    return 0;
+}
+
 typedef struct {
     u64 addr;
     u16 len;
@@ -77,6 +113,8 @@ static u8 tx_buf[TX_COUNT][RX_SIZE] __attribute__((aligned(16)));
 static u8 rx_buf[RX_COUNT][RX_SIZE] __attribute__((aligned(16)));
 
 static NetIf eth;
+static u64 link_check_ms;
+static u8 last_link;
 
 static inline void reg_write(u32 reg, u32 value)
 {
@@ -136,10 +174,33 @@ static int e1000_send(NetIf *ifp, const void *frame, u32 len)
     return -1;
 }
 
+/* Read the carrier state straight from the device status register.  Virtual
+   and real switches both report it here, including a cable that was plugged
+   in after the driver loaded. */
+static int e1000_read_link(void)
+{
+    if (!present || !mmio)
+        return 0;
+    return (reg_read(REG_STATUS) & 0x02u) ? 1 : 0;
+}
+
 void e1000_poll(void)
 {
     if (!present)
         return;
+
+    u64 now = timer_ms();
+    if (now - link_check_ms >= 250) {
+        link_check_ms = now;
+        u8 up = (u8)e1000_read_link();
+        if (up != last_link) {
+            last_link = up;
+            eth.link = up;
+            serial_write("e1000: link ");
+            serial_write(up ? "up" : "down");
+            serial_write("\r\n");
+        }
+    }
 
     for (int guard = 0; guard < RX_COUNT; guard++) {
         E1000Desc *d = &rx_ring[rx_index];
@@ -159,13 +220,28 @@ int e1000_present(void) { return present; }
 
 int e1000_init(void)
 {
-    int bus, dev, func;
+    int bus = -1, dev = -1, func = -1;
+    u16 devid = 0;
+
     present = 0;
-    if (!pci_find(0x8086, 0xFFFF, 0x02, &bus, &dev, &func))
-        return -1;
-    u16 devid = (u16)(pci_read32(bus, dev, func, PCI_DEVICE) >> 16);
-    if (devid != 0x100E && devid != 0x100F && devid != 0x1004 &&
-        devid != 0x10D3 && devid != 0x153A)
+    /* Walk the whole PCI space: an Intel ethernet controller can sit behind a
+       bridge on a bus above 0 and it is not always function 0. */
+    for (int b = 0; b < 8 && bus < 0; b++) {
+        for (int d = 0; d < 32 && bus < 0; d++) {
+            for (int f = 0; f < 8; f++) {
+                u32 id = pci_read32(b, d, f, 0);
+                if ((id & 0xFFFFu) == 0xFFFFu || (id & 0xFFFFu) != 0x8086u)
+                    continue;
+                u8 base = (u8)(pci_read32(b, d, f, PCI_CLASS) >> 24);
+                u16 did = (u16)(id >> 16);
+                if (base != 0x02 || !e1000_supported(did))
+                    continue;
+                bus = b; dev = d; func = f; devid = did;
+                break;
+            }
+        }
+    }
+    if (bus < 0)
         return -1;
 
     u32 bar = pci_read32(bus, dev, func, PCI_BAR0);
@@ -255,6 +331,9 @@ int e1000_init(void)
     net_register(&eth);
 
     present = 1;
+    last_link = (u8)e1000_read_link();
+    eth.link = last_link;
+    link_check_ms = timer_ms();
     serial_write("e1000: MAC ");
     for (int i = 0; i < 6; i++) {
         serial_hex(mac[i] >> 4);
@@ -262,7 +341,12 @@ int e1000_init(void)
         if (i != 5) serial_write(":");
     }
     serial_write(" link ");
-    serial_write((reg_read(REG_STATUS) & 2u) ? "up" : "down");
+    serial_write(last_link ? "up" : "down");
+    serial_write(" id ");
+    serial_hex(devid >> 12);
+    serial_hex((devid >> 8) & 0xF);
+    serial_hex((devid >> 4) & 0xF);
+    serial_hex(devid & 0xF);
     serial_write("\r\n");
     return 0;
 }

@@ -14,6 +14,7 @@
 
 #include "wifi.h"
 #include "net.h"
+#include "pci.h"
 #include "sha1.h"
 #include "string.h"
 #include "serial.h"
@@ -106,6 +107,104 @@ static void reset_link(void)
     memset(ptk, 0, sizeof(ptk));
 }
 
+/* ------------------------------------------------------------------------- */
+/*  Radio discovery                                                           */
+/* ------------------------------------------------------------------------- */
+/* A PCI wireless controller is detected by class/subclass even when no driver
+   or firmware can drive it.  That is what lets the Settings panel say
+   "wireless hardware present, no supported driver" instead of pretending the
+   machine has no radio at all. */
+static const struct {
+    u16 vendor, device;
+    const char *name;
+} radio_ids[] = {
+    { 0x8086, 0x0082, "Intel Centrino Advanced-N 6205" },
+    { 0x8086, 0x0085, "Intel Centrino Advanced-N 6205" },
+    { 0x8086, 0x0091, "Intel Centrino Advanced-N 6235" },
+    { 0x8086, 0x088E, "Intel Centrino Advanced-N 6235" },
+    { 0x8086, 0x0891, "Intel Centrino Advanced-N 6235" },
+    { 0x8086, 0x08B1, "Intel Wireless-N 7260" },
+    { 0x8086, 0x08B2, "Intel Wireless-N 7260" },
+    { 0x8086, 0x095A, "Intel Wireless 7265" },       /* Latitude E7250 */
+    { 0x8086, 0x095B, "Intel Dual Band Wireless-AC 7265" },
+    { 0x8086, 0x3165, "Intel Dual Band Wireless-AC 3165" },
+    { 0x8086, 0x3166, "Intel Dual Band Wireless-AC 3165" },
+    { 0x8086, 0x24F3, "Intel Dual Band Wireless-AC 8260" },
+    { 0x8086, 0x24FD, "Intel Dual Band Wireless-AC 8265" },
+    { 0x8086, 0x2526, "Intel Wireless-AC 9260" },
+    { 0x8086, 0x2723, "Intel Wi-Fi 6 AX200" },
+    { 0x8086, 0x51F0, "Intel Wi-Fi 6 AX201" },
+    { 0x8086, 0x7AF0, "Intel Wi-Fi 6 AX201" },
+    { 0x8086, 0xA0F0, "Intel Wi-Fi 6 AX201" },
+    { 0x14E4, 0xFFFF, "Broadcom wireless" },
+    { 0x168C, 0xFFFF, "Qualcomm Atheros wireless" },
+    { 0x10EC, 0xFFFF, "Realtek wireless" },
+    { 0x1814, 0xFFFF, "Ralink wireless" },
+    { 0x11AB, 0xFFFF, "Marvell wireless" },
+};
+
+static char radio_name[48];
+static int radio_present;
+
+static void detect_radio(void)
+{
+    radio_present = 0;
+    copy_str(radio_name, "none", sizeof(radio_name));
+
+    for (int b = 0; b < 8; b++) {
+        for (int d = 0; d < 32; d++) {
+            for (int f = 0; f < 8; f++) {
+                u32 id = pci_read32(b, d, f, 0);
+                u16 vendor = (u16)(id & 0xFFFFu);
+                if (vendor == 0xFFFFu)
+                    continue;
+                u32 cls = pci_read32(b, d, f, PCI_CLASS);
+                if (((cls >> 24) & 0xFF) != 0x02 || ((cls >> 16) & 0xFF) != 0x80)
+                    continue;
+
+                u16 device = (u16)(id >> 16);
+                const char *name = 0;
+                for (unsigned i = 0;
+                     i < sizeof(radio_ids) / sizeof(radio_ids[0]); i++) {
+                    if (radio_ids[i].vendor == vendor &&
+                        (radio_ids[i].device == 0xFFFF ||
+                         radio_ids[i].device == device)) {
+                        name = radio_ids[i].name;
+                        break;
+                    }
+                }
+                if (!name)
+                    name = "wireless controller";
+                copy_str(radio_name, name, sizeof(radio_name));
+                radio_present = 1;
+                return;
+            }
+        }
+    }
+}
+
+int wifi_radio_present(void) { return radio_present; }
+const char *wifi_radio_name(void) { return radio_name; }
+
+/* Short tag for panel headers: the chipset family, or "demo radio". */
+const char *wifi_radio_short(void)
+{
+    if (!radio_present)
+        return "demo radio";
+    if (radio_name[0] == 'I' && radio_name[1] == 'n' && radio_name[2] == 't')
+        return "Intel";
+    const char *p = radio_name;
+    while (*p && *p != ' ') p++;
+    return p == radio_name ? "hardware" : radio_name;
+}
+
+const char *wifi_mode_text(void)
+{
+    if (!radio_present)
+        return "In-kernel demo radio (no wireless card found)";
+    return "Wireless card detected, firmware driver not built in";
+}
+
 void wifi_init(void)
 {
     ap_count = 0;
@@ -152,7 +251,15 @@ void wifi_init(void)
     ap_if.up = 1;
     ap_if.send = ap_send;
 
-    serial_write("wifi: virtual radio, ");
+    detect_radio();
+    serial_write("wifi: ");
+    serial_write(radio_present ? "hardware radio " : "no hardware, demo radio");
+    if (radio_present) {
+        serial_write(" (");
+        serial_write(radio_name);
+        serial_write(")");
+    }
+    serial_write(", ");
     serial_dec((u32)ap_count);
     serial_write(" access points\r\n");
 }

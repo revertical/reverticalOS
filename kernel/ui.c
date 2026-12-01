@@ -28,12 +28,11 @@
 #include "accounts.h"
 #include "power.h"
 
-#define APP_COUNT 7
-#define DOCK_APPS 5
+#define APP_COUNT 6
+#define DOCK_APPS 4
 enum {
     APP_BROWSER = 0,
     APP_FILES,
-    APP_MESSAGES,
     APP_SETTINGS,
     APP_AI,
     APP_INSTALLER,
@@ -194,7 +193,7 @@ static char date_text[16] = "14/11/2026";
 static int clock_hour = -1, clock_minute = -1, clock_day = -1;
 
 static const char *app_names[APP_COUNT] = {
-    "Browser", "Files", "Messages", "Settings", "Revertical AI", "Installer",
+    "Browser", "Files", "Settings", "Revertical AI", "Installer",
     "Program Output"
 };
 
@@ -478,7 +477,6 @@ void ui_init(void)
     load_image(&a_wordmark, ASSET_WORDMARK);
     load_image(&a_dock[APP_BROWSER], ASSET_DOCK_PLANET);
     load_image(&a_dock[APP_FILES], ASSET_DOCK_FOLDER);
-    load_image(&a_dock[APP_MESSAGES], ASSET_DOCK_CHAT);
     load_image(&a_dock[APP_SETTINGS], ASSET_DOCK_SETTINGS);
     load_image(&a_dock[APP_AI], ASSET_DOCK_AI);
     load_image(&a_dock[APP_INSTALLER], ASSET_DOCK_INSTALL);
@@ -1005,8 +1003,15 @@ static void browser_about(const char *url)
             page_add_line(net_ip_text(eth->gw));
             page_add("  DNS ");
             page_add_line(net_ip_text(eth->dns));
+            page_add("  carrier ");
+            page_add_line(net_link_text());
             page_add("  DHCP ");
-            page_add_line(eth->dhcp_done ? "lease acquired" : "no lease");
+            if (eth->dhcp_done && eth->ip)
+                page_add_line("lease acquired");
+            else if (eth->link)
+                page_add_line("retrying in the background");
+            else
+                page_add_line("waiting for carrier");
             page_add_number("  frames in: ", eth->rx_frames);
         } else {
             page_add_line("No wired adapter detected.");
@@ -1014,12 +1019,29 @@ static void browser_about(const char *url)
         page_add_line("");
         NetIf *w = net_wifi();
         if (w) {
-            page_add_line("wlan0 (simulated radio)");
+            page_add_line(wifi_radio_present() ? "wlan0 (hardware radio, demo APs)"
+                                               : "wlan0 (in-kernel demo radio)");
             page_add("  IP  ");
             page_add_line(net_ip_text(w->ip));
             page_add("  state ");
             page_add_line(wifi_status());
         }
+        page_add_line("");
+        page_add_line("HTTP client: HTTP/1.1, GET/POST/PUT/HEAD, chunked");
+        page_add_line("transfer decoding. HTTPS needs a TLS stack.");
+    } else if (strcmp(url, "about:display") == 0) {
+        page_add_line("Displays");
+        page_add_line("========");
+        page_add_line(gfx_mode_text());
+        page_add("  framebuffer ");
+        page_add_number("", gfx_framebuffer_mb());
+        page_add_line(" MB");
+        page_add_line("  output driven through the UEFI GOP framebuffer");
+        page_add_line("");
+        page_add_line("A monitor connected before power-on is driven by the");
+        page_add_line("firmware, so the desktop appears on it at the selected");
+        page_add_line("mode.  Switching outputs at runtime is not possible");
+        page_add_line("without a GPU driver, so leave HDMI plugged in at boot.");
     } else if (strcmp(url, "about:wifi") == 0) {
         page_add_line("Wi-Fi");
         page_add_line("=====");
@@ -1043,8 +1065,9 @@ static void browser_about(const char *url)
         page_add_line("===================");
         page_add_line("");
         page_add_line("Type an http:// address in the bar above and press Enter.");
-        page_add_line("The stack is e1000 + ARP + IPv4 + DHCP + DNS + TCP + HTTP,");
-        page_add_line("all written from scratch. No TLS yet, so use http:// URLs.");
+        page_add_line("The stack is e1000 + ARP + IPv4 + DHCP + DNS + TCP +");
+        page_add_line("HTTP/1.1, all written from scratch. No TLS yet, so use");
+        page_add_line("plain http:// URLs.");
         page_add_line("");
         page_add("Network: ");
         page_add_line(net_status_line());
@@ -1055,6 +1078,7 @@ static void browser_about(const char *url)
         page_add_link("neverssl.com (wired HTTP test)", "http://neverssl.com/");
         page_add_link("Network details", "about:net");
         page_add_link("Wi-Fi state", "about:wifi");
+        page_add_link("Displays", "about:display");
     }
 }
 
@@ -2056,67 +2080,6 @@ static void app_files_body(int x, int y, int w, int h)
 }
 
 /* ------------------------------------------------------------------------- */
-/*  App: Messages                                                             */
-/* ------------------------------------------------------------------------- */
-/*  App: Messages                                                             */
-/* ------------------------------------------------------------------------- */
-static void bubble(int x, int y, int maxw, const char *l1, const char *l2,
-                   int outgoing)
-{
-    int padx = S(14), pady = S(10);
-    int w1 = tw(&g_font_ui13, l1);
-    int w2 = l2 ? tw(&g_font_ui13, l2) : 0;
-    int bw = (w1 > w2 ? w1 : w2) + padx * 2;
-    if (bw > maxw) bw = maxw;
-    int bh = (l2 ? S(20) : 0) + S(15) + pady * 2;
-    if (!outgoing) {
-        gfx_fill_round(x, y, bw, bh, S(13), 0xE6ECF7, 245);
-    } else {
-        gfx_fill_round(x, y, bw, bh, S(13), C_ACCENT, 250);
-    }
-    u32 ink = outgoing ? 0xFFFFFFu : C_INK;
-    text_at(&g_font_ui13, x + padx, y + pady + S(11), l1, ink, 245);
-    if (l2) text_at(&g_font_ui13, x + padx, y + pady + S(29), l2, ink, 225);
-}
-
-static void app_messages_body(int x, int y, int w, int h)
-{
-    gfx_fill_circle(x + S(18), y + S(18), S(16), C_PURPLE, 90);
-    gfx_fill_circle(x + S(18), y + S(18), S(13), 0x7A5CFF, 255);
-    text_center(&g_font_ui15sb, x + S(18), y + S(23), "A", 0xFFFFFF, 255);
-    text_at(&g_font_ui15sb, x + S(40), y + S(17), "Ava Chen", C_INK, 245);
-    text_at(&g_font_ui13, x + S(40), y + S(33), "Active now", C_GREEN, 230);
-    gfx_fill_circle(x + S(40) + tw(&g_font_ui13, "Active now") + S(8),
-                    y + S(29), S(3), C_GREEN, 255);
-
-    gfx_fill_rect(x, y + S(48), w, 1, C_LINE);
-
-    int top = y + S(58);
-    int maxw = w * 66 / 100;
-    int left_x = x + S(2);
-    int right_x = x + w - maxw - S(2);
-
-    bubble(left_x, top, maxw, "Morning! The new boot animation", 
-           "is absolutely gorgeous.", 0);
-    bubble(right_x, top + S(58), maxw, "Thank you - compositor, fonts and",
-           "animation are all hand written.", 1);
-    bubble(left_x, top + S(120), maxw, "The browser opens from the dock,",
-           "right? I want to try the Wi-Fi page.", 0);
-    bubble(right_x, top + S(178), maxw, "Yep. Every icon down there works.",
-           0, 1);
-
-    int iy = y + h - S(42);
-    gfx_panel(x, iy, w, S(38), S(19), 0xFFFFFF, 150, 0xDCE4F2, 180);
-    text_at(&g_font_ui13, x + S(16), iy + S(24),
-            "Message Revertical…", 0x98A3BA, 220);
-    int sx = x + w - S(28);
-    gfx_fill_circle(sx, iy + S(19), S(14), C_ACCENT, 255);
-    line(sx - S(5), iy + S(19), sx + S(4), iy + S(14), 0xFFFFFF, 245);
-    line(sx + S(4), iy + S(14), sx + S(2), iy + S(23), 0xFFFFFF, 245);
-    line(sx + S(2), iy + S(23), sx - S(2), iy + S(20), 0xFFFFFF, 245);
-}
-
-/* ------------------------------------------------------------------------- */
 /*  App: Settings                                                             */
 /* ------------------------------------------------------------------------- */
 static void settings_section(int x, int y, const char *label)
@@ -2247,14 +2210,28 @@ static void app_settings_body(int x, int y, int w, int h)
     NetIf *eth = net_wired();
     int eth_up = eth && eth->up && eth->ip;
 
+    const char *eth_note;
+    u32 eth_dot;
+    if (!eth) {
+        eth_note = "No adapter found";
+        eth_dot = 0xB9C5DA;
+    } else if (!eth->link) {
+        eth_note = "No carrier - check the cable";
+        eth_dot = 0xE8A33D;
+    } else if (!eth->ip) {
+        eth_note = "Carrier up, waiting for DHCP";
+        eth_dot = 0xE8A33D;
+    } else {
+        eth_note = net_ip_text(eth->ip);
+        eth_dot = C_GREEN;
+    }
+
     settings_section(x + S(4), y + S(14), "CONNECTIVITY");
 
-    gfx_fill_circle(x + S(12), y + S(36), S(5),
-                    eth_up ? C_GREEN : 0xB9C5DA, 255);
+    gfx_fill_circle(x + S(12), y + S(36), S(5), eth_dot, 255);
     text_at(&g_font_ui15sb, x + S(24), y + S(41), "Ethernet", C_INK, 245);
-    text_at(&g_font_ui13, x + S(24), y + S(57),
-            eth_up ? net_ip_text(eth->ip) : "Link down / no DHCP lease",
-            eth_up ? 0x58658A : C_MUTED, 215);
+    text_fit(&g_font_ui13, x + S(24), y + S(57), eth_note,
+             w - S(100), eth_up ? 0x58658A : C_MUTED, 215);
     if (eth_up)
         text_at(&g_font_ui13, right - tw(&g_font_ui13, "DHCP"),
                 y + S(41), "DHCP", C_GREEN, 225);
@@ -2269,6 +2246,11 @@ static void app_settings_body(int x, int y, int w, int h)
 
     gfx_fill_rect(x + S(4), y + S(118), w - S(8), 1, C_LINE);
     settings_section(x + S(4), y + S(134), "AVAILABLE NETWORKS");
+    {
+        const char *tag = wifi_radio_short();
+        text_at(&g_font_ui13, right - tw(&g_font_ui13, tag), y + S(137),
+                tag, C_MUTED, 205);
+    }
 
     int rows_y = y + S(144);
     int rh = S(22);
@@ -2861,7 +2843,7 @@ static void draw_window(int app)
     gfx_panel(x, y, w->w, w->h, S(17), C_PANEL, 247, 0xFFFFFF, 200);
 
     static const u32 tints[APP_COUNT] = {
-        C_TEAL, C_ACCENT, C_PURPLE, 0x6E7E9Eu, C_PINK, 0x2F9B8Fu, 0x2FBF71u
+        C_TEAL, C_ACCENT, 0x6E7E9Eu, C_PINK, 0x2F9B8Fu, 0x2FBF71u
     };
     draw_badge(x + S(24), y + S(26), tints[app], S(6));
     text_at(&g_font_ui15sb, x + S(40), y + S(31), app_names[app],
@@ -2881,7 +2863,6 @@ static void draw_window(int app)
     switch (app) {
     case APP_BROWSER:  app_browser_body(cx, cy, cw, ch); break;
     case APP_FILES:    app_files_body(cx, cy, cw, ch); break;
-    case APP_MESSAGES: app_messages_body(cx, cy, cw, ch); break;
     case APP_SETTINGS: app_settings_body(cx, cy, cw, ch); break;
     case APP_AI:       app_ai_body(cx, cy, cw, ch); break;
     case APP_INSTALLER: app_installer_body(cx, cy, cw, ch); break;
@@ -2955,7 +2936,7 @@ static void draw_dock(void)
     glass(L.dock_x, L.dock_y, L.dock_w, L.dock_h, S(18), 1);
 
     static const char *tips[APP_COUNT] = {
-        "Browser", "Files", "Messages", "Settings", "Revertical AI", "Installer",
+        "Browser", "Files", "Settings", "Revertical AI", "Installer",
         "Program Output"
     };
     for (int i = 0; i < DOCK_APPS; i++) {
@@ -3311,7 +3292,7 @@ static void draw_start_menu(void)
     gfx_fill_rect(x + S(12), y + S(32), w - S(24), 1, C_LINE);
 
     static const u32 tints[APP_COUNT] = {
-        C_TEAL, C_ACCENT, C_PURPLE, 0x6E7E9Eu, C_PINK, 0x2F9B8Fu, 0x2FBF71u
+        C_TEAL, C_ACCENT, 0x6E7E9Eu, C_PINK, 0x2F9B8Fu, 0x2FBF71u
     };
 
     for (int i = 0; i < START_ENTRIES; i++) {
@@ -4396,11 +4377,25 @@ void ui_render(void)
 
 void ui_run(void)
 {
+    static u64 net_next_ms;
     for (;;) {
-        usb_poll();
         mouse_poll();
         ui_now = timer_ms();
+
+        /* Drain the NIC rings and let the DHCP retry state machine run.  This
+           never blocks: one packet burst and at most one DHCP frame per
+           multi-second timer, so the pointer is unaffected. */
+        if (ui_now >= net_next_ms) {
+            net_next_ms = ui_now + 8;
+            net_service();
+        }
+
         int dirty = ui_update();
+
+        /* USB servicing - including a port scan, which resets ports and can
+           take hundreds of milliseconds - runs only while the desktop has
+           nothing to draw, so it can never delay the pointer. */
+        usb_poll(dirty == UI_DIRTY_NONE);
 
         if (dirty == UI_DIRTY_SCENE) {
             ui_render();

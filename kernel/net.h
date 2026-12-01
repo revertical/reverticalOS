@@ -11,13 +11,28 @@ struct NetIf {
     char name[8];
     u8 mac[6];
     u8 up;
+    u8 link;                /* carrier/link state reported by the driver */
+    u8 dhcp_done;
     u32 ip, mask, gw, dns;
     int (*send)(NetIf *ifp, const void *frame, u32 len);
     NetIf *peer;            /* simulated link: frames go straight to peer */
     void *priv;
     u32 tx_frames, rx_frames;
-    u8 dhcp_done;
 };
+
+/* One HTTP/1.1 request.  Method and path are sent verbatim, extra headers is
+   a list of CRLF-terminated lines (or NULL) and body may be NULL. */
+typedef struct {
+    const char *method;
+    const char *host;
+    const char *path;
+    const char *headers;
+    const u8   *body;
+    u32         body_len;
+    char       *out;
+    int         max;
+    int         timeout_ms;
+} HttpRequest;
 
 void   net_init(void);
 void   net_poll(void);
@@ -36,10 +51,19 @@ u32    net_resolve(NetIf *ifp, const char *host, int timeout_ms);
 int    net_ping(NetIf *ifp, u32 host, int timeout_ms);
 int    net_http_get(NetIf *ifp, u32 host, const char *hostname,
                     const char *path, char *out, int max, int timeout_ms);
+int    net_http_request(NetIf *ifp, u32 host, u16 port,
+                        const HttpRequest *req, int *status);
 int    net_http_url(const char *url, char *out, int max, char *err, int errlen,
                     int timeout_ms);
+int    net_http_url_ex(const char *url, const HttpRequest *req,
+                       char *err, int errlen);
+int    net_http_post(const char *url, const char *content_type,
+                     const char *body, char *out, int max,
+                     char *err, int errlen, int timeout_ms);
 
 const char *net_ip_text(u32 ip);
+const char *net_link_text(void);
+int    net_service(void);
 const char *net_status_line(void);
 int    net_wifi_site(const char *path, char *out, int max);
 

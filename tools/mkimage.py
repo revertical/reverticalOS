@@ -98,6 +98,12 @@ def sample_files(apps_dir: str) -> dict[str, bytes]:
             files["/System/Apps/" + path.name] = path.read_bytes()
         for path in sorted(root.glob("*.lib")):
             files["/System/Libs/" + path.name] = path.read_bytes()
+        # Extra executables live in /Testsuite (panic.rvx and friends).
+        test_dir = root / "Testsuite"
+        if test_dir.is_dir():
+            for path in sorted(test_dir.glob("*")):
+                if path.is_file():
+                    files["/Testsuite/" + path.name] = path.read_bytes()
     return files
 
 

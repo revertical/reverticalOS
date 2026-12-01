@@ -99,18 +99,30 @@ $(BUILD)/apps/hello.rvx: $(BUILD)/apps/hello.o $(BUILD)/apps/rvstd.lib tools/rvl
 $(BUILD)/apps/systeminfo.rvx: $(BUILD)/apps/systeminfo.o tools/rvlink.py
 	$(PYTHON) tools/rvlink.py exe --name systeminfo --object $< --output $@
 
-apps: $(BUILD)/apps/rvstd.lib $(BUILD)/apps/hello.rvx $(BUILD)/apps/systeminfo.rvx
+$(BUILD)/modules/panic.rvx: $(BUILD)/apps/testsuite.o tools/rvlink.py
+	@mkdir -p $(dir $@)
+	$(PYTHON) tools/rvlink.py exe --name panic --object $< --output $@
+
+# The disk volume carries it in /Testsuite, not with the regular apps.
+$(BUILD)/apps/Testsuite/panic.rvx: $(BUILD)/modules/panic.rvx
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+apps: $(BUILD)/apps/rvstd.lib $(BUILD)/apps/hello.rvx \
+		$(BUILD)/apps/systeminfo.rvx $(BUILD)/apps/Testsuite/panic.rvx
 
 # Disk boot binaries and module files embedded in the kernel so the installer
 # also works when the live system booted from a CD with no boot disk.
 $(BUILD)/bootblob.h: tools/genblob.py $(BUILD)/stage1.bin \
 		$(BUILD)/stage2.bin $(BUILD)/bootx64.efi $(BUILD)/apps/rvstd.lib \
-		$(BUILD)/apps/hello.rvx $(BUILD)/apps/systeminfo.rvx
+		$(BUILD)/apps/hello.rvx $(BUILD)/apps/systeminfo.rvx \
+		$(BUILD)/apps/Testsuite/panic.rvx
 	$(PYTHON) tools/genblob.py --stage1 $(BUILD)/stage1.bin \
 		--stage2 $(BUILD)/stage2.bin --loader $(BUILD)/bootx64.efi \
 		--file rvstd.lib=$(BUILD)/apps/rvstd.lib \
 		--file hello.rvx=$(BUILD)/apps/hello.rvx \
 		--file systeminfo.rvx=$(BUILD)/apps/systeminfo.rvx \
+		--file Testsuite/panic.rvx=$(BUILD)/apps/Testsuite/panic.rvx \
 		--output $(BUILD)/bootblob.c --header $(BUILD)/bootblob.h
 
 $(BUILD)/bootblob.c: $(BUILD)/bootblob.h

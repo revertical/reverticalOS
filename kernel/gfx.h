@@ -18,6 +18,9 @@ typedef struct {
 extern Gfx gfx;
 
 void gfx_init(const BootInfo *bi);
+/* Active framebuffer mode as text, e.g. "1920x1080 32bpp". */
+const char *gfx_mode_text(void);
+u32 gfx_framebuffer_mb(void);
 void gfx_load_backgrounds(void);
 void gfx_fonts_init(void);
 

@@ -516,7 +516,7 @@ static void populate(void)
 
     static const char *dirs[] = {
         "/Documents", "/Pictures", "/System", "/Users",
-        "/System/Apps", "/System/Libs"
+        "/System/Apps", "/System/Libs", "/Testsuite"
     };
     for (u32 i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
         if (rvfs_mkdir(dirs[i]) < 0) {

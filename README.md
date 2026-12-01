@@ -176,11 +176,13 @@ is preferred, and the UI scales with the display height.
   `_S5_`), with a safe-to-switch-off screen when the firmware refuses
 - Window manager: drag, focus, minimise, close, open animation, hover states, tooltips
 - PS/2 and USB mice with the same hardware cursor
-- Five dock apps - Browser, Files, Messages, Settings, Revertical AI - plus
-  the live Installer and a Program Output console
-- Input: polled PS/2 keyboard/mouse, Synaptics and Elan touchpad detection,
-  polled xHCI USB with HID boot and report-descriptor keyboards/mice,
-  absolute USB touchscreens and precision touchpads
+- Four dock apps - Browser, Files, Settings, Revertical AI - plus the live
+  Installer and a Program Output console
+- Input: polled PS/2 keyboard/mouse, Synaptics (including ALPS GlidePoint)
+  and Elan touchpad detection, polled xHCI USB with HID boot and
+  report-descriptor keyboards/mice, absolute USB touchscreens and precision
+  touchpads; the controller is only rescanned while the desktop is idle, so
+  pointer motion never waits on USB
 - Panic subsystem: exception handlers 0-31, register dump, serial and VGA
   fallback, plus a `panic()` API and a full-screen panic page
 - Storage: one block layer over ATA PIO (LBA28), AHCI (SATA) and NVMe; MBR
@@ -189,16 +191,24 @@ is preferred, and the UI scales with the display height.
 - Files app browses the mounted RVFS volume and previews text files
 - Custom 64-bit module format: `.rvx` executables and `.lib` libraries with
   named imports/exports, RELA-based relocations, private stacks and a kernel API
-- Intel PRO/1000 (e1000) polling driver, ARP, IPv4, ICMP, UDP, DHCP, DNS,
-  TCP and an HTTP/1.0 client - all written from scratch, no sockets and no libc
-- Wi-Fi station with a simulated radio: scan, WPA2-PSK association, real
-  PBKDF2/HMAC-SHA1 key derivation and a four-way handshake
+- Intel PRO/1000 (e1000) polling driver for real laptop parts (I218-LM,
+  I219-V and ~170 other IDs), ARP, IPv4, ICMP, UDP, DHCP, DNS, TCP and an
+  HTTP/1.1 client with GET/POST/PUT/HEAD and chunked decoding - all written
+  from scratch, no sockets and no libc
+- Wi-Fi: PCI radio discovery reports the actual card found (or that there is
+  none), plus a simulated station for scan, WPA2-PSK association, PBKDF2/HMAC
+  key derivation and a four-way handshake
 - Browser app with an address bar, history, HTML-to-text rendering and links
 - GUI installer in the live environment: create an account, pick a disk, erase,
   write MBR, stage 2, kernel, modules, a FAT16 ESP and a fresh RVFS volume,
   verify, then restart through the power screen
 - Installed systems boot on BIOS **and** UEFI; the ESP carries
   `/EFI/BOOT/BOOTX64.EFI` and `/KERNEL.BIN`
+
+- Displays: framebuffer modes up to 1920x1200 (1080p included), reported in
+  the browser's `about:display` page with the framebuffer size in megabytes
+- `/Testsuite/panic.rvx`: a module that deliberately faults, so the panic
+  screen, register dump and serial log can be checked on demand
 
 ## Disk layout
 
@@ -566,6 +576,30 @@ repaints the desktop:
 - Opaque spans are filled 8 bytes at a time. The UI loop renders as soon as
   something changes and otherwise just polls input, so pointer updates are not
   held back by a frame-rate timer.
+- **USB is only rescanned while idle.** `usb_poll()` takes an idle flag: with a
+  dirty frame pending it returns immediately, so moving the pointer never waits
+  for a controller poll. A full scan clears every port-change bit it reads,
+  remembers ports that answered badly in a `port_skip` mask until the device is
+  unplugged, and uses short (250 ms) control and reset timeouts. On a real
+  laptop that is the difference between a smooth cursor and one that stutters
+  whenever the xHCI controller is slow to answer.
+- **The network is serviced, not waited on.** `net_service()` runs from the UI
+  loop every 8 ms and only advances a DHCP state machine or finishes an
+  in-flight request, so link detection and lease retries never block drawing.
+
+## Displays and HDMI
+
+The framebuffer is whatever mode the firmware picked, up to 1920x1200; the VBE
+and GOP mode filters both accept 1080p and 1200p, so a monitor that offers them
+is no longer pushed down to 1600x1200. The kernel draws at the native size and
+reports it - `about:display` shows the mode, the framebuffer size in megabytes
+and a note about external outputs.
+
+An HDMI monitor connected before power-on is set up by the firmware itself, so
+the desktop appears on it at boot. Switching outputs or plugging a monitor in
+while running needs a GPU driver reading the display's EDID and programming the
+CRTC; there is no i915-class driver here, so hotplug switching is not supported
+and `about:display` says so.
 
 ## Storage: ATA, AHCI and NVMe
 
@@ -593,11 +627,26 @@ divide error, page fault or triple-fault attempt is visible instead of hanging
 silently. A module can call the exported `rv_panic` to exercise the screen on
 demand; the reason string and register dump also appear on the serial port.
 
+The live CD carries one such module: `/Testsuite/panic.rvx`. Run it from the
+Files app or the Program Output console to fault on purpose and check that the
+panic page, the register dump and the serial log all appear. It is the only
+thing installed under `/Testsuite`, and it is harmless to delete.
+
 ## Networking
 
-`kernel/e1000.c` drives Intel 82540EM/82545EM/82543/82574-class adapters
-(VirtualBox's default `82540EM` is the tested one) using the legacy descriptor
-rings in polling mode. `kernel/net.c` implements the rest:
+`kernel/e1000.c` drives Intel PRO/1000 parts using the legacy descriptor rings
+in polling mode. It walks PCI for the whole class, so the adapters found in
+laptops work too - the table covers about 170 device IDs, including the
+`I218-LM`/`I219-V` parts of a Latitude or ThinkPad, not just the four IDs
+VirtualBox and QEMU expose.
+
+The driver also reads the link register: carrier is sampled every 250 ms, a
+cable plugged in after boot is noticed, and DHCP is retried in the background
+(every 1.2-2 s) until a lease arrives. That is what removes the old
+"Ethernet down" state in a VM that finished booting before the virtual switch
+came up.
+
+`kernel/net.c` implements the rest:
 
 - Ethernet II, ARP request/reply and an 8-entry ARP cache
 - IPv4 with header checksums and a small routing decision (local subnet vs gateway)
@@ -605,7 +654,16 @@ rings in polling mode. `kernel/net.c` implements the rest:
 - UDP with checksums, a DHCP client (DISCOVER/OFFER/REQUEST/ACK, options 1/3/6)
 - DNS A-record queries with an 8-entry cache
 - TCP client and a tiny server (port 80), with SYN/SYN-ACK/ACK, data, FIN
-- HTTP/1.0 GET with status parsing, used by the browser
+- HTTP/1.1 client (`net_http_request`, `net_http_url_ex`, `net_http_post`) with
+  GET, POST, PUT, HEAD and DELETE, `Host:`/`Connection:` headers, `Content-Length`
+  and `Transfer-Encoding: chunked` decoding, redirects and status parsing
+
+The request API hands back a `HttpRequest` with the status code, headers and
+body, so a module can talk to a JSON API as easily as the browser fetches a
+page. The stack is wired for a Groq-style `POST /openai/v1/chat/completions`
+call, but there is no TLS stack yet, so it can only reach plain `http://`
+endpoints - `https://api.groq.com` needs TLS and is rejected with a clear
+message rather than hanging.
 
 There is no socket API. The UI calls `net_http_url()` and the stack polls the
 NIC from `net_poll()` while requests are in flight. `about:net` in the browser
@@ -618,10 +676,16 @@ default NAT adapter attached.
 
 ## Wi-Fi
 
-There is no wireless chipset in the VM, so the *radio* is simulated in
-`kernel/wifi.c` while the security protocol is real. The driver exposes a
-`wlan0` NetIf, a scan over five access points, association and a WPA2-PSK
-supplicant:
+`kernel/wifi.c` scans PCI for a wireless class device (`0x02` / subclass
+`0x80`) and compares the vendor against a table of common radios. Settings,
+`about:wifi` and System Info then report the card that was actually found
+(`radio: Intel Wireless-AC 7265`) or say plainly that no radio is present, so
+the UI never pretends a machine has hardware it does not have.
+
+Association is still simulated: there is no firmware loader and no 802.11
+frame path, which is what a real card would need. The security protocol is
+real, and the driver exposes a `wlan0` NetIf, a scan over five access points,
+association and a WPA2-PSK supplicant:
 
 - PMK = PBKDF2-HMAC-SHA1(passphrase, SSID, 4096 rounds, 256 bits)
 - PTK = 802.11 PRF (HMAC-SHA1 over sorted MACs and nonces)
@@ -631,7 +695,8 @@ supplicant:
 The station subnet is `192.168.4.0/24` (AP `192.168.4.1`, station
 `192.168.4.2`). The access point serves a small in-kernel site, so the browser
 can exercise ARP, TCP and HTTP over the simulated link. This is a model of
-Wi-Fi, not a driver for a physical card.
+Wi-Fi, not a driver for a physical card: the radio is identified for real, the
+traffic is not.
 
 Open **Settings** to scan. The networks and passphrases are:
 
@@ -656,7 +721,9 @@ toolbar has back, forward and home buttons plus an editable address bar.
 - Click the address bar (or press `Ctrl+L`), type an `http://` URL, press Enter
 - `Esc` leaves the address bar; `PageUp`/`PageDown` and the arrow keys scroll
 - `Home`/`End` jump to the top/bottom; number keys `1`-`8` follow a listed link
-- `about:home`, `about:net` and `about:wifi` are built-in pages
+- `about:home`, `about:net`, `about:wifi` and `about:display` are built-in
+  pages; `about:display` reports the active mode, the framebuffer size in MB
+  and how an external monitor is driven
 
 HTML is converted to styled text: tags, comments, entities, headings, paragraphs
 and links are handled, scripts and styles are skipped, and anchors become a
@@ -719,10 +786,10 @@ kernel/usb.c       polled xHCI, HID descriptors, keyboard/mouse/touch
 kernel/mouse.c     PS/2 mouse, Synaptics/Elan detect, pointer injection
 kernel/e1000.c     Intel PRO/1000 polling driver
 kernel/net.c       ARP/IPv4/ICMP/UDP/DHCP/DNS/TCP/HTTP stack
-kernel/wifi.c      simulated radio, scan, WPA2-PSK supplicant
+kernel/wifi.c      PCI radio discovery, simulated scan, WPA2-PSK supplicant
 kernel/sha1.c      SHA-1, HMAC-SHA-1, PBKDF2
 kernel/kbd.c       polled PS/2 keyboard
-apps/*.c           demo modules (rvstd library, hello, systeminfo)
+apps/*.c           demo modules (rvstd library, hello, systeminfo, testsuite)
 tools/rvlink.py    ELF64 -> RVLB/RVEX linker and inspector
 tools/genblob.py   embeds the boot chain, loader and modules in the kernel
 tools/mkesp.py     FAT16 EFI System Partition builder

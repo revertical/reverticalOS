@@ -27,4 +27,12 @@ const char *wifi_ssid(void);
 const char *wifi_status(void);
 int  wifi_security(int index);
 
+/* Hardware discovery: the 802.11 radio on the PCI bus (if any).  The radio
+   itself is only driven when a supported firmware/driver pair exists; the
+   AP table below is the in-kernel demo network. */
+int         wifi_radio_present(void);
+const char *wifi_radio_name(void);
+const char *wifi_radio_short(void);
+const char *wifi_mode_text(void);
+
 #endif

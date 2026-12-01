@@ -151,6 +151,12 @@ static int xhci_csz;           /* 0: 32-byte contexts, 1: 64-byte */
 static int max_ports;
 static int max_slots;
 static int need_scan;
+/* Ports whose enumeration already failed (a webcam, Bluetooth, card reader
+   and so on).  Resetting and re-enumerating them on every scan costs tens of
+   milliseconds each and never succeeds, so they are skipped until they are
+   physically unplugged. */
+static u32 port_skip;
+static u64 last_scan_ms;
 
 static u32 cmd_idx, cmd_cycle;
 static u32 ev_idx, ev_cycle;
@@ -282,7 +288,9 @@ static int xhci_cmd(u32 d0, u32 d1, u32 d2, u32 d3, u32 *slot_out)
 
     Trb ev;
     u64 start = timer_ms();
-    while (timer_ms() - start < 1500) {
+    /* Commands complete in microseconds on real hardware; a controller that
+       has gone away must not stall the caller for a second and a half. */
+    while (timer_ms() - start < 500) {
         if (!event_poll(&ev)) {
             __asm__ volatile ("pause");
             continue;
@@ -950,7 +958,10 @@ static int usb_control(UsbDev *d, u8 rt, u8 req, u16 val, u16 idx,
 
     Trb ev;
     u64 start = timer_ms();
-    while (timer_ms() - start < 1000) {
+    /* A control transfer on a working device finishes in a few milliseconds.
+       A device that does not answer must fail fast: this runs inside the
+       desktop loop when a port is scanned. */
+    while (timer_ms() - start < 250) {
         if (!event_poll(&ev)) {
             __asm__ volatile ("pause");
             continue;
@@ -1061,7 +1072,7 @@ static int xhci_reset_port(int port)
     /* Reset and wait for the change bit. */
     *(volatile u32 *)pr = (p & ~PORTSC_RW1C) | PORTSC_PR;
     u64 start = timer_ms();
-    while (timer_ms() - start < 500) {
+    while (timer_ms() - start < 250) {
         p = *(volatile u32 *)pr;
         if (p & PORTSC_PRC)
             break;
@@ -1076,7 +1087,7 @@ static int xhci_reset_port(int port)
     *(volatile u32 *)pr = (p & ~PORTSC_PR) | PORTSC_CHANGE;
 
     start = timer_ms();
-    while (timer_ms() - start < 500) {
+    while (timer_ms() - start < 250) {
         p = *(volatile u32 *)pr;
         if (p & PORTSC_PED)
             break;
@@ -1365,6 +1376,7 @@ static void usb_scan(void)
     for (int port = 1; port <= max_ports && port <= 32; port++) {
         u32 off = 0x400 + (u32)(port - 1) * 0x10;
         u32 p = *(volatile u32 *)(xhci_op + off);
+        u32 bit = 1u << (port - 1);
         int have = 0;
 
         for (int i = 0; i < USB_MAX_DEVS; i++) {
@@ -1372,7 +1384,15 @@ static void usb_scan(void)
                 have = 1;
         }
 
+        /* Acknowledge every latched change bit before acting on the port.
+           If one is left set the controller raises the same port-status event
+           again on the next poll, and the desktop loop rescans forever. */
+        if (p & PORTSC_CHANGE)
+            *(volatile u32 *)(xhci_op + off) =
+                (p & ~PORTSC_PR) | PORTSC_CHANGE;
+
         if (!(p & PORTSC_CCS)) {
+            port_skip &= ~bit;          /* unplugged: allow a fresh try */
             if (have) {
                 for (int i = 0; i < USB_MAX_DEVS; i++) {
                     if (devs[i].used && devs[i].port == port) {
@@ -1386,18 +1406,21 @@ static void usb_scan(void)
             continue;
         }
 
-        /* Clear stale connect/change bits on unused ports. */
-        if (!have && (p & PORTSC_CHANGE))
-            *(volatile u32 *)(xhci_op + off) =
-                (p & ~PORTSC_PR) | PORTSC_CHANGE;
-
         if (have)
             continue;
 
-        int speed = xhci_reset_port(port);
-        if (speed <= 0)
+        /* Already tried and failed: resetting it again would only stall the
+           desktop for another few hundred milliseconds. */
+        if (port_skip & bit)
             continue;
-        usb_enum_port(port, speed);
+
+        int speed = xhci_reset_port(port);
+        if (speed <= 0) {
+            port_skip |= bit;
+            continue;
+        }
+        if (!usb_enum_port(port, speed))
+            port_skip |= bit;
     }
 }
 
@@ -1584,25 +1607,43 @@ void usb_init(void)
     }
 
     usb_scan();
+    last_scan_ms = timer_ms();
     serial_write("usb: ");
     serial_dec((u32)dev_count);
     serial_write(" input device(s)\r\n");
 }
 
-void usb_poll(void)
+void usb_poll(int idle)
 {
     if (!xhci_ok)
         return;
 
+    /* The desktop loop calls this on every pass, so it must stay bounded.
+       Without a USB input device in use (a laptop with a PS/2 pad) there is
+       nothing to service, so the ring is only checked often enough to notice
+       a hotplug; with a device attached it is polled at roughly the HID
+       report rate. */
+    static u64 next_poll;
+    u64 now = timer_ms();
+    if (now < next_poll)
+        return;
+    next_poll = now + (dev_count ? 8 : 250);
+
     Trb ev;
-    for (int guard = 0; guard < 256; guard++) {
+    int budget = dev_count ? 32 : 8;
+    for (int guard = 0; guard < budget; guard++) {
         if (!event_poll(&ev))
             break;
         dispatch_event(&ev);
     }
 
-    if (need_scan) {
+    /* Scanning resets ports and issues control transfers, which can take
+       hundreds of milliseconds for a device that does not answer.  Only do it
+       while the desktop has nothing else to draw, so a scan can never sit
+       between a pointer packet and the cursor it should move. */
+    if (need_scan && idle && now - last_scan_ms >= 1000) {
         need_scan = 0;
+        last_scan_ms = now;
         usb_scan();
     }
 

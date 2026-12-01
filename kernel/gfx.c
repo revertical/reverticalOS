@@ -9,6 +9,7 @@
 static u32 buffer_back[MAX_W * MAX_H];
 static u32 buffer_wall[MAX_W * MAX_H];
 static u32 buffer_boot[MAX_W * MAX_H];
+static u32 gfx_bpp = 32;
 
 Gfx gfx;
 
@@ -93,6 +94,7 @@ void gfx_init(const BootInfo *bi)
     gfx.width = bi->width;
     gfx.height = bi->height;
     gfx.stride = bi->pitch / 4;
+    gfx_bpp = bi->bpp ? bi->bpp : 32u;
     gfx.fb = (u32 *)(uintptr_t)bi->fb_phys;
     gfx_clear_root_clip();
     gfx.back = buffer_back;
@@ -161,6 +163,44 @@ static void scale_cover(const RvImage *src, u32 *dst, int dw, int dh)
         }
         fy += stepy;
     }
+}
+
+static void put_u32(char *out, int *n, int cap, u32 v)
+{
+    char digits[12];
+    int d = 0;
+    do {
+        digits[d++] = (char)('0' + (v % 10u));
+        v /= 10u;
+    } while (v);
+    while (d-- > 0 && *n < cap - 1)
+        out[(*n)++] = digits[d];
+}
+
+static void put_str(char *out, int *n, int cap, const char *s)
+{
+    while (*s && *n < cap - 1)
+        out[(*n)++] = *s++;
+}
+
+const char *gfx_mode_text(void)
+{
+    static char text[40];
+    int n = 0;
+    put_u32(text, &n, (int)sizeof(text), gfx.width);
+    put_str(text, &n, (int)sizeof(text), "x");
+    put_u32(text, &n, (int)sizeof(text), gfx.height);
+    put_str(text, &n, (int)sizeof(text), " ");
+    put_u32(text, &n, (int)sizeof(text), gfx_bpp);
+    put_str(text, &n, (int)sizeof(text), "bpp");
+    text[n] = 0;
+    return text;
+}
+
+u32 gfx_framebuffer_mb(void)
+{
+    u32 bytes = gfx.stride * (gfx_bpp / 8u) * gfx.height;
+    return (bytes + (1024u * 1024u) - 1u) / (1024u * 1024u);
 }
 
 void gfx_load_backgrounds(void)
