@@ -2,6 +2,7 @@
 # Build and run the host-side crypto checks against the kernel sources.
 set -e
 cd "$(dirname "$0")/../.."
+mkdir -p build
 CC=${CC:-cc}
 $CC -O2 -std=gnu11 -Wall -Wextra -Wno-unused-parameter \
     -Ikernel -o build/crypto_test \

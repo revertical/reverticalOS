@@ -1030,7 +1030,9 @@ static void browser_about(const char *url)
         }
         page_add_line("");
         page_add_line("HTTP client: HTTP/1.1, GET/POST/PUT/HEAD, chunked");
-        page_add_line("transfer decoding. HTTPS needs a TLS stack.");
+        page_add_line("transfer decoding. HTTPS uses a TLS 1.2 client with");
+        page_add_line("X25519, AES-128-GCM and SHA-256; certificates are not");
+        page_add_line("verified, so it protects the wire, not the identity.");
     } else if (strcmp(url, "about:display") == 0) {
         page_add_line("Displays");
         page_add_line("========");
@@ -1041,9 +1043,19 @@ static void browser_about(const char *url)
         page_add_line("  output driven through the UEFI GOP framebuffer");
         page_add_line("");
         page_add_line("A monitor connected before power-on is driven by the");
-        page_add_line("firmware, so the desktop appears on it at the selected");
-        page_add_line("mode.  Switching outputs at runtime is not possible");
-        page_add_line("without a GPU driver, so leave HDMI plugged in at boot.");
+        page_add_line("firmware, so the desktop appears on it at boot.");
+        page_add_line("");
+        if (gfx_can_switch()) {
+            page_add_number("Firmware modes: ", (u32)gfx_mode_count());
+            page_add_line("  switch them in the Display app.");
+        } else {
+            page_add_line("This firmware path cannot change modes after boot;");
+            page_add_line("the mode is fixed until the next restart.");
+        }
+        page_add_line("");
+        page_add_line("Plugging a monitor in while running needs a GPU driver");
+        page_add_line("that reads EDID and programs the CRTC, so hotplug is");
+        page_add_line("not supported.  Connect HDMI before power-on.");
     } else if (strcmp(url, "about:wifi") == 0) {
         page_add_line("Wi-Fi");
         page_add_line("=====");
