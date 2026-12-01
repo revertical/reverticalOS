@@ -255,11 +255,17 @@ typedef struct __attribute__((packed)) {
     u64 acpi_rsdp;
     u32 flags;
     u32 reserved;
+    u32 display_modes;
+    u32 display_flags;
+    u64 gop_ptr;
+    u32 mode_w[64];
+    u32 mode_h[64];
 } BootInfo;
 
 #define BOOTINFO_MAGIC 0x4F425652u
 #define BOOT_DRIVE_UEFI 0xFFFFFFFEu
 #define BOOT_FLAG_UEFI 0x00000001u
+#define BOOT_DISPLAY_SWITCHABLE 0x0001u
 
 static EFI_SYSTEM_TABLE *ST;
 static EFI_BOOT_SERVICES *BS;
@@ -437,6 +443,29 @@ static int load_kernel(EFI_FILE *file, u64 size, u32 *out_size)
 static EFI_GRAPHICS_OUTPUT_PROTOCOL *gop;
 static EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *gop_info;
 
+/* Every mode the firmware will switch to, captured while boot services are
+   still alive.  The kernel lists these and applies one with the protocol's
+   SetMode, which is how an HDMI monitor attached at boot can be moved to its
+   own resolution without rebooting. */
+#define DISP_MAX 64
+static u32 disp_w[DISP_MAX];
+static u32 disp_h[DISP_MAX];
+static u32 disp_count;
+
+static void record_mode(EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *info)
+{
+    u32 w = info->horizontal_resolution;
+    u32 h = info->vertical_resolution;
+    if (disp_count >= DISP_MAX)
+        return;
+    for (u32 i = 0; i < disp_count; i++)
+        if (disp_w[i] == w && disp_h[i] == h)
+            return;
+    disp_w[disp_count] = w;
+    disp_h[disp_count] = h;
+    disp_count++;
+}
+
 static int choose_mode(void)
 {
     if (!gop || !gop->mode)
@@ -453,12 +482,15 @@ static int choose_mode(void)
             continue;
         if (info->pixel_format == 2)          /* BitMask: kernel cannot use */
             continue;
-        if (info->horizontal_resolution > 1600 ||
+        /* 1920x1200 covers 1080p and 16:10 laptop panels, which is what an
+           HDMI monitor or the internal panel offers. */
+        if (info->horizontal_resolution > 1920 ||
             info->vertical_resolution > 1200)
             continue;
         if (info->horizontal_resolution < 640 ||
             info->vertical_resolution < 480)
             continue;
+        record_mode(info);
         u64 pixels = (u64)info->horizontal_resolution *
                      info->vertical_resolution;
         /* The compositor writes 0x00RRGGBB words, which is exactly
@@ -651,6 +683,13 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
     bi->boot_drive = BOOT_DRIVE_UEFI;
     bi->acpi_rsdp = find_rsdp();
     bi->flags = BOOT_FLAG_UEFI;
+    bi->display_modes = disp_count;
+    bi->display_flags = BOOT_DISPLAY_SWITCHABLE;
+    bi->gop_ptr = (u64)(uintptr_t)gop;
+    for (u32 i = 0; i < disp_count && i < 64; i++) {
+        bi->mode_w[i] = disp_w[i];
+        bi->mode_h[i] = disp_h[i];
+    }
 
     char line[32];
     hex64(bi->fb_phys, line);

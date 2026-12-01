@@ -537,6 +537,17 @@ set_video_mode:
 ;  Boot info structure at 0x7000
 ; ============================================================================
 fill_bootinfo:
+    ; Clear the whole structure first: the kernel reads the display-mode
+    ; table even when the BIOS path leaves it empty, and stale RAM there
+    ; would look like hardware.
+    push    es
+    xor     ax, ax
+    mov     es, ax
+    mov     di, 0x7000
+    xor     eax, eax
+    mov     ecx, 640 / 4
+    rep stosd
+    pop     es
     mov     dword [0x7000], 'RVBO'
     mov     eax, [best_phys]
     mov     [0x7004], eax

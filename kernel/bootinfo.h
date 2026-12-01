@@ -24,7 +24,18 @@ typedef struct __attribute__((packed)) BootInfo {
     u64 acpi_rsdp;      /* 0 when the firmware did not provide one */
     u32 flags;
     u32 reserved;
+    /* Display modes the firmware offered, captured by the UEFI loader while
+       boot services are still available.  display_modes is 0 on the BIOS
+       path, where the kernel cannot switch modes at runtime. */
+    u32 display_modes;
+    u32 display_flags;
+    u64 gop_ptr;        /* EFI_GRAPHICS_OUTPUT_PROTOCOL *, UEFI only */
+    u32 mode_w[64];
+    u32 mode_h[64];
 } BootInfo;
+
+#define BOOTINFO_BYTES 640u   /* zeroed by both loaders before filling */
+#define BOOT_DISPLAY_SWITCHABLE 0x0001u
 
 #define BOOTINFO_MAGIC 0x4F425652u   /* 'RVBO' */
 

@@ -28,7 +28,7 @@
 #include "accounts.h"
 #include "power.h"
 
-#define APP_COUNT 6
+#define APP_COUNT 7
 #define DOCK_APPS 4
 enum {
     APP_BROWSER = 0,
@@ -36,7 +36,8 @@ enum {
     APP_SETTINGS,
     APP_AI,
     APP_INSTALLER,
-    APP_CONSOLE
+    APP_CONSOLE,
+    APP_DISPLAY
 };
 
 #define C_INK       0x16213Bu
@@ -158,6 +159,7 @@ static int app_browser_click(int x, int y, int w, int h, int mx, int my);
 static void browser_navigate(const char *url, int w, int record);
 static int browser_url_focused(void);
 static int app_settings_click(int x, int y, int w, int h, int mx, int my);
+static int app_display_click(int x, int y, int w, int h, int mx, int my);
 static void app_installer_body(int x, int y, int w, int h);
 static int app_installer_click(int x, int y, int w, int h, int mx, int my);
 static int installed_marker(void);
@@ -194,7 +196,7 @@ static int clock_hour = -1, clock_minute = -1, clock_day = -1;
 
 static const char *app_names[APP_COUNT] = {
     "Browser", "Files", "Settings", "Revertical AI", "Installer",
-    "Program Output"
+    "Program Output", "Display"
 };
 
 static int S(int v)
@@ -1064,10 +1066,13 @@ static void browser_about(const char *url)
         page_add_line("ReverticalOS Browser");
         page_add_line("===================");
         page_add_line("");
-        page_add_line("Type an http:// address in the bar above and press Enter.");
+        page_add_line("Type an http:// or https:// address in the bar above");
+        page_add_line("and press Enter.");
         page_add_line("The stack is e1000 + ARP + IPv4 + DHCP + DNS + TCP +");
-        page_add_line("HTTP/1.1, all written from scratch. No TLS yet, so use");
-        page_add_line("plain http:// URLs.");
+        page_add_line("TLS 1.2 + HTTP/1.1, all written from scratch. HTTPS uses");
+        page_add_line("ECDHE X25519, AES-128-GCM and SHA-256, and does not");
+        page_add_line("verify certificates, so treat it as transport privacy"); 
+        page_add_line("rather than proof of identity.");
         page_add_line("");
         page_add("Network: ");
         page_add_line(net_status_line());
@@ -1076,6 +1081,7 @@ static void browser_about(const char *url)
         page_add_link("RevertiaNet (Wi-Fi intranet)", "http://revertical.local/");
         page_add_link("Applications on RevertiaNet", "http://revertical.local/apps");
         page_add_link("neverssl.com (wired HTTP test)", "http://neverssl.com/");
+        page_add_link("api.groq.com (HTTPS test)", "https://api.groq.com/");
         page_add_link("Network details", "about:net");
         page_add_link("Wi-Fi state", "about:wifi");
         page_add_link("Displays", "about:display");
@@ -1128,7 +1134,8 @@ static void browser_navigate(const char *url, int w, int record)
         browser_status[n] = 0;
     } else {
         char full[URL_MAX + 8];
-        if (starts_with_ci(browser_url, "http://")) {
+        if (starts_with_ci(browser_url, "http://") ||
+            starts_with_ci(browser_url, "https://")) {
             memcpy(full, browser_url, (size_t)i + 1);
         } else {
             const char *scheme = "http://";
@@ -1155,8 +1162,9 @@ static void browser_navigate(const char *url, int w, int record)
             page_add_line(browser_url);
             page_add_line("");
             page_add_line("The server answered, but not with a 200 page.");
-            page_add_line("Redirects and HTTPS are not implemented, so a");
-            page_add_line("site that upgrades to https:// stops here.");
+            page_add_line("Redirects are not implemented, so a site that");
+            page_add_line("moves to another address stops here. Put the");
+            page_add_line("new address in the bar and press Enter.");
         } else {
             page_reset();
             page_add_line("Could not load the page");
@@ -1171,7 +1179,8 @@ static void browser_navigate(const char *url, int w, int record)
             page_add_line("Wi-Fi: ");
             page_add_line(wifi_status());
             page_add_line("");
-            page_add_line("Only http:// URLs work; there is no TLS stack yet.");
+            page_add_line("Both http:// and https:// addresses work. HTTPS");
+            page_add_line("uses TLS 1.2 without certificate checks.");
         }
         browser_status[0] = 0;
         int n = 0;
@@ -2331,6 +2340,94 @@ static void app_settings_body(int x, int y, int w, int h)
 }
 
 /* ------------------------------------------------------------------------- */
+/*  App: Display                                                              */
+/* ------------------------------------------------------------------------- */
+static void mode_text(char *out, u32 w, u32 h)
+{
+    int n = 0, k = 0;
+    char tmp[12];
+    do { tmp[k++] = (char)('0' + w % 10u); w /= 10u; } while (w);
+    while (k) out[n++] = tmp[--k];
+    out[n++] = ' ';
+    out[n++] = 'x';
+    out[n++] = ' ';
+    k = 0;
+    do { tmp[k++] = (char)('0' + h % 10u); h /= 10u; } while (h);
+    while (k) out[n++] = tmp[--k];
+    out[n] = 0;
+}
+
+#define DISPLAY_ROWS_Y S(86)
+#define DISPLAY_ROW_H  S(22)
+#define DISPLAY_MAX_ROWS 11
+
+static void app_display_body(int x, int y, int w, int h)
+{
+    (void)h;
+    int right = x + w - S(6);
+
+    text_at(&g_font_ui13, x + S(4), y + S(14), "ACTIVE MODE", C_MUTED, 215);
+    text_at(&g_font_title19, x + S(4), y + S(40), gfx_mode_text(),
+            C_INK, 250);
+    text_at(&g_font_ui13, right - tw(&g_font_ui13, "firmware"), y + S(40),
+            "firmware", C_MUTED, 200);
+
+    if (!gfx_can_switch()) {
+        text_at(&g_font_ui13, x + S(4), y + S(64),
+                "Switching at runtime needs UEFI firmware.", C_MUTED, 220);
+        return;
+    }
+
+    settings_section(x + S(4), y + S(74), "AVAILABLE MODES");
+
+    int count = gfx_mode_count();
+    int cur = gfx_mode_current();
+    int shown = count > DISPLAY_MAX_ROWS ? DISPLAY_MAX_ROWS : count;
+    for (int i = 0; i < shown; i++) {
+        u32 mw = 0, mh = 0;
+        if (gfx_mode_get(i, &mw, &mh) != 0)
+            continue;
+        int yy = y + DISPLAY_ROWS_Y + i * DISPLAY_ROW_H;
+        if (i == cur)
+            gfx_fill_round(x + S(2), yy - S(1), w - S(6),
+                           DISPLAY_ROW_H - S(2), S(7), 0xE8F0FE, 245);
+        char label[24];
+        mode_text(label, mw, mh);
+        text_at(&g_font_ui13, x + S(14), yy + S(15), label, C_INK, 245);
+        if (i == cur)
+            text_at(&g_font_ui13, right - tw(&g_font_ui13, "current"),
+                    yy + S(15), "current", C_ACCENT, 235);
+    }
+
+    text_fit(&g_font_ui13, x + S(4), y + DISPLAY_ROWS_Y +
+             shown * DISPLAY_ROW_H + S(16),
+             "Click a mode to apply it.  A monitor plugged in at boot is",
+             w - S(8), 0x8A94AE, 210);
+    text_fit(&g_font_ui13, x + S(4), y + DISPLAY_ROWS_Y +
+             shown * DISPLAY_ROW_H + S(32),
+             "driven by the firmware; hotplug needs a GPU driver.",
+             w - S(8), 0x8A94AE, 210);
+}
+
+static int app_display_click(int x, int y, int w, int h, int mx, int my)
+{
+    (void)h;
+    if (!gfx_can_switch())
+        return 0;
+    int count = gfx_mode_count();
+    int shown = count > DISPLAY_MAX_ROWS ? DISPLAY_MAX_ROWS : count;
+    for (int i = 0; i < shown; i++) {
+        int yy = y + DISPLAY_ROWS_Y + i * DISPLAY_ROW_H;
+        if (point_in(x + S(2), yy - S(1), w - S(6), DISPLAY_ROW_H, mx, my)) {
+            if (gfx_set_mode(i) == 0)
+                ui_display_changed();
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------------- */
 /*  App: Revertical AI (shell)                                                */
 /* ------------------------------------------------------------------------- */
 static void app_ai_body(int x, int y, int w, int h)
@@ -2843,7 +2940,7 @@ static void draw_window(int app)
     gfx_panel(x, y, w->w, w->h, S(17), C_PANEL, 247, 0xFFFFFF, 200);
 
     static const u32 tints[APP_COUNT] = {
-        C_TEAL, C_ACCENT, 0x6E7E9Eu, C_PINK, 0x2F9B8Fu, 0x2FBF71u
+        C_TEAL, C_ACCENT, 0x6E7E9Eu, C_PINK, 0x2F9B8Fu, 0x2FBF71u, 0xE8A33Du
     };
     draw_badge(x + S(24), y + S(26), tints[app], S(6));
     text_at(&g_font_ui15sb, x + S(40), y + S(31), app_names[app],
@@ -2867,6 +2964,7 @@ static void draw_window(int app)
     case APP_AI:       app_ai_body(cx, cy, cw, ch); break;
     case APP_INSTALLER: app_installer_body(cx, cy, cw, ch); break;
     case APP_CONSOLE:  app_console_body(cx, cy, cw, ch); break;
+    case APP_DISPLAY:  app_display_body(cx, cy, cw, ch); break;
     }
     gfx_reset_clip();
 }
@@ -2937,7 +3035,7 @@ static void draw_dock(void)
 
     static const char *tips[APP_COUNT] = {
         "Browser", "Files", "Settings", "Revertical AI", "Installer",
-        "Program Output"
+        "Program Output", "Display"
     };
     for (int i = 0; i < DOCK_APPS; i++) {
         int ix = L.dock_ix[i];
@@ -3292,7 +3390,7 @@ static void draw_start_menu(void)
     gfx_fill_rect(x + S(12), y + S(32), w - S(24), 1, C_LINE);
 
     static const u32 tints[APP_COUNT] = {
-        C_TEAL, C_ACCENT, 0x6E7E9Eu, C_PINK, 0x2F9B8Fu, 0x2FBF71u
+        C_TEAL, C_ACCENT, 0x6E7E9Eu, C_PINK, 0x2F9B8Fu, 0x2FBF71u, 0xE8A33Du
     };
 
     for (int i = 0; i < START_ENTRIES; i++) {
@@ -3978,6 +4076,14 @@ static void handle_click(void)
                 return;
             }
         }
+        if (app == APP_DISPLAY) {
+            int bx = w->x + S(14), by = w->y + S(58);
+            int bw = w->w - S(28), bh = w->h - S(72);
+            if (app_display_click(bx, by, bw, bh, mx, my)) {
+                focus_app(app);
+                return;
+            }
+        }
 
         focus_app(app);
         if (my < w->y + S(50)) {
@@ -4335,6 +4441,25 @@ static void draw_input_diag(void)
             "PS/2 input diagnostics", C_INK, 245);
     text_fit(&g_font_ui13, x + S(26), y + S(45), mouse_status(),
              w - S(40), 0x4A5670, 235);
+}
+
+void ui_display_changed(void)
+{
+    /* The framebuffer was re-pointed by the new mode: nothing on screen is
+       valid any more, so drop the cursor save-under, rebuild the layout for
+       the new size and repaint in full. */
+    cursor_saved = 0;
+    mouse_init((int)gfx.width / 2, (int)gfx.height / 2,
+               (int)gfx.width - 1, (int)gfx.height - 1);
+    layout_rebuild();
+    for (int i = 0; i < APP_COUNT; i++) {
+        if (!wins[i].open)
+            continue;
+        window_defaults(i);
+        wins[i].open = 1;
+        wins[i].minimized = 0;
+    }
+    scene_pending = 1;
 }
 
 void ui_render(void)

@@ -5,4 +5,8 @@ void ui_init(void);
 void ui_render(void);
 void ui_run(void) __attribute__((noreturn));
 
+/* Called after the framebuffer mode changes: recompute the layout, re-place
+   the windows for the new screen size and repaint from scratch. */
+void ui_display_changed(void);
+
 #endif

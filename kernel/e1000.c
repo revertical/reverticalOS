@@ -226,13 +226,13 @@ int e1000_init(void)
     present = 0;
     /* Walk the whole PCI space: an Intel ethernet controller can sit behind a
        bridge on a bus above 0 and it is not always function 0. */
-    for (int b = 0; b < 8 && bus < 0; b++) {
+    for (int b = 0; b < PCI_BUSES && bus < 0; b++) {
         for (int d = 0; d < 32 && bus < 0; d++) {
             for (int f = 0; f < 8; f++) {
                 u32 id = pci_read32(b, d, f, 0);
                 if ((id & 0xFFFFu) == 0xFFFFu || (id & 0xFFFFu) != 0x8086u)
                     continue;
-                u8 base = (u8)(pci_read32(b, d, f, PCI_CLASS) >> 24);
+                u8 base = (u8)((pci_read32(b, d, f, PCI_CLASS) >> 16) & 0xFF);
                 u16 did = (u16)(id >> 16);
                 if (base != 0x02 || !e1000_supported(did))
                     continue;

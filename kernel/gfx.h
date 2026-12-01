@@ -21,6 +21,15 @@ void gfx_init(const BootInfo *bi);
 /* Active framebuffer mode as text, e.g. "1920x1080 32bpp". */
 const char *gfx_mode_text(void);
 u32 gfx_framebuffer_mb(void);
+
+/* Display modes reported by the firmware.  Only the UEFI path can switch
+   them: the BIOS VBE path writes a mode once at boot and has no runtime
+   entry back into the firmware video BIOS. */
+int  gfx_mode_count(void);
+int  gfx_mode_get(int index, u32 *w, u32 *h);
+int  gfx_mode_current(void);
+int  gfx_can_switch(void);
+int  gfx_set_mode(int index);
 void gfx_load_backgrounds(void);
 void gfx_fonts_init(void);
 

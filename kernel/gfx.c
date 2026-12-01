@@ -11,6 +11,17 @@ static u32 buffer_wall[MAX_W * MAX_H];
 static u32 buffer_boot[MAX_W * MAX_H];
 static u32 gfx_bpp = 32;
 
+/* Firmware display table, captured by the UEFI loader. */
+static u32 mode_w[64];
+static u32 mode_h[64];
+static int mode_count;
+static u64 gop_proto;
+static int display_switchable;
+static int wallpaper_cached;
+static RvImage wall_src;
+static int bootbg_cached;
+static RvImage boot_src;
+
 Gfx gfx;
 
 static int clip_x0, clip_y0, clip_x1, clip_y1;
@@ -96,6 +107,21 @@ void gfx_init(const BootInfo *bi)
     gfx.stride = bi->pitch / 4;
     gfx_bpp = bi->bpp ? bi->bpp : 32u;
     gfx.fb = (u32 *)(uintptr_t)bi->fb_phys;
+
+    mode_count = 0;
+    gop_proto = 0;
+    display_switchable = 0;
+    if ((bi->flags & BOOT_FLAG_UEFI) && bi->display_modes) {
+        u32 n = bi->display_modes;
+        if (n > 64) n = 64;
+        for (u32 i = 0; i < n; i++) {
+            mode_w[i] = bi->mode_w[i];
+            mode_h[i] = bi->mode_h[i];
+        }
+        mode_count = (int)n;
+        gop_proto = bi->gop_ptr;
+        display_switchable = (bi->display_flags & BOOT_DISPLAY_SWITCHABLE) != 0;
+    }
     gfx_clear_root_clip();
     gfx.back = buffer_back;
     gfx.wallpaper = buffer_wall;
@@ -203,17 +229,116 @@ u32 gfx_framebuffer_mb(void)
     return (bytes + (1024u * 1024u) - 1u) / (1024u * 1024u);
 }
 
+/* ------------------------------------------------------------------------- */
+/*  Display modes                                                            */
+/* ------------------------------------------------------------------------- */
+/* Firmware structures, EFIAPI (Microsoft x64) calling convention.  Only the
+   fields the kernel needs are declared; the layout matches EDK2. */
+typedef struct {
+    u32 version;
+    u32 hres;
+    u32 vres;
+    u32 pixfmt;
+    u32 mask[4];
+    u32 ppsl;
+    u32 pad;
+} GopInfo;
+
+typedef struct {
+    u32 max_mode;
+    u32 mode;
+    GopInfo *info;
+    u64 size_of_info;
+    u64 fb_base;
+    u64 fb_size;
+} GopMode;
+
+typedef struct {
+    u64 (__attribute__((ms_abi)) *query_mode)(void *self, u32 num,
+                                              u64 *size, GopInfo **info);
+    u64 (__attribute__((ms_abi)) *set_mode)(void *self, u32 num);
+    void *blt;
+    GopMode *mode;
+} GopProto;
+
+int gfx_mode_count(void) { return mode_count; }
+
+int gfx_mode_get(int index, u32 *w, u32 *h)
+{
+    if (index < 0 || index >= mode_count)
+        return -1;
+    if (w) *w = mode_w[index];
+    if (h) *h = mode_h[index];
+    return 0;
+}
+
+int gfx_mode_current(void)
+{
+    for (int i = 0; i < mode_count; i++)
+        if (mode_w[i] == gfx.width && mode_h[i] == gfx.height)
+            return i;
+    return -1;
+}
+
+int gfx_can_switch(void) { return display_switchable && gop_proto != 0; }
+
+int gfx_set_mode(int index)
+{
+    if (!gfx_can_switch() || index < 0 || index >= mode_count)
+        return -1;
+    if (mode_w[index] == gfx.width && mode_h[index] == gfx.height)
+        return 0;
+
+    GopProto *gop = (GopProto *)(uintptr_t)gop_proto;
+    if (!gop->set_mode || !gop->mode)
+        return -1;
+
+    if (gop->set_mode(gop, (u32)index) != 0) {
+        serial_write("gfx: SetMode refused\r\n");
+        return -1;
+    }
+
+    GopMode *m = gop->mode;
+    if (!m || !m->info || m->fb_base == 0)
+        return -1;
+    if (m->info->hres == 0 || m->info->vres == 0 ||
+        m->info->hres > MAX_W || m->info->vres > MAX_H)
+        return -1;
+
+    gfx.width = m->info->hres;
+    gfx.height = m->info->vres;
+    gfx.stride = m->info->ppsl ? m->info->ppsl : m->info->hres;
+    gfx.fb = (u32 *)(uintptr_t)m->fb_base;
+    gfx_bpp = 32;
+
+    gfx_clear_root_clip();
+    gfx_reset_clip();
+    gfx_load_backgrounds();
+
+    serial_write("gfx: mode -> ");
+    serial_write(gfx_mode_text());
+    serial_write("\r\n");
+    return 0;
+}
+
 void gfx_load_backgrounds(void)
 {
-    RvImage img;
-    if (!asset_load(ASSET_WALLPAPER, &img)) {
-        serial_write("gfx: wallpaper missing\r\n");
-        for (;;) __asm__ volatile ("cli; hlt");
+    /* The decoded images are kept from the first call.  Re-decoding on every
+       mode change would leak the asset arena, and the source pixels do not
+       change with the screen size. */
+    if (!wallpaper_cached) {
+        if (!asset_load(ASSET_WALLPAPER, &wall_src)) {
+            serial_write("gfx: wallpaper missing\r\n");
+            for (;;) __asm__ volatile ("cli; hlt");
+        }
+        wallpaper_cached = 1;
+        if (asset_load(ASSET_BOOTBG, &boot_src))
+            bootbg_cached = 1;
     }
-    scale_cover(&img, gfx.wallpaper, (int)gfx.width, (int)gfx.height);
+    scale_cover(&wall_src, gfx.wallpaper, (int)gfx.width, (int)gfx.height);
 
-    if (asset_load(ASSET_BOOTBG, &img))
-        scale_cover(&img, gfx.bootbg, (int)gfx.width, (int)gfx.height);
+    if (bootbg_cached)
+        scale_cover(&boot_src, gfx.bootbg, (int)gfx.width, (int)gfx.height);
     else
         memset(gfx.bootbg, 0, gfx.width * gfx.height * 4);
 

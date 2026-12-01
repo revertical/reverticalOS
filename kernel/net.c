@@ -10,6 +10,7 @@
  */
 
 #include "net.h"
+#include "tls.h"
 #include "e1000.h"
 #include "wifi.h"
 #include "string.h"
@@ -1175,6 +1176,49 @@ static int buf_put_u32(char *dst, int n, int max, u32 v)
     return n;
 }
 
+/* ------------------------------------------------------------------------- */
+/*  TLS transport over the TCP connection                                     */
+/* ------------------------------------------------------------------------- */
+/* Only one secure request runs at a time: the stack is single threaded and
+   the buffers are large, so the session lives in BSS rather than the heap. */
+static TlsConn tls_session;
+static struct {
+    TcpConn *conn;
+    int consumed;
+    u64 deadline;
+} tls_rx;
+
+static const char *http_tls_error;
+
+static int tls_tr_send(void *ctx, const void *data, u32 len)
+{
+    (void)ctx;
+    tcp_send_data(tls_rx.conn, data, len);
+    return 0;
+}
+
+static int tls_tr_recv(void *ctx, void *buf, u32 max)
+{
+    (void)ctx;
+    TcpConn *c = tls_rx.conn;
+    for (;;) {
+        int fresh = c->rxlen - tls_rx.consumed;
+        if (fresh > 0) {
+            u32 n = (u32)fresh;
+            if (n > max)
+                n = max;
+            memcpy(buf, c->rx + tls_rx.consumed, n);
+            tls_rx.consumed += (int)n;
+            return (int)n;
+        }
+        if (c->state == TS_CLOSED || c->got_fin)
+            return -1;
+        if (timer_ms() > tls_rx.deadline)
+            return -1;
+        net_poll();
+    }
+}
+
 /* Send one HTTP/1.1 request and read the whole response, keeping the
    connection open for exactly one request (Connection: close).  ``req->out``
    receives the body; ``*status`` receives the numeric status code. */
@@ -1183,6 +1227,33 @@ int net_http_request(NetIf *ifp, u32 host, u16 port,
 {
     TcpConn *c = tcp_connect(ifp, host, port, req->timeout_ms);
     if (!c) return -1;
+
+    /* Port 443 is served by the TLS client; everything else stays plain.
+       Certificate validation is not implemented, so this protects the
+       traffic on the wire but not against an active attacker. */
+    TlsConn *tls = 0;
+    http_tls_error = 0;
+    if (port == 443) {
+        tls_rx.conn = c;
+        tls_rx.consumed = 0;
+        tls_rx.deadline = timer_ms() + (u64)req->timeout_ms;
+
+        TlsTransport tr;
+        tr.send = tls_tr_send;
+        tr.recv = tls_tr_recv;
+        tr.now_ms = 0;
+        tr.ctx = 0;
+
+        int r = tls_connect(&tls_session, &tr, req->host ? req->host : "");
+        if (r != 0) {
+            http_tls_error = tls_error_text(r);
+            tcp_close(c);
+            if (req->out && req->max > 0) req->out[0] = 0;
+            if (status) *status = 0;
+            return -4;
+        }
+        tls = &tls_session;
+    }
 
     char head[768];
     int n = 0;
@@ -1209,28 +1280,54 @@ int net_http_request(NetIf *ifp, u32 host, u16 port,
         n = buf_put(head, n, (int)sizeof(head), req->headers);
     n = buf_put(head, n, (int)sizeof(head), "\r\n");
 
-    tcp_send_data(c, head, (u32)n);
-    if (req->body && req->body_len)
-        tcp_send_data(c, req->body, req->body_len);
+    if (tls) {
+        if (tls_write(tls, head, (u32)n) < 0 ||
+            (req->body && req->body_len &&
+             tls_write(tls, req->body, req->body_len) < 0)) {
+            http_tls_error = "TLS write failed";
+            tcp_close(c);
+            if (req->out && req->max > 0) req->out[0] = 0;
+            if (status) *status = 0;
+            return -4;
+        }
+    } else {
+        tcp_send_data(c, head, (u32)n);
+        if (req->body && req->body_len)
+            tcp_send_data(c, req->body, req->body_len);
+    }
 
     char *out = req->out;
     int max = req->max;
     int got = 0;
     u64 start = timer_ms();
-    while (timer_ms() - start < (u64)req->timeout_ms) {
-        net_poll();
-        int fresh = c->rxlen - got;
-        if (fresh > 0) {
-            int room = max - got - 1;
-            if (fresh > room) fresh = room;
-            if (fresh > 0) {
-                memcpy(out + got, c->rx + got, (size_t)fresh);
-                got += fresh;
-            }
-            if (got >= max - 1) break;
+
+    if (tls) {
+        /* tls_read returns plaintext, so the buffer holds exactly what the
+           HTTP parser expects. */
+        while (got < max - 1) {
+            int n = tls_read(tls, out + got, (u32)(max - 1 - got));
+            if (n <= 0)
+                break;
+            got += n;
         }
-        if (c->got_fin) break;
-        if (c->state == TS_CLOSED) break;
+        if (got > 0)
+            tls_close(tls);
+    } else {
+        while (timer_ms() - start < (u64)req->timeout_ms) {
+            net_poll();
+            int fresh = c->rxlen - got;
+            if (fresh > 0) {
+                int room = max - got - 1;
+                if (fresh > room) fresh = room;
+                if (fresh > 0) {
+                    memcpy(out + got, c->rx + got, (size_t)fresh);
+                    got += fresh;
+                }
+                if (got >= max - 1) break;
+            }
+            if (c->got_fin) break;
+            if (c->state == TS_CLOSED) break;
+        }
     }
 
     tcp_close(c);
@@ -1300,10 +1397,17 @@ static int http_parse_url(const char *url, char *host, int hostlen,
                           char *path, int pathlen, int *port)
 {
     const char *p = url;
-    if (!(p[0] == 'h' && p[1] == 't' && p[2] == 't' && p[3] == 'p' &&
-          p[4] == ':' && p[5] == '/' && p[6] == '/'))
+    int secure = 0;
+    if (p[0] == 'h' && p[1] == 't' && p[2] == 't' && p[3] == 'p' &&
+        p[4] == ':' && p[5] == '/' && p[6] == '/') {
+        p += 7;
+    } else if (p[0] == 'h' && p[1] == 't' && p[2] == 't' && p[3] == 'p' &&
+               p[4] == 's' && p[5] == ':' && p[6] == '/' && p[7] == '/') {
+        secure = 1;
+        p += 8;
+    } else {
         return -1;
-    p += 7;
+    }
 
     int hn = 0;
     while (*p && *p != '/' && *p != ':' && hn < hostlen - 1)
@@ -1311,7 +1415,7 @@ static int http_parse_url(const char *url, char *host, int hostlen,
     host[hn] = 0;
     if (!hn) return -1;
 
-    *port = 80;
+    *port = secure ? 443 : 80;
     if (*p == ':') {
         p++;
         *port = 0;
@@ -1332,12 +1436,7 @@ static int http_resolve_url(const char *url, const HttpRequest *req,
                             char *err, int errlen)
 {
     if (http_parse_url(url, host, hostlen, path, pathlen, port_out) < 0) {
-        const char *u = url;
-        if (u[0] == 'h' && (u[4] == 's'))
-            set_err(err, errlen, "HTTPS needs the TLS stack, which is not "
-                                 "built in yet");
-        else
-            set_err(err, errlen, "Only http:// URLs are supported");
+        set_err(err, errlen, "Only http:// and https:// URLs are supported");
         return -1;
     }
 
@@ -1402,6 +1501,8 @@ int net_http_url(const char *url, char *out, int max, char *err, int errlen,
     if (rc < 0 && rc != -3 && errlen > 0) {
         const char *e = rc == -1 ? "Connection failed or timed out"
                                  : "Malformed HTTP response";
+        if (rc == -4 && http_tls_error)
+            e = http_tls_error;
         set_err(err, errlen, e);
     }
     if (rc >= 0 && status >= 300 && errlen > 0)
@@ -1433,6 +1534,8 @@ int net_http_url_ex(const char *url, const HttpRequest *req,
     if (rc < 0 && errlen > 0) {
         const char *e = rc == -1 ? "Connection failed or timed out"
                                  : "Malformed HTTP response";
+        if (rc == -4 && http_tls_error)
+            e = http_tls_error;
         set_err(err, errlen, e);
     }
     return rc >= 0 && status >= 300 ? -status : rc;

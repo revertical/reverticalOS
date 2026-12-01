@@ -151,15 +151,18 @@ static void detect_radio(void)
     radio_present = 0;
     copy_str(radio_name, "none", sizeof(radio_name));
 
-    for (int b = 0; b < 8; b++) {
+    for (int b = 0; b < PCI_BUSES; b++) {
         for (int d = 0; d < 32; d++) {
             for (int f = 0; f < 8; f++) {
                 u32 id = pci_read32(b, d, f, 0);
                 u16 vendor = (u16)(id & 0xFFFFu);
                 if (vendor == 0xFFFFu)
                     continue;
+                /* Base class 0x02 (network), subclass 0x80 (other).  Getting
+                   these offsets wrong is why a real Intel card was invisible:
+                   bits 24-31 are the revision, not the class. */
                 u32 cls = pci_read32(b, d, f, PCI_CLASS);
-                if (((cls >> 24) & 0xFF) != 0x02 || ((cls >> 16) & 0xFF) != 0x80)
+                if (((cls >> 16) & 0xFF) != 0x02 || ((cls >> 8) & 0xFF) != 0x80)
                     continue;
 
                 u16 device = (u16)(id >> 16);
@@ -173,9 +176,29 @@ static void detect_radio(void)
                         break;
                     }
                 }
-                if (!name)
-                    name = "wireless controller";
-                copy_str(radio_name, name, sizeof(radio_name));
+                if (name) {
+                    copy_str(radio_name, name, sizeof(radio_name));
+                } else {
+                    /* Unknown card: keep the IDs so the report is actionable
+                       instead of just saying "wireless controller". */
+                    static const char hex[] = "0123456789ABCDEF";
+                    char tmp[40];
+                    int n = 0;
+                    if (vendor == 0x8086) {
+                        const char *p = "Intel wireless ";
+                        while (*p && n < 20) tmp[n++] = *p++;
+                    } else {
+                        const char *p = "wireless ";
+                        while (*p && n < 20) tmp[n++] = *p++;
+                    }
+                    for (int i = 0; i < 4 && n < 30; i++)
+                        tmp[n++] = hex[(vendor >> (12 - i * 4)) & 0xF];
+                    tmp[n++] = ':';
+                    for (int i = 0; i < 4 && n < 34; i++)
+                        tmp[n++] = hex[(device >> (12 - i * 4)) & 0xF];
+                    tmp[n] = 0;
+                    copy_str(radio_name, tmp, sizeof(radio_name));
+                }
                 radio_present = 1;
                 return;
             }

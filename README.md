@@ -193,8 +193,9 @@ is preferred, and the UI scales with the display height.
   named imports/exports, RELA-based relocations, private stacks and a kernel API
 - Intel PRO/1000 (e1000) polling driver for real laptop parts (I218-LM,
   I219-V and ~170 other IDs), ARP, IPv4, ICMP, UDP, DHCP, DNS, TCP and an
-  HTTP/1.1 client with GET/POST/PUT/HEAD and chunked decoding - all written
-  from scratch, no sockets and no libc
+  HTTP/1.1 client with GET/POST/PUT/HEAD and chunked decoding, plus a TLS 1.2
+  client (X25519, AES-128-GCM, SHA-256) for `https://` - all written from
+  scratch, no sockets and no libc
 - Wi-Fi: PCI radio discovery reports the actual card found (or that there is
   none), plus a simulated station for scan, WPA2-PSK association, PBKDF2/HMAC
   key derivation and a four-way handshake
@@ -206,7 +207,8 @@ is preferred, and the UI scales with the display height.
   `/EFI/BOOT/BOOTX64.EFI` and `/KERNEL.BIN`
 
 - Displays: framebuffer modes up to 1920x1200 (1080p included), reported in
-  the browser's `about:display` page with the framebuffer size in megabytes
+  the browser's `about:display` page with the framebuffer size in megabytes,
+  and switchable at runtime on UEFI through the Display app
 - `/Testsuite/panic.rvx`: a module that deliberately faults, so the panic
   screen, register dump and serial log can be checked on demand
 
@@ -596,10 +598,26 @@ reports it - `about:display` shows the mode, the framebuffer size in megabytes
 and a note about external outputs.
 
 An HDMI monitor connected before power-on is set up by the firmware itself, so
-the desktop appears on it at boot. Switching outputs or plugging a monitor in
-while running needs a GPU driver reading the display's EDID and programming the
-CRTC; there is no i915-class driver here, so hotplug switching is not supported
-and `about:display` says so.
+the desktop appears on it at boot.
+
+On UEFI machines the kernel can also switch between the modes the firmware
+offers, without a reboot. The loader records every mode it finds before
+`ExitBootServices` and hands the kernel the graphics protocol pointer; the
+**Display** app lists them and calls `SetMode`, then rebuilds the layout,
+repositions the windows, rescales the wallpaper and repaints at the new size.
+That covers moving between the internal panel and an attached monitor, and
+raising or lowering the resolution.
+
+If the firmware drops the protocol after `ExitBootServices` the switch fails
+and the kernel keeps the mode it booted with, rather than drawing into a
+framebuffer the firmware has taken back.
+
+What it does not do is hotplug: plugging a monitor in while the machine is
+running needs a GPU driver reading the display's EDID and programming the CRTC,
+and there is no i915-class driver here. The BIOS path cannot switch modes at
+runtime at all, because the VBE mode is set once by `stage2` and there is no
+entry back into the firmware video BIOS; the Display app says so instead of
+offering a list it cannot act on.
 
 ## Storage: ATA, AHCI and NVMe
 
@@ -660,19 +678,58 @@ came up.
 
 The request API hands back a `HttpRequest` with the status code, headers and
 body, so a module can talk to a JSON API as easily as the browser fetches a
-page. The stack is wired for a Groq-style `POST /openai/v1/chat/completions`
-call, but there is no TLS stack yet, so it can only reach plain `http://`
-endpoints - `https://api.groq.com` needs TLS and is rejected with a clear
-message rather than hanging.
+page. A URL starting `https://`, or any request to port 443, is carried over
+the TLS client described below, so a Groq-style
+`POST /openai/v1/chat/completions` to `https://api.groq.com` works the same way
+as a plain `http://` one.
 
 There is no socket API. The UI calls `net_http_url()` and the stack polls the
 NIC from `net_poll()` while requests are in flight. `about:net` in the browser
 shows the interface state, MAC, address, gateway, DNS and frame counters.
 
 Once the wired interface has a DHCP lease, `http://neverssl.com/` works through
-VirtualBox NAT. There is no TLS stack, so HTTPS is rejected with a clear error.
-In the installed system the network is set up at boot; the VM harness leaves the
-default NAT adapter attached.
+VirtualBox NAT, and `https://api.groq.com/` answers over TLS. In the installed
+system the network is set up at boot; the VM harness leaves the default NAT
+adapter attached.
+
+## HTTPS: TLS 1.2
+
+`kernel/tls.c` is a from-scratch TLS 1.2 client, about 700 lines, sitting on
+four primitives that are also written here:
+
+- `kernel/sha256.c` - SHA-256, HMAC-SHA-256, HKDF and the TLS PRF
+- `kernel/aes.c` - AES-128 and GCM (GHASH in the bit-reflected order GCM uses)
+- `kernel/x25519.c` - X25519 over GF(2^255-19) in 5x51-bit limbs, using
+  `__int128` for the multiplies so it needs no SSE
+- `kernel/tls.c` - records, handshake, key schedule and alerts
+
+The negotiated suite is ECDHE with X25519 and AES-128-GCM with SHA-256
+(`TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256` or the ECDSA variant). The ClientHello
+advertises SNI, ALPN `http/1.1`, extended master secret, session tickets and a
+full signature-algorithm list. NIST P-256 and P-384 are listed as groups purely
+for compatibility - some terminators, GitHub's included, abort with
+`handshake_failure` when a client offers X25519 alone - but only X25519 is
+implemented, so a server that insists on its own curve fails with an explicit
+error instead of downgrading silently.
+
+**There is no certificate validation.** Nothing checks the chain, the hostname
+or the signature on the ServerKeyExchange, which also means the handshake does
+not have to carry the RSA/ECDSA signature code. That is a deliberate scope
+choice: this exists so the browser and the AI app can reach hosts that refuse
+plain HTTP, and it protects the traffic on the wire. It is not proof of who is
+on the other end, and anything that needs that has to do its own verification.
+
+The transport is a callback table, so the same sources build on the host:
+
+```sh
+tools/hosttest/build.sh      # SHA-256/HMAC, AES-GCM and X25519 vectors
+tools/hosttest/tls.sh api.groq.com 443 /openai/v1/models
+```
+
+The first script checks the primitives against the NIST GCM vectors and the
+RFC 7748 X25519 vectors; the second runs the real client against a live server
+and prints the status line it gets back. Both are how this code was validated
+without booting the kernel.
 
 ## Wi-Fi
 
@@ -727,8 +784,9 @@ toolbar has back, forward and home buttons plus an editable address bar.
 
 HTML is converted to styled text: tags, comments, entities, headings, paragraphs
 and links are handled, scripts and styles are skipped, and anchors become a
-clickable numbered link list at the bottom of the page. There is no CSS layout,
-JavaScript or TLS.
+clickable numbered link list at the bottom of the page. There is no CSS layout
+and no JavaScript; `https://` addresses are fetched over the TLS 1.2 client
+described above.
 
 ## Revertical AI
 
@@ -786,6 +844,10 @@ kernel/usb.c       polled xHCI, HID descriptors, keyboard/mouse/touch
 kernel/mouse.c     PS/2 mouse, Synaptics/Elan detect, pointer injection
 kernel/e1000.c     Intel PRO/1000 polling driver
 kernel/net.c       ARP/IPv4/ICMP/UDP/DHCP/DNS/TCP/HTTP stack
+kernel/tls.c       TLS 1.2 client (records, handshake, key schedule)
+kernel/sha256.c    SHA-256, HMAC, HKDF, TLS PRF
+kernel/aes.c       AES-128 and AES-GCM
+kernel/x25519.c    X25519 key exchange
 kernel/wifi.c      PCI radio discovery, simulated scan, WPA2-PSK supplicant
 kernel/sha1.c      SHA-1, HMAC-SHA-1, PBKDF2
 kernel/kbd.c       polled PS/2 keyboard
