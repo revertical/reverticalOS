@@ -17,6 +17,8 @@ KERNEL_HDR      equ 0x4C00
 KERNEL_LOAD_SEG equ 0x1000          ; BIOS bounce buffer, linear 0x10000
 KERNEL_DEST     equ 0x100000        ; kernel is linked at 1 MiB
 KERNEL_MAX      equ 0x180000        ; 1.5 MiB, below BSS at 3 MiB
+FARJMP_SLOT     equ 0x4E00          ; scratch far-pointer, above KERNEL_HDR
+PAGE_TABLES     equ 0x280000        ; above KERNEL_MAX, below kernel .bss
 
 %ifdef CDBOOT
 ; El Torito no-emulation: the ISO is addressed in 2048-byte blocks.
@@ -108,12 +110,29 @@ unreal_pm:
     mov     ax, 0x10
     mov     fs, ax
     mov     gs, ax
+    ; Switch to the 16-bit code descriptor *before* clearing PE.  Returning
+    ; to real mode with a plain far jump keeps the cached 32-bit code
+    ; descriptor on some emulators, and the 16-bit instructions below are
+    ; then decoded as 32-bit.  Loading a D=0 code segment first makes the
+    ; decode width correct no matter what the CPU does with the segment
+    ; cache when PE is cleared.  The target is read from memory so the CPU
+    ; starts a fresh translation block with the new CS.
+    mov     dword [FARJMP_SLOT], unreal_rm
+    mov     word  [FARJMP_SLOT+4], GDT_CODE16
+    jmp     far [FARJMP_SLOT]
+BITS 16
+unreal_rm:
     mov     eax, cr0
     and     eax, ~1
     mov     cr0, eax
-    jmp     0x0000:unreal_rm
-BITS 16
-unreal_rm:
+    ; Back in real mode.  CS still holds GDT_CODE16, and a real-mode
+    ; selector of 0x20 means base 0x200, so any INT would come back to the
+    ; wrong address.  Reload CS with selector 0 through another indirect
+    ; jump; the cached descriptor already has D=0, so it stays 16-bit.
+    mov     dword [FARJMP_SLOT], real_stub
+    mov     word  [FARJMP_SLOT+4], 0x0000
+    jmp     far [FARJMP_SLOT]
+real_stub:
     xor     ax, ax
     mov     ds, ax
     mov     es, ax
@@ -769,11 +788,14 @@ msg_vidfail:   db "Unable to set a VESA video mode.", 13, 10, 0
 msg_halt:      db "Boot halted. Press Ctrl+Alt+Del to restart.", 13, 10, 0
 
 align 8
+GDT_CODE16      equ 0x20            ; 16-bit code, base 0, used for the
+                                    ; return to real mode (see enter_unreal)
 gdt:
     dq 0
     dq 0x00CF9A000000FFFF        ; 0x08: 32-bit code, base 0, limit 4 GiB
     dq 0x00CF92000000FFFF        ; 0x10: data
     dq 0x00AF9A000000FFFF        ; 0x18: 64-bit code
+    dq 0x00009A000000FFFF        ; 0x20: 16-bit code, used to return to real mode
 gdt_end:
 gdt_desc:
     dw gdt_end - gdt - 1
@@ -835,22 +857,22 @@ pm_entry:
     mov     ss, ax
 
     ; ---------------------------------------------------- identity tables ---
-    ; Page tables live at 0x6000, safely below stage 2 itself (0x7E00).
-    ; 0x6000 PML4, 0x6100 PDPT, 0x6200..0x6500 four page directories.
-    ; 2048 entries of 2 MiB map the first 4 GiB, which covers the kernel,
-    ; all low MMIO and the VBE framebuffer.
-    mov     dword [0x6000], 0x00006103
-    mov     dword [0x6004], 0
-    mov     dword [0x6100], 0x00006203
-    mov     dword [0x6104], 0
-    mov     dword [0x6108], 0x00006303
-    mov     dword [0x610C], 0
-    mov     dword [0x6110], 0x00006403
-    mov     dword [0x6114], 0
-    mov     dword [0x6118], 0x00006503
-    mov     dword [0x611C], 0
+    ; The tables sit above the largest kernel image the loader accepts
+    ; (KERNEL_MAX ends at 0x280000) and below the kernel's .bss at
+    ; 0x300000.  They must NOT live at 0x6000: four page directories are
+    ; 16 KiB and would overwrite stage 2 itself at 0x7E00.
+    mov     dword [PAGE_TABLES + 0x0000], 0x00281003
+    mov     dword [PAGE_TABLES + 0x0004], 0
+    mov     dword [PAGE_TABLES + 0x1000], 0x00282003
+    mov     dword [PAGE_TABLES + 0x1004], 0
+    mov     dword [PAGE_TABLES + 0x1008], 0x00283003
+    mov     dword [PAGE_TABLES + 0x100C], 0
+    mov     dword [PAGE_TABLES + 0x1010], 0x00284003
+    mov     dword [PAGE_TABLES + 0x1014], 0
+    mov     dword [PAGE_TABLES + 0x1018], 0x00285003
+    mov     dword [PAGE_TABLES + 0x101C], 0
 
-    mov     edi, 0x6200
+    mov     edi, PAGE_TABLES + 0x2000
     mov     eax, 0x00000083            ; present | rw | 2 MiB page
     mov     ecx, 2048
 .fill_pd:
@@ -870,7 +892,7 @@ pm_entry:
     or      eax, 0x100                 ; LME
     wrmsr
 
-    mov     eax, 0x6000
+    mov     eax, PAGE_TABLES
     mov     cr3, eax
 
     mov     eax, cr0
