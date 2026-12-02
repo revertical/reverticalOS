@@ -144,12 +144,14 @@ static const struct {
 };
 
 static char radio_name[48];
+static char radio_id[12] = "none";
 static int radio_present;
 
 static void detect_radio(void)
 {
     radio_present = 0;
     copy_str(radio_name, "none", sizeof(radio_name));
+    copy_str(radio_id, "none", sizeof(radio_id));
 
     for (int b = 0; b < PCI_BUSES; b++) {
         for (int d = 0; d < 32; d++) {
@@ -199,6 +201,17 @@ static void detect_radio(void)
                     tmp[n] = 0;
                     copy_str(radio_name, tmp, sizeof(radio_name));
                 }
+                /* Keep the PCI IDs: "8086:095A" is what a bug report or a
+                   driver lookup needs, and it is what the panel shows. */
+                static const char hex[] = "0123456789ABCDEF";
+                int n = 0;
+                for (int i = 0; i < 4; i++)
+                    radio_id[n++] = hex[(vendor >> (12 - i * 4)) & 0xF];
+                radio_id[n++] = ':';
+                for (int i = 0; i < 4; i++)
+                    radio_id[n++] = hex[(device >> (12 - i * 4)) & 0xF];
+                radio_id[n] = 0;
+
                 radio_present = 1;
                 return;
             }
@@ -208,18 +221,8 @@ static void detect_radio(void)
 
 int wifi_radio_present(void) { return radio_present; }
 const char *wifi_radio_name(void) { return radio_name; }
-
-/* Short tag for panel headers: the chipset family, or "demo radio". */
-const char *wifi_radio_short(void)
-{
-    if (!radio_present)
-        return "demo radio";
-    if (radio_name[0] == 'I' && radio_name[1] == 'n' && radio_name[2] == 't')
-        return "Intel";
-    const char *p = radio_name;
-    while (*p && *p != ' ') p++;
-    return p == radio_name ? "hardware" : radio_name;
-}
+const char *wifi_radio_id(void) { return radio_id; }
+int wifi_list_is_demo(void) { return 1; }
 
 const char *wifi_mode_text(void)
 {

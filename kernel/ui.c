@@ -20,6 +20,7 @@
 #include "rvfs.h"
 #include "installer.h"
 #include "disk.h"
+#include "blk.h"
 #include "ata.h"
 #include "kbd.h"
 #include "net.h"
@@ -1021,8 +1022,9 @@ static void browser_about(const char *url)
         page_add_line("");
         NetIf *w = net_wifi();
         if (w) {
-            page_add_line(wifi_radio_present() ? "wlan0 (hardware radio, demo APs)"
-                                               : "wlan0 (in-kernel demo radio)");
+            page_add_line(wifi_radio_present()
+                              ? "wlan0 (hardware radio, demo APs, no driver)"
+                              : "wlan0 (in-kernel demo radio)");
             page_add("  IP  ");
             page_add_line(net_ip_text(w->ip));
             page_add("  state ");
@@ -1059,6 +1061,21 @@ static void browser_about(const char *url)
     } else if (strcmp(url, "about:wifi") == 0) {
         page_add_line("Wi-Fi");
         page_add_line("=====");
+        page_add_line(wifi_mode_text());
+        if (wifi_radio_present()) {
+            page_add("  card ");
+            page_add(wifi_radio_name());
+            page_add(" (");
+            page_add(wifi_radio_id());
+            page_add_line(")");
+        }
+        page_add_line("");
+        page_add_line("The kernel cannot scan: enumerating real access points");
+        page_add_line("needs an 802.11 driver with firmware upload, which is");
+        page_add_line("not built in.  The network list in Settings is the");
+        page_add_line("in-kernel demo table, and the supplicant below runs");
+        page_add_line("against it, not against nearby hardware.");
+        page_add_line("");
         page_add_line(wifi_status());
         if (wifi_connected()) {
             page_add_line("");
@@ -2138,12 +2155,33 @@ static void settings_connect(void)
     }
 }
 
+/* The network list is the in-kernel demo table, so it is never described as
+   a scan.  When a real card was found the panel gives it a header block and
+   there is room for two demo rows instead of five. */
+/* The radio block costs three lines, so the list shrinks to fit under it. */
+static int settings_radio_block(void)
+{
+    return wifi_list_is_demo() && wifi_radio_present();
+}
+
+static int settings_rows_y(int y)
+{
+    return y + (settings_radio_block() ? S(207) : S(144));
+}
+
+static int settings_row_count(void)
+{
+    int count = wifi_ap_count();
+    int max = settings_radio_block() ? 2 : 5;
+    return count > max ? max : count;
+}
+
 static int settings_ap_hit(int x, int y, int w, int mx, int my)
 {
-    int rows_y = y + S(144);
+    int rows_y = settings_rows_y(y);
     int rh = S(22);
-    int count = wifi_ap_count();
-    for (int i = 0; i < count && i < 5; i++) {
+    int count = settings_row_count();
+    for (int i = 0; i < count; i++) {
         int yy = rows_y + i * rh;
         if (mx >= x && mx < x + w - S(8) && my >= yy && my < yy + rh)
             return i;
@@ -2266,17 +2304,35 @@ static void app_settings_body(int x, int y, int w, int h)
     draw_switch(right - sw_w, y + S(78), wifi_connected());
 
     gfx_fill_rect(x + S(4), y + S(118), w - S(8), 1, C_LINE);
-    settings_section(x + S(4), y + S(134), "AVAILABLE NETWORKS");
-    {
-        const char *tag = wifi_radio_short();
-        text_at(&g_font_ui13, right - tw(&g_font_ui13, tag), y + S(137),
-                tag, C_MUTED, 205);
+
+    if (settings_radio_block()) {
+        /* There is no 802.11 driver, so the card cannot enumerate the
+           networks around the machine.  Naming the detected radio and
+           saying so is honest; listing demo SSIDs under "available
+           networks" was not. */
+        settings_section(x + S(4), y + S(134), "WI-FI RADIO");
+        text_at(&g_font_ui13, right - tw(&g_font_ui13, wifi_radio_id()),
+                y + S(137), wifi_radio_id(), C_MUTED, 205);
+        text_fit(&g_font_ui15sb, x + S(4), y + S(155), wifi_radio_name(),
+                 w - S(8), C_INK, 245);
+        text_fit(&g_font_ui13, x + S(4), y + S(173),
+                 "No 802.11 driver is built in, so this card cannot scan.",
+                 w - S(8), 0x8A94AE, 215);
+        gfx_fill_rect(x + S(4), y + S(189), w - S(8), 1, C_LINE);
+        settings_section(x + S(4), y + S(197), "DEMO NETWORK");
+    } else if (wifi_list_is_demo()) {
+        /* No card at all: the demo table is all there is, and the short
+           header leaves room for every entry. */
+        settings_section(x + S(4), y + S(134), "DEMO NETWORK");
+        text_at(&g_font_ui13, right - tw(&g_font_ui13, "no radio"),
+                y + S(137), "no radio", C_MUTED, 205);
+    } else {
+        settings_section(x + S(4), y + S(134), "AVAILABLE NETWORKS");
     }
 
-    int rows_y = y + S(144);
+    int rows_y = settings_rows_y(y);
     int rh = S(22);
-    int count = wifi_ap_count();
-    if (count > 5) count = 5;
+    int count = settings_row_count();
     for (int i = 0; i < count; i++) {
         const WifiApInfo *ap = wifi_ap(i);
         int yy = rows_y + i * rh;
@@ -2694,6 +2750,8 @@ static void app_installer_body(int x, int y, int w, int h)
             C_ACCENT, 235);
 
     for (int i = 0; i < count && i < 4; i++) {
+        if (!blk_is_disk(i))
+            continue;
         int yy = ry + i * rh;
         int sel = installer_target() == i;
         gfx_panel(x, yy, w, rh - S(6), S(11),
@@ -2725,7 +2783,7 @@ static void app_installer_body(int x, int y, int w, int h)
         }
     }
 
-    if (count == 0)
+    if (installer_disk_count() == 0)
         text_at(&g_font_ui13, x + S(4), ry + S(22),
                 "No ATA disks were detected.", 0xB24343, 220);
 
@@ -2852,6 +2910,8 @@ static int app_installer_click(int x, int y, int w, int h, int mx, int my)
     int rh = S(52);
     int ry = y + S(56);
     for (int i = 0; i < count && i < 4; i++) {
+        if (!blk_is_disk(i))
+            continue;
         int yy = ry + i * rh;
         if (point_in(x, yy, w, rh - S(6), mx, my)) {
             installer_select(i);
@@ -2870,7 +2930,7 @@ static int app_installer_click(int x, int y, int w, int h, int mx, int my)
             installer_select(installer.target);
             return 1;
         }
-        if (installer.phase == INSTALL_IDLE && count > 0) {
+        if (installer.phase == INSTALL_IDLE && installer_disk_count() > 0) {
             if (!inst_wipe_confirm) {
                 inst_wipe_confirm = 1;
             } else {

@@ -269,9 +269,8 @@ is involved.
 
 The CD stage 2 reports `boot_drive = 0xFFFFFFFF` to the kernel, meaning "no
 attached hard disk is the running system". That is why the installer does not
-tag a disk as `RUNNING` on the live CD, and why Files starts with no volume.
-The ISO is padded to at least 1 MiB so BIOSes that expect a minimum disc size
-are happy.
+tag a disk as `RUNNING` on the live CD. The ISO is padded to at least 1 MiB so
+BIOSes that expect a minimum disc size are happy.
 
 `tools/rvfs.py` and `kernel/rvfs.c` implement the same on-disk format, so a
 volume can be inspected or built on the host:
@@ -280,6 +279,33 @@ volume can be inspected or built on the host:
 python3 tools/rvfs.py list  build/revertical.img
 python3 tools/rvfs.py check build/revertical.img
 ```
+
+## The live volume
+
+A live session boots from the CD or a USB stick, so there is no partition table
+to scan, and the kernel has no USB mass-storage driver (only xHCI and HID). A
+live desktop would therefore come up with an empty Files app and no way to
+reach `/Testsuite/panic.rvx`.
+
+The live CD solves this the way a Linux live CD does, with an initramfs:
+`tools/mklive.py` builds a real 256 KiB RVFS volume on the build machine from
+`mkimage.sample_files()`, the Makefile embeds it in `kernel.bin` with
+`objcopy`, and `kernel/livefs.c` registers it as a RAM block device when no
+on-disk RVFS partition was found. The ordinary RVFS driver mounts it, so the
+Files app, the module loader and the installer all see a normal volume:
+
+```
+$ python3 tools/rvfs.py list build/live.rvfs
+label: ReverticalOS Live
+  f Testsuite/panic.rvx                         664 bytes
+  f System/Live.txt                             409 bytes
+  ...
+```
+
+Writes go to RAM and last until the next restart. Nothing is faked: the same
+`rvfs.c` code that reads a disk volume reads this one. Booting an installed
+disk finds a real `0x52` partition first, so the embedded image is only a
+fallback.
 
 ## Installing
 
@@ -628,6 +654,7 @@ as a 512-byte-sector device:
 - `kernel/ata.c` - legacy ATA PIO, LBA28, polled, no interrupts
 - `kernel/ahci.c` - AHCI/SATA with polled DMA and one command list per port
 - `kernel/nvme.c` - NVMe admin and I/O queues over polled submission/completion
+- `kernel/livefs.c` - the embedded live volume, registered as `BLK_KIND_RAM`
 
 Devices whose PCI BARs sit at or above 4 GiB are skipped, because the kernel
 identity map covers the low 4 GiB. The BIOS path maps 0-4 GiB; the UEFI loader
@@ -741,7 +768,7 @@ the UI never pretends a machine has hardware it does not have.
 
 Association is still simulated: there is no firmware loader and no 802.11
 frame path, which is what a real card would need. The security protocol is
-real, and the driver exposes a `wlan0` NetIf, a scan over five access points,
+real, and the driver exposes a `wlan0` NetIf, an access-point table,
 association and a WPA2-PSK supplicant:
 
 - PMK = PBKDF2-HMAC-SHA1(passphrase, SSID, 4096 rounds, 256 bits)
@@ -755,7 +782,13 @@ can exercise ARP, TCP and HTTP over the simulated link. This is a model of
 Wi-Fi, not a driver for a physical card: the radio is identified for real, the
 traffic is not.
 
-Open **Settings** to scan. The networks and passphrases are:
+The access-point table is the in-kernel demo network, never a scan. Settings
+says so: when a card is found the panel shows its name and PCI IDs above a
+`DEMO NETWORK` heading and states that no 802.11 driver is built in, so the
+card cannot scan. On a machine with no card the list is labelled the same way.
+Nothing in the UI claims the demo SSIDs are the networks around the machine.
+
+The demo networks and passphrases are:
 
 | SSID | Security | Passphrase |
 |---|---|---|
@@ -765,9 +798,9 @@ Open **Settings** to scan. The networks and passphrases are:
 | `Lab 2.4` | WPA2-PSK | `labpass` |
 | `RevertiaLab` | WPA2-PSK | `revertical` |
 
-Pick a network, click the password field and type, then press **Connect** (or
-Enter). Wrong passwords fail in the PBKDF2/PTK comparison and are reported in
-the settings footer. **Open browser** jumps to `http://revertical.local/`;
+Pick a demo network, click the password field and type, then press **Connect**
+(or Enter). Wrong passwords fail in the PBKDF2/PTK comparison and are reported
+in the settings footer. **Open browser** jumps to `http://revertical.local/`;
 `about:wifi` shows the current association.
 
 ## Browser
@@ -829,11 +862,12 @@ kernel/            kernel, compositor, desktop shell, boot animation
 kernel/start.asm   long-mode entry, BSS clear, stack, calls kmain
 kernel/panic.c     panic page, register dump, serial/VGA fallback
 kernel/idt.c       IDT and exception handlers
-kernel/blk.c       block layer over ATA/AHCI/NVMe
+kernel/blk.c       block layer over ATA/AHCI/NVMe, plus the RAM volume
 kernel/ata.c       ATA PIO driver (identify/read/write/flush)
 kernel/ahci.c      AHCI/SATA polled DMA driver
 kernel/nvme.c      NVMe queue-pair driver
 kernel/disk.c      MBR parsing, partition and raw-device helpers
+kernel/livefs.c    registers the embedded live RVFS image as a RAM device
 kernel/rvfs.c      RVFS filesystem
 kernel/accounts.c  /System/users accounts and PBKDF2 password hashes
 kernel/power.c     ACPI RSDP/RSDT/FADT lookup, S5 shutdown, reset
@@ -848,7 +882,7 @@ kernel/tls.c       TLS 1.2 client (records, handshake, key schedule)
 kernel/sha256.c    SHA-256, HMAC, HKDF, TLS PRF
 kernel/aes.c       AES-128 and AES-GCM
 kernel/x25519.c    X25519 key exchange
-kernel/wifi.c      PCI radio discovery, simulated scan, WPA2-PSK supplicant
+kernel/wifi.c      PCI radio discovery, demo AP table, WPA2-PSK supplicant
 kernel/sha1.c      SHA-1, HMAC-SHA-1, PBKDF2
 kernel/kbd.c       polled PS/2 keyboard
 apps/*.c           demo modules (rvstd library, hello, systeminfo, testsuite)
@@ -856,6 +890,7 @@ tools/rvlink.py    ELF64 -> RVLB/RVEX linker and inspector
 tools/genblob.py   embeds the boot chain, loader and modules in the kernel
 tools/mkesp.py     FAT16 EFI System Partition builder
 tools/mkiso.py     ISO 9660 + dual El Torito + hybrid MBR writer
+tools/mklive.py    builds the RVFS volume embedded in the kernel
 tools/             asset generator, image builder, RVFS host tool, VM helper
 reverticalos_ui.jpeg  desktop UI design reference (asset build input)
 .github/workflows/build.yml  CI: build the images and run make check-iso

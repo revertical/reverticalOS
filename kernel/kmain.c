@@ -14,6 +14,7 @@
 #include "bootanim.h"
 #include "blk.h"
 #include "disk.h"
+#include "livefs.h"
 #include "rvfs.h"
 #include "installer.h"
 #include "accounts.h"
@@ -98,6 +99,13 @@ void kmain(BootInfo *bi)
             }
         }
     }
+    /* A live session boots from CD or USB with no disk to scan, and the
+     * kernel has no mass-storage driver, so the Files app would be empty and
+     * /Testsuite/panic.rvx unreachable.  The build embeds a small RVFS image
+     * for exactly that case; register it as a RAM device and mount it. */
+    if (!volume && live_volume_register())
+        volume = live_volume();
+
     if (volume && rvfs_mount(volume) == RVFS_OK) {
         const RvfsVolume *v = rvfs_volume();
         serial_write("rvfs: mounted '");

@@ -32,7 +32,11 @@ int  wifi_security(int index);
    AP table below is the in-kernel demo network. */
 int         wifi_radio_present(void);
 const char *wifi_radio_name(void);
-const char *wifi_radio_short(void);
+const char *wifi_radio_id(void);
 const char *wifi_mode_text(void);
+
+/* The AP table is the in-kernel demo network, never a scan of the machine's
+   surroundings: there is no 802.11 driver to enumerate real access points. */
+int         wifi_list_is_demo(void);
 
 #endif

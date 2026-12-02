@@ -23,9 +23,13 @@ KERNEL_C := $(wildcard kernel/*.c)
 KERNEL_ASM := $(wildcard kernel/*.asm)
 ASSETS_BIN := $(BUILD)/assets.bin
 ASSETS_OBJ := $(BUILD)/assets_blob.o
+APPS     := $(BUILD)/apps/rvstd.lib $(BUILD)/apps/hello.rvx \
+            $(BUILD)/apps/systeminfo.rvx $(BUILD)/apps/Testsuite/panic.rvx
+LIVE_BIN := $(BUILD)/live.rvfs
+LIVE_OBJ := $(BUILD)/liveblob.o
 KERNEL_OBJ := $(patsubst kernel/%.c,$(BUILD)/kernel/%.o,$(KERNEL_C)) \
               $(patsubst kernel/%.asm,$(BUILD)/kernel/%.o,$(KERNEL_ASM)) \
-              $(ASSETS_OBJ) $(BUILD)/bootblob.o
+              $(ASSETS_OBJ) $(LIVE_OBJ) $(BUILD)/bootblob.o
 
 .PHONY: all clean image iso check-iso esp assets kernel apps run run-iso run-vbox screenshot
 
@@ -37,6 +41,14 @@ $(ASSETS_BIN): tools/genassets.py reverticalos_ui.jpeg $(wildcard tools/fonts/*.
 
 $(ASSETS_OBJ): $(ASSETS_BIN)
 	$(OBJCOPY) -I binary -O elf64-x86-64 -B i386:x86-64 $(ASSETS_BIN) $@
+
+# The live session has no disk to mount, so the RVFS volume is carried inside
+# the kernel and registered as a RAM block device by kmain.c.
+$(LIVE_BIN): tools/mklive.py tools/mkimage.py tools/rvfs.py $(APPS)
+	$(PYTHON) tools/mklive.py --apps-dir $(BUILD)/apps --output $@
+
+$(LIVE_OBJ): $(LIVE_BIN)
+	$(OBJCOPY) -I binary -O elf64-x86-64 -B i386:x86-64 $(LIVE_BIN) $@
 
 assets: $(ASSETS_BIN)
 
@@ -108,15 +120,12 @@ $(BUILD)/apps/Testsuite/panic.rvx: $(BUILD)/modules/panic.rvx
 	@mkdir -p $(dir $@)
 	cp $< $@
 
-apps: $(BUILD)/apps/rvstd.lib $(BUILD)/apps/hello.rvx \
-		$(BUILD)/apps/systeminfo.rvx $(BUILD)/apps/Testsuite/panic.rvx
+apps: $(APPS)
 
 # Disk boot binaries and module files embedded in the kernel so the installer
 # also works when the live system booted from a CD with no boot disk.
 $(BUILD)/bootblob.h: tools/genblob.py $(BUILD)/stage1.bin \
-		$(BUILD)/stage2.bin $(BUILD)/bootx64.efi $(BUILD)/apps/rvstd.lib \
-		$(BUILD)/apps/hello.rvx $(BUILD)/apps/systeminfo.rvx \
-		$(BUILD)/apps/Testsuite/panic.rvx
+		$(BUILD)/stage2.bin $(BUILD)/bootx64.efi $(APPS)
 	$(PYTHON) tools/genblob.py --stage1 $(BUILD)/stage1.bin \
 		--stage2 $(BUILD)/stage2.bin --loader $(BUILD)/bootx64.efi \
 		--file rvstd.lib=$(BUILD)/apps/rvstd.lib \

@@ -115,17 +115,33 @@ void installer_init(u32 bios_boot_drive)
         }
     }
 
+    /* Never default to the live session's RAM volume. */
     installer.target = 0;
+    for (int i = 0; i < blk_count(); i++) {
+        if (blk_is_disk(i)) {
+            installer.target = i;
+            break;
+        }
+    }
     set_status("Ready to install", 0);
 }
 
 int installer_drive_count(void) { return blk_count(); }
 
+int installer_disk_count(void)
+{
+    int n = 0;
+    for (int i = 0; i < blk_count(); i++)
+        if (blk_is_disk(i))
+            n++;
+    return n;
+}
+
 void installer_select(int dev)
 {
     if (installer.phase == INSTALL_RUNNING)
         return;
-    if (dev < 0 || dev >= blk_count())
+    if (dev < 0 || dev >= blk_count() || !blk_is_disk(dev))
         return;
     installer.target = dev;
     installer.phase = INSTALL_IDLE;
@@ -696,7 +712,7 @@ void installer_start(int dev)
 {
     if (installer.phase == INSTALL_RUNNING)
         return;
-    if (dev < 0 || dev >= blk_count())
+    if (dev < 0 || dev >= blk_count() || !blk_is_disk(dev))
         return;
     if (!installer.account_ready) {
         installer.phase = INSTALL_FAILED;

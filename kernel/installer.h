@@ -30,7 +30,8 @@ typedef struct {
 extern Installer installer;
 
 void installer_init(u32 bios_boot_drive);
-int  installer_drive_count(void);
+int  installer_drive_count(void);   /* entries in the block table */
+int  installer_disk_count(void);    /* real disks, RAM volume excluded */
 void installer_select(int dev);
 int  installer_target(void);
 void installer_set_account(const char *user, const char *pass);
