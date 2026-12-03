@@ -27,6 +27,7 @@
 #define DNS_CACHE 8
 #define TCP_CONNS 8
 #define TCP_RXMAX 8192
+#define TCP_TXMAX 4096
 
 static NetIf *ifs[NET_MAX_IFS];
 static int if_count;
@@ -585,6 +586,21 @@ static int dns_name_equal(const char *a, const char *b)
     return *a == 0 && *b == 0;
 }
 
+/* A hook the UI installs so the desktop keeps painting while a request is in
+   flight; without it a page load would freeze the whole machine. */
+static void (*net_wait_fn)(void);
+
+void net_set_wait_hook(void (*fn)(void))
+{
+    net_wait_fn = fn;
+}
+
+static void net_wait_pump(void)
+{
+    if (net_wait_fn)
+        net_wait_fn();
+}
+
 u32 net_resolve(NetIf *ifp, const char *host, int timeout_ms)
 {
     u32 direct = ip_parse(host);
@@ -625,8 +641,22 @@ u32 net_resolve(NetIf *ifp, const char *host, int timeout_ms)
     udp_send(ifp, ifp->ip, ifp->dns, 49000 + (dns_id & 0x3FF), 53, query, k);
 
     u64 start = timer_ms();
-    while (timer_ms() - start < (u64)timeout_ms && !dns_done)
+    u64 pump = start;
+    u64 resend = start + 1500;
+    while (timer_ms() - start < (u64)timeout_ms && !dns_done) {
         net_poll();
+        /* A UDP query is as lost as anything else: ask again while there is
+           still time instead of giving up on the first drop. */
+        if (!dns_done && timer_ms() >= resend) {
+            resend = timer_ms() + 1500;
+            udp_send(ifp, ifp->ip, ifp->dns,
+                     49000 + (dns_id & 0x3FF), 53, query, k);
+        }
+        if (timer_ms() >= pump) {
+            pump = timer_ms() + 40;
+            net_wait_pump();
+        }
+    }
     if (!dns_done) return 0;
 
     int slot = -1;
@@ -708,6 +738,10 @@ typedef struct {
     u8 rx[TCP_RXMAX];
     int rxlen;
     int rxpos;          /* bytes already read by the application */
+    u32 snd_una;        /* first sequence number the peer has not acked */
+    u8 tx[TCP_TXMAX];   /* a copy of the unacked bytes, for retransmission */
+    int txlen;
+    u64 tx_ms;          /* when the oldest unacked byte last went out */
 } TcpConn;
 
 static TcpConn conns[TCP_CONNS];
@@ -735,8 +769,20 @@ static TcpConn *tcp_alloc(void)
     return 0;
 }
 
+/* Space left in a connection's receive buffer: the window we advertise. */
+static u16 tcp_win(const TcpConn *c)
+{
+    int free = TCP_RXMAX - c->rxlen;
+    if (free < 0)
+        free = 0;
+    if (free > 65535)
+        free = 65535;
+    return (u16)free;
+}
+
 static void tcp_send(NetIf *ifp, u32 dst, u16 sport, u16 dport,
-                     u32 seq, u32 ack, u8 flags, const void *data, u32 len)
+                     u32 seq, u32 ack, u8 flags, u16 win,
+                     const void *data, u32 len)
 {
     u8 packet[1500];
     if (len + 20 > sizeof(packet)) return;
@@ -746,7 +792,7 @@ static void tcp_send(NetIf *ifp, u32 dst, u16 sport, u16 dport,
     wr32(packet + 8, ack);
     packet[12] = 0x50;
     packet[13] = flags;
-    wr16(packet + 14, 8192);
+    wr16(packet + 14, win);
     wr16(packet + 16, 0);
     wr16(packet + 18, 0);
     if (len) memcpy(packet + 20, data, len);
@@ -759,6 +805,35 @@ static void tcp_send(NetIf *ifp, u32 dst, u16 sport, u16 dport,
     wr16(packet + 16, checksum(packet, 20 + len, sum));
 
     ip_send(ifp, dst, IP_TCP, packet, 20 + len);
+}
+
+/* Push the unacked bytes out again.  The sequence numbers are unchanged, so
+   a peer that already had them just discards the duplicates. */
+static void tcp_retransmit(TcpConn *c)
+{
+    if (!c || c->txlen <= 0)
+        return;
+    const u8 *p = c->tx;
+    u32 left = (u32)c->txlen;
+    u32 seq = c->snd_una;
+    while (left) {
+        u32 chunk = left > 1000 ? 1000 : left;
+        tcp_send(c->ifp, c->rip, c->lport, c->rport, seq, c->rcv_nxt,
+                 0x18, tcp_win(c), p, chunk);
+        seq += chunk;
+        p += chunk;
+        left -= chunk;
+    }
+    c->tx_ms = timer_ms();
+}
+
+/* Called from every wait loop: if the oldest unacked byte has been waiting
+   too long, send it again.  Without this a single dropped packet -- the SYN
+   before ARP resolves, say -- stalls the whole request until it times out. */
+static void tcp_service(TcpConn *c)
+{
+    if (c && c->txlen > 0 && timer_ms() - c->tx_ms >= 300)
+        tcp_retransmit(c);
 }
 
 /* Copy buffered payload out of a connection.  The buffer is compacted and a
@@ -781,7 +856,7 @@ static int tcp_read(TcpConn *c, void *dst, u32 max)
         c->rxpos = 0;
     }
     tcp_send(c->ifp, c->rip, c->lport, c->rport, c->snd_nxt, c->rcv_nxt,
-             0x10, 0, 0);
+             0x10, tcp_win(c), 0, 0);
     return (int)n;
 }
 
@@ -790,12 +865,17 @@ static int tcp_send_data(TcpConn *c, const void *data, u32 len)
     const u8 *p = (const u8 *)data;
     while (len) {
         u32 chunk = len > 1000 ? 1000 : len;
+        if (c->txlen + (int)chunk <= TCP_TXMAX) {
+            memcpy(c->tx + c->txlen, p, chunk);
+            c->txlen += (int)chunk;
+        }
         tcp_send(c->ifp, c->rip, c->lport, c->rport, c->snd_nxt,
-                 c->rcv_nxt, 0x18, p, chunk);
+                 c->rcv_nxt, 0x18, tcp_win(c), p, chunk);
         c->snd_nxt += chunk;
         p += chunk;
         len -= chunk;
     }
+    c->tx_ms = timer_ms();
     return 0;
 }
 
@@ -864,7 +944,7 @@ static void http_serve(TcpConn *c)
     tcp_send_data(c, header, (u32)hn);
     tcp_send_data(c, body, (u32)strlen(body));
     tcp_send(c->ifp, c->rip, c->lport, c->rport, c->snd_nxt, c->rcv_nxt,
-             0x11, 0, 0);                  /* FIN|ACK */
+             0x11, tcp_win(c), 0, 0);      /* FIN|ACK */
     c->snd_nxt++;
     c->state = TS_FIN_WAIT;
     c->responded = 1;
@@ -897,7 +977,7 @@ static void tcp_input(NetIf *ifp, const u8 *ip, const u8 *tcp, u32 len)
             c->rcv_nxt = seq + 1;
             c->snd_nxt = (++tcp_clock * 7919u) ^ 0x52564F53u;
             tcp_send(ifp, rip, 80, sport, c->snd_nxt, c->rcv_nxt,
-                     0x12, 0, 0);          /* SYN|ACK */
+                     0x12, tcp_win(c), 0, 0);   /* SYN|ACK */
             c->snd_nxt++;
             c->state = TS_SYN_RCVD;
         }
@@ -917,9 +997,11 @@ static void tcp_input(NetIf *ifp, const u8 *ip, const u8 *tcp, u32 len)
         if (c->state == TS_SYN_SENT) {
             c->rcv_nxt = seq + 1;
             c->snd_nxt = rd32(tcp + 8);
+            c->snd_una = c->snd_nxt;
+            c->txlen = 0;
             c->state = TS_ESTAB;
             tcp_send(ifp, c->rip, c->lport, c->rport, c->snd_nxt, c->rcv_nxt,
-                     0x10, 0, 0);
+                     0x10, tcp_win(c), 0, 0);
         }
         return;
     }
@@ -929,9 +1011,28 @@ static void tcp_input(NetIf *ifp, const u8 *ip, const u8 *tcp, u32 len)
             c->state = TS_ESTAB;
         if (c->server && c->state == TS_SYN_RCVD)
             c->state = TS_ESTAB;
+
+        /* Retire the bytes the peer has acknowledged. */
+        u32 ack = rd32(tcp + 8);
+        if (c->state != TS_SYN_SENT && ack > c->snd_una) {
+            u32 adv = ack - c->snd_una;
+            if (adv > (u32)c->txlen)
+                adv = (u32)c->txlen;
+            if (adv) {
+                memmove(c->tx, c->tx + adv, (size_t)(c->txlen - (int)adv));
+                c->txlen -= (int)adv;
+                c->snd_una += adv;
+                c->tx_ms = timer_ms();
+            }
+        }
     }
 
-    if (payload) {
+    if (payload && seq != c->rcv_nxt) {
+        /* Out of order or a duplicate: repeat the ACK immediately so the
+           sender's fast retransmit fires instead of waiting for its RTO. */
+        tcp_send(ifp, c->rip, c->lport, c->rport, c->snd_nxt, c->rcv_nxt,
+                 0x10, tcp_win(c), 0, 0);
+    } else if (payload) {
         if (seq == c->rcv_nxt) {
             /* Drop the bytes the application has already taken before
                appending, so the buffer can never run off its end. */
@@ -954,7 +1055,7 @@ static void tcp_input(NetIf *ifp, const u8 *ip, const u8 *tcp, u32 len)
                 c->rcv_nxt += copy;
             }
             tcp_send(ifp, c->rip, c->lport, c->rport, c->snd_nxt, c->rcv_nxt,
-                     0x10, 0, 0);
+                     0x10, tcp_win(c), 0, 0);
             if (c->server && !c->responded && c->rxlen > 4)
                 http_serve(c);
         }
@@ -964,7 +1065,7 @@ static void tcp_input(NetIf *ifp, const u8 *ip, const u8 *tcp, u32 len)
         c->rcv_nxt = seq + payload + 1;
         c->got_fin = 1;
         tcp_send(ifp, c->rip, c->lport, c->rport, c->snd_nxt, c->rcv_nxt,
-                 0x10, 0, 0);
+                 0x10, tcp_win(c), 0, 0);
         if (!c->server) c->state = TS_CLOSE_WAIT;
     }
 }
@@ -1058,13 +1159,27 @@ static TcpConn *tcp_connect(NetIf *ifp, u32 dst, u16 port, int timeout_ms)
     c->snd_nxt = (++tcp_clock * 2654435761u);
     c->rcv_nxt = 0;
     c->state = TS_SYN_SENT;
-    tcp_send(ifp, dst, c->lport, port, c->snd_nxt, 0, 0x02, 0, 0);
+    u32 syn_seq = c->snd_nxt;
+    tcp_send(ifp, dst, c->lport, port, syn_seq, 0, 0x02,
+             (u16)TCP_RXMAX, 0, 0);
     c->snd_nxt++;
+    c->snd_una = c->snd_nxt;
 
     u64 start = timer_ms();
+    u64 pump = start;
+    u64 syn_ms = start;
     while (timer_ms() - start < (u64)timeout_ms && c->state != TS_ESTAB) {
         net_poll();
         if (c->got_fin) break;
+        if (c->state == TS_SYN_SENT && timer_ms() - syn_ms >= 600) {
+            syn_ms = timer_ms();
+            tcp_send(ifp, dst, c->lport, port, syn_seq, 0, 0x02,
+                     (u16)TCP_RXMAX, 0, 0);
+        }
+        if (timer_ms() >= pump) {
+            pump = timer_ms() + 40;
+            net_wait_pump();
+        }
     }
     if (c->state != TS_ESTAB) {
         c->used = 0;
@@ -1078,7 +1193,7 @@ static void tcp_close(TcpConn *c)
     if (!c) return;
     if (c->state == TS_ESTAB || c->state == TS_CLOSE_WAIT) {
         tcp_send(c->ifp, c->rip, c->lport, c->rport, c->snd_nxt, c->rcv_nxt,
-                 0x11, 0, 0);
+                 0x11, tcp_win(c), 0, 0);
         c->snd_nxt++;
     }
     c->used = 0;
@@ -1270,6 +1385,17 @@ static int http_complete(const char *buf, int len)
     }
     if (want >= 0)
         return len - hdr >= want;
+
+    /* A response that cannot carry a body is finished once its headers are
+       in: waiting for a close that never comes used to cost a second or more
+       on every bodyless redirect. */
+    int code = 0;
+    if (len > 12 && memcmp(buf, "HTTP/", 5) == 0) {
+        for (int k = 9; k < len && k < 13 && buf[k] >= '0' && buf[k] <= '9'; k++)
+            code = code * 10 + (buf[k] - '0');
+    }
+    if (code == 204 || code == 304 || (code >= 100 && code < 200))
+        return len >= hdr;
     return 0;
 }
 
@@ -1305,6 +1431,7 @@ static TlsConn tls_session;
 static struct {
     TcpConn *conn;
     int consumed;
+    u64 pump;
     u64 deadline;
 } tls_rx;
 
@@ -1322,6 +1449,7 @@ static int tls_tr_recv(void *ctx, void *buf, u32 max)
     (void)ctx;
     TcpConn *c = tls_rx.conn;
     for (;;) {
+        tcp_service(c);
         int n = tcp_read(c, buf, max);
         if (n > 0)
             return n;
@@ -1330,6 +1458,10 @@ static int tls_tr_recv(void *ctx, void *buf, u32 max)
         if (timer_ms() > tls_rx.deadline)
             return -1;
         net_poll();
+        if (timer_ms() >= tls_rx.pump) {
+            tls_rx.pump = timer_ms() + 40;
+            net_wait_pump();
+        }
     }
 }
 
@@ -1351,6 +1483,7 @@ int net_http_request(NetIf *ifp, u32 host, u16 port,
         tls_rx.conn = c;
         tls_rx.consumed = 0;
         tls_rx.deadline = timer_ms() + (u64)req->timeout_ms;
+        tls_rx.pump = timer_ms();
 
         TlsTransport tr;
         tr.send = tls_tr_send;
@@ -1432,8 +1565,14 @@ int net_http_request(NetIf *ifp, u32 host, u16 port,
         u64 last_data = start;
         int last_got = -1;
         int framed = -1;      /* 0 = no Content-Length and not chunked */
+        u64 pump = start;
         while (timer_ms() - start < (u64)req->timeout_ms) {
             net_poll();
+            tcp_service(c);
+            if (timer_ms() >= pump) {
+                pump = timer_ms() + 40;
+                net_wait_pump();
+            }
             if (got < max - 1) {
                 int n = tcp_read(c, out + got, (u32)(max - 1 - got));
                 if (n > 0)
@@ -1631,8 +1770,9 @@ static int url_join(const char *base, const char *loc, char *out, int max)
         aend++;
 
     if (loc[0] == '/' && loc[1] == '/') {          /* //host/path */
+        /* Keep the scheme, then the location's own authority and path. */
         for (int i = 0; i < auth && n < max - 1; i++) out[n++] = base[i];
-        for (int i = 0; loc[i] && n < max - 1; i++) out[n++] = loc[i];
+        for (int i = 2; loc[i] && n < max - 1; i++) out[n++] = loc[i];
         out[n] = 0;
         return 0;
     }

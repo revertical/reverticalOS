@@ -53,6 +53,9 @@ int    net_http_get(NetIf *ifp, u32 host, const char *hostname,
                     const char *path, char *out, int max, int timeout_ms);
 int    net_http_request(NetIf *ifp, u32 host, u16 port,
                         const HttpRequest *req, int *status);
+/* Paint callback used while a request is in flight. */
+void   net_set_wait_hook(void (*fn)(void));
+
 int    net_http_url(const char *url, char *out, int max, char *err, int errlen,
                     int timeout_ms);
 int    net_http_url_ex(const char *url, const HttpRequest *req,

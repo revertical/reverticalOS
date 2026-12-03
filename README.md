@@ -699,7 +699,9 @@ came up.
 - ICMP echo, used by `net_ping`
 - UDP with checksums, a DHCP client (DISCOVER/OFFER/REQUEST/ACK, options 1/3/6)
 - DNS A-record queries with an 8-entry cache
-- TCP client and a tiny server (port 80), with SYN/SYN-ACK/ACK, data, FIN
+- TCP client and a tiny server (port 80), with SYN/SYN-ACK/ACK, data, FIN,
+  duplicate ACKs for out-of-order segments, and retransmission of an
+  unanswered SYN or of unacknowledged data
 - HTTP/1.1 client (`net_http_request`, `net_http_url_ex`, `net_http_post`) with
   GET, POST, PUT, HEAD and DELETE, `Host:`/`Connection:` headers, `Content-Length`
   and `Transfer-Encoding: chunked` decoding, redirects, status parsing, and a
@@ -714,8 +716,17 @@ the TLS client described below, so a Groq-style
 as a plain `http://` one.
 
 There is no socket API. The UI calls `net_http_url()` and the stack polls the
-NIC from `net_poll()` while requests are in flight. `about:net` in the browser
-shows the interface state, MAC, address, gateway, DNS and frame counters.
+NIC from `net_poll()` while requests are in flight. Because one dropped packet
+would otherwise stall a whole page until the request timed out, the SYN is
+retransmitted every 600 ms while it is unanswered, sent data is kept and
+re-sent every 300 ms until it is acknowledged, and a DNS query is repeated
+every 1.5 s. `about:net` in the browser shows the interface state, MAC,
+address, gateway, DNS and frame counters.
+
+The wait loops also call back into the UI every 40 ms, so the desktop keeps
+painting while a page loads: the address bar shows `Loading <url>` and then
+`Rendering <url>`, and the pointer still moves instead of the machine
+appearing frozen for the length of the fetch.
 
 Once the wired interface has a DHCP lease, `http://neverssl.com/` works through
 VirtualBox NAT, and `https://api.groq.com/` answers over TLS. In the installed

@@ -813,6 +813,8 @@ static int browser_page_maxw(int w)
     return w - S(24);
 }
 
+static void ui_wait_pump(void);
+
 static int starts_with_ci(const char *s, const char *prefix)
 {
     while (*prefix) {
@@ -999,6 +1001,14 @@ static void browser_navigate(const char *url, int w, int record)
     browser_url_select = 0;
     browser_scroll = 0;
     browser_loading = 1;
+    {
+        int n = 0;
+        const char *p = "Loading ";
+        while (p[n]) { browser_status[n] = p[n]; n++; }
+        for (int k = 0; browser_url[k] && n < 63; k++)
+            browser_status[n++] = browser_url[k];
+        browser_status[n] = 0;
+    }
 
     if (starts_with_ci(browser_url, "about:")) {
         browser_html = 0;
@@ -1023,12 +1033,19 @@ static void browser_navigate(const char *url, int w, int record)
         int r = net_http_url(full, browser_body, sizeof(browser_body), err,
                              sizeof(err), 8000);
         if (r > 0) {
+            const char *note = "Rendering ";
+            int n = 0;
+            while (note[n]) { browser_status[n] = note[n]; n++; }
+            for (int k = 0; browser_url[k] && n < 63; k++)
+                browser_status[n++] = browser_url[k];
+            browser_status[n] = 0;
+            ui_wait_pump();
             browser_html_len = r;
             browser_html_w = browser_page_maxw(w);
             html_layout(browser_body, r, browser_html_w);
             browser_html = 1;
             browser_scroll = 0;
-            int n = 0;
+            n = 0;
             const char *s = "Loaded ";
             while (s[n]) { browser_status[n] = s[n]; n++; }
             for (int k = 0; browser_url[k] && n < 63; k++)
@@ -4564,9 +4581,24 @@ void ui_render(void)
     draw_cursor();
 }
 
+/* Called from the network stack while a request is in flight.  Only painting
+   happens here: input is polled and queued for the normal loop, so the
+   desktop, the pointer and the "Loading" line all keep moving during a page
+   load instead of freezing. */
+static void ui_wait_pump(void)
+{
+    mouse_poll();
+    ui_now = timer_ms();
+    ui_render();
+    gfx_present();
+    scene_pending = 0;
+    cursor_pending = 0;
+}
+
 void ui_run(void)
 {
     static u64 net_next_ms;
+    net_set_wait_hook(ui_wait_pump);
     for (;;) {
         mouse_poll();
         ui_now = timer_ms();
