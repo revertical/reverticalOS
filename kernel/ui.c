@@ -866,7 +866,13 @@ static void browser_about(const char *url)
             page_add("  GW  ");
             page_add_line(net_ip_text(eth->gw));
             page_add("  DNS ");
-            page_add_line(net_ip_text(eth->dns));
+            page_add_line(net_ip_text(net_dns_preferred()));
+            if (eth->dns && eth->dns != net_dns_preferred()) {
+                /* Kept as the fallback for networks that block outside DNS,
+                   so it is worth showing rather than hiding. */
+                page_add("  DHCP DNS ");
+                page_add_line(net_ip_text(eth->dns));
+            }
             page_add("  carrier ");
             page_add_line(net_link_text());
             page_add("  DHCP ");

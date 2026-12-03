@@ -349,6 +349,21 @@ static int udp_send(NetIf *ifp, u32 src, u32 dst, u16 sport, u16 dport,
     return ip_send_from(ifp, src, dst, IP_UDP, packet, 8 + len);
 }
 
+/* ---- DNS preference ------------------------------------------------------ */
+
+/* Cloudflare's resolver.  It is asked before the ISP resolver handed out by
+   DHCP: it answers from a global anycast network, so it is normally faster,
+   and it does not rewrite or blackhole answers the way some ISP resolvers
+   do.  Networks that block outside DNS still work, because the DHCP
+   resolver, the gateway and Google stay in the fallback list. */
+#define DNS_CLOUDFLARE_1 0x01010101u     /* 1.1.1.1 */
+#define DNS_CLOUDFLARE_2 0x01000101u     /* 1.0.0.1 */
+
+/* Set when Cloudflare did not answer, so a blocked network does not pay that
+   wait on every single lookup.  A new DHCP lease clears it, because the
+   network may have changed underneath us. */
+static u64 dns_cf_skip_until;
+
 /* ---- DHCP ---------------------------------------------------------------- */
 static u32 dhcp_xid;
 static volatile int dhcp_got_offer;
@@ -435,6 +450,7 @@ static void dhcp_parse(NetIf *ifp, const u8 *msg, u32 len)
         ifp->gw = dhcp_router;
         ifp->dns = dhcp_dns;
         ifp->dhcp_done = 1;
+        dns_cf_skip_until = 0;
         dhcp_got_ack = 1;
     }
 }
@@ -574,6 +590,8 @@ static DnsEntry dns_cache[DNS_CACHE];
 static u16 dns_id;
 static volatile int dns_done;
 static u32 dns_answer;
+static u32 dns_last_server;      /* who we asked last */
+static u32 dns_known_good;       /* a server that has answered before */
 
 static int dns_name_equal(const char *a, const char *b)
 {
@@ -601,6 +619,14 @@ static void net_wait_pump(void)
         net_wait_fn();
 }
 
+static void dns_add_server(u32 *list, int *count, int cap, u32 ip)
+{
+    if (!ip) return;
+    for (int i = 0; i < *count; i++)
+        if (list[i] == ip) return;       /* already in the list */
+    if (*count < cap) list[(*count)++] = ip;
+}
+
 u32 net_resolve(NetIf *ifp, const char *host, int timeout_ms)
 {
     u32 direct = ip_parse(host);
@@ -610,7 +636,7 @@ u32 net_resolve(NetIf *ifp, const char *host, int timeout_ms)
         if (dns_cache[i].valid && dns_name_equal(dns_cache[i].name, host))
             return dns_cache[i].ip;
 
-    if (!ifp || !ifp->dns) return 0;
+    if (!ifp || !ifp->ip) return 0;
 
     u8 query[256];
     memset(query, 0, sizeof(query));
@@ -636,28 +662,63 @@ u32 net_resolve(NetIf *ifp, const char *host, int timeout_ms)
     wr16(query + k + 2, 1);              /* IN */
     k += 4;
 
-    dns_done = 0;
-    dns_answer = 0;
-    udp_send(ifp, ifp->ip, ifp->dns, 49000 + (dns_id & 0x3FF), 53, query, k);
+    /* Cloudflare first, then a resolver that has answered before, then what
+       DHCP handed out, the gateway, and Google as a last resort.  A lease
+       without option 6, or a resolver that has stopped answering, used to
+       mean every hostname failed; neither is worth giving up over. */
+    u32 servers[6];
+    int ns = 0;
+    int prefer_cf = !dns_cf_skip_until || timer_ms() >= dns_cf_skip_until;
+    if (prefer_cf) {
+        dns_add_server(servers, &ns, 6, DNS_CLOUDFLARE_1);
+        dns_add_server(servers, &ns, 6, DNS_CLOUDFLARE_2);
+    }
+    dns_add_server(servers, &ns, 6, dns_known_good);
+    dns_add_server(servers, &ns, 6, ifp->dns);
+    dns_add_server(servers, &ns, 6, ifp->gw);
+    dns_add_server(servers, &ns, 6, 0x08080808u);
+    if (!ns) return 0;
 
-    u64 start = timer_ms();
-    u64 pump = start;
-    u64 resend = start + 1500;
-    while (timer_ms() - start < (u64)timeout_ms && !dns_done) {
-        net_poll();
-        /* A UDP query is as lost as anything else: ask again while there is
-           still time instead of giving up on the first drop. */
-        if (!dns_done && timer_ms() >= resend) {
-            resend = timer_ms() + 1500;
-            udp_send(ifp, ifp->ip, ifp->dns,
-                     49000 + (dns_id & 0x3FF), 53, query, k);
-        }
-        if (timer_ms() >= pump) {
-            pump = timer_ms() + 40;
-            net_wait_pump();
+    u32 per = (u32)(timeout_ms > 0 ? timeout_ms : 4000) / (u32)ns;
+    if (per < 1200) per = 1200;
+
+    for (int s = 0; s < ns && !dns_done; s++) {
+        dns_last_server = servers[s];
+        dns_done = 0;
+        dns_answer = 0;
+        udp_send(ifp, ifp->ip, servers[s], 49000 + (dns_id & 0x3FF), 53,
+                 query, k);
+
+        u64 start = timer_ms();
+        u64 pump = start;
+        u64 resend = start + per / 2;
+        while (timer_ms() - start < (u64)per && !dns_done) {
+            net_poll();
+            /* A UDP query is as lost as anything else: ask again while there
+               is still time instead of giving up on the first drop. */
+            if (!dns_done && timer_ms() >= resend) {
+                resend = timer_ms() + per / 2;
+                udp_send(ifp, ifp->ip, servers[s],
+                         49000 + (dns_id & 0x3FF), 53, query, k);
+            }
+            if (timer_ms() >= pump) {
+                pump = timer_ms() + 40;
+                net_wait_pump();
+            }
         }
     }
     if (!dns_done) return 0;
+    dns_known_good = dns_last_server;
+    if (prefer_cf &&
+        dns_last_server != DNS_CLOUDFLARE_1 &&
+        dns_last_server != DNS_CLOUDFLARE_2) {
+        /* Cloudflare was blocked or unreachable but something else answered.
+           Keep using that for a minute instead of paying the same wait on
+           every lookup, then give Cloudflare another chance. */
+        dns_cf_skip_until = timer_ms() + 60000;
+    } else if (prefer_cf) {
+        dns_cf_skip_until = 0;
+    }
 
     int slot = -1;
     for (int i = 0; i < DNS_CACHE; i++) {
@@ -1108,8 +1169,8 @@ static void ip_input(NetIf *ifp, const u8 *p, u32 len)
         const u8 *data = payload + 8;
         u32 dlen = ulen - 8;
         if (dport == 68) dhcp_parse(ifp, data, dlen);
-        else if (rd16(payload + 2) == 49000 + (dns_id & 0x3FF))
-            dns_input(data, dlen);
+        else if (dport == 49000 + (dns_id & 0x3FF) || rd16(payload) == 53)
+            dns_input(data, dlen);   /* dns_input checks the query id */
     } else if (proto == IP_TCP) {
         tcp_input(ifp, p, payload, plen);
     }
@@ -1913,8 +1974,10 @@ int net_http_url(const char *url, char *out, int max, char *err, int errlen,
         req.timeout_ms = timeout_ms;
 
         if (http_resolve_url(cur, &req, &ifp, &ip, &port, host, sizeof(host),
-                             path, sizeof(path), err, errlen) < 0)
+                             path, sizeof(path), err, errlen) < 0) {
+            trace_hop(host, 53, net_dns_server(), "no DNS answer");
             return -1;
+        }
 
         last_port = port;
         last_ip = ip;
@@ -2022,9 +2085,19 @@ int net_http_post(const char *url, const char *content_type,
     return net_http_url_ex(url, &req, err, errlen);
 }
 
+u32 net_dns_server(void)
+{
+    return dns_last_server;
+}
+
+u32 net_dns_preferred(void)
+{
+    return DNS_CLOUDFLARE_1;
+}
+
 const char *net_status_line(void)
 {
-    static char line[96];
+    static char line[128];
     int k = 0;
     for (int i = 0; i < if_count; i++) {
         NetIf *f = ifs[i];
@@ -2037,6 +2110,29 @@ const char *net_status_line(void)
     if (!if_count) {
         const char *s = "no network adapters";
         while (*s) line[k++] = *s++;
+    } else {
+        /* The resolver and gateway the first configured interface uses are
+           what a failed lookup is usually about. */
+        NetIf *primary = 0;
+        for (int i = 0; i < if_count; i++)
+            if (ifs[i]->ip) { primary = ifs[i]; break; }
+        if (primary && k < 70) {
+            const char *s = " | dns ";
+            while (*s && k < 108) line[k++] = *s++;
+            const char *ip = net_ip_text(DNS_CLOUDFLARE_1);
+            while (*ip && k < 110) line[k++] = *ip++;
+            if (primary->dns && primary->dns != DNS_CLOUDFLARE_1) {
+                s = " (dhcp ";
+                while (*s && k < 110) line[k++] = *s++;
+                ip = net_ip_text(primary->dns);
+                while (*ip && k < 112) line[k++] = *ip++;
+                if (k < 112) line[k++] = ')';
+            }
+            s = " gw ";
+            while (*s && k < 112) line[k++] = *s++;
+            ip = net_ip_text(primary->gw);
+            while (*ip && k < 114) line[k++] = *ip++;
+        }
     }
     line[k] = 0;
     return line;

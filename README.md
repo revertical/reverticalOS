@@ -698,7 +698,14 @@ came up.
 - IPv4 with header checksums and a small routing decision (local subnet vs gateway)
 - ICMP echo, used by `net_ping`
 - UDP with checksums, a DHCP client (DISCOVER/OFFER/REQUEST/ACK, options 1/3/6)
-- DNS A-record queries with an 8-entry cache
+- DNS A-record queries with an 8-entry cache.  Cloudflare (1.1.1.1, then
+  1.0.0.1) is asked before the ISP resolver from the DHCP lease, because it is
+  usually faster and does not rewrite answers; the DHCP resolver, the gateway
+  and Google stay as fallbacks for networks that block outside DNS, and a
+  resolver that has already answered is remembered.  If Cloudflare goes quiet
+  the lookup moves on to the next server instead of failing, and Cloudflare is
+  skipped for a minute so a filtered network does not pay that wait on every
+  lookup
 - TCP client and a tiny server (port 80), with SYN/SYN-ACK/ACK, data, FIN,
   duplicate ACKs for out-of-order segments, and retransmission of an
   unanswered SYN or of unacknowledged data
@@ -721,7 +728,10 @@ would otherwise stall a whole page until the request timed out, the SYN is
 retransmitted every 600 ms while it is unanswered, sent data is kept and
 re-sent every 300 ms until it is acknowledged, and a DNS query is repeated
 every 1.5 s. `about:net` in the browser shows the interface state, MAC,
-address, gateway, DNS and frame counters.
+address, gateway, the preferred resolver, the DHCP resolver and frame
+counters.  A failed load also prints the host, port and address of the hop
+that failed, so `www.google.com:443 142.250.0.1 connection reset` separates a
+filtered port from a dropped packet.
 
 The wait loops also call back into the UI every 40 ms, so the desktop keeps
 painting while a page loads: the address bar shows `Loading <url>` and then

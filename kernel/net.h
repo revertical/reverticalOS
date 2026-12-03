@@ -56,6 +56,12 @@ int    net_http_request(NetIf *ifp, u32 host, u16 port,
 /* Paint callback used while a request is in flight. */
 void   net_set_wait_hook(void (*fn)(void));
 
+/* The DNS server the last lookup asked. */
+u32    net_dns_server(void);
+
+/* The resolver asked first: Cloudflare, 1.1.1.1. */
+u32    net_dns_preferred(void);
+
 /* Why the last net_http_url() request failed, e.g. "google.com:80
    142.250.0.1 connection reset".  Empty when nothing has failed. */
 const char *net_http_trace(void);
