@@ -734,6 +734,7 @@ typedef struct {
     u32 snd_nxt, rcv_nxt;
     u8 state;
     int got_fin;
+    int got_rst;
     int responded;
     u8 rx[TCP_RXMAX];
     int rxlen;
@@ -746,6 +747,7 @@ typedef struct {
 
 static TcpConn conns[TCP_CONNS];
 static u32 tcp_clock;
+static int tcp_last_reset;
 
 static TcpConn *tcp_find(NetIf *ifp, u16 lport, u32 rip, u16 rport)
 {
@@ -984,7 +986,13 @@ static void tcp_input(NetIf *ifp, const u8 *ip, const u8 *tcp, u32 len)
         return;
     }
 
-    if (flags & 0x04) return;              /* RST */
+    if (flags & 0x04) {
+        /* A reset is an answer: remember it so the waiter can say the peer
+           refused the connection instead of reporting a silent timeout. */
+        c->got_rst = 1;
+        c->state = TS_CLOSED;
+        return;
+    }
 
     /* The built-in server is write-once: after FIN, the client's ACK (or
        FIN|ACK) releases the slot for the next request. */
@@ -1148,6 +1156,44 @@ int net_service(void)
 /* ------------------------------------------------------------------------- */
 /*  HTTP client                                                               */
 /* ------------------------------------------------------------------------- */
+
+/* Why the last request failed, in a form the browser can print. */
+static char http_trace[80];
+static const char *http_fail_note = "no answer";
+
+const char *net_http_trace(void)
+{
+    return http_trace;
+}
+
+static int trace_add(int n, const char *s)
+{
+    while (*s && n < (int)sizeof(http_trace) - 1)
+        http_trace[n++] = *s++;
+    http_trace[n] = 0;
+    return n;
+}
+
+static void trace_hop(const char *host, int port, u32 ip, const char *what)
+{
+    int n = 0;
+    char num[8];
+    int k = 0;
+    http_trace[0] = 0;
+    n = trace_add(n, host && host[0] ? host : "?");
+    n = trace_add(n, ":");
+    if (port <= 0) num[k++] = '0';
+    while (port > 0) { num[k++] = (char)('0' + port % 10); port /= 10; }
+    while (k > 0 && n < (int)sizeof(http_trace) - 1)
+        http_trace[n++] = num[--k];
+    http_trace[n] = 0;
+    if (ip) {
+        n = trace_add(n, " ");
+        n = trace_add(n, net_ip_text(ip));
+    }
+    n = trace_add(n, " ");
+    trace_add(n, what);
+}
 static TcpConn *tcp_connect(NetIf *ifp, u32 dst, u16 port, int timeout_ms)
 {
     TcpConn *c = tcp_alloc();
@@ -1170,7 +1216,7 @@ static TcpConn *tcp_connect(NetIf *ifp, u32 dst, u16 port, int timeout_ms)
     u64 syn_ms = start;
     while (timer_ms() - start < (u64)timeout_ms && c->state != TS_ESTAB) {
         net_poll();
-        if (c->got_fin) break;
+        if (c->got_fin || c->got_rst) break;
         if (c->state == TS_SYN_SENT && timer_ms() - syn_ms >= 600) {
             syn_ms = timer_ms();
             tcp_send(ifp, dst, c->lport, port, syn_seq, 0, 0x02,
@@ -1182,6 +1228,7 @@ static TcpConn *tcp_connect(NetIf *ifp, u32 dst, u16 port, int timeout_ms)
         }
     }
     if (c->state != TS_ESTAB) {
+        tcp_last_reset = c->got_rst;
         c->used = 0;
         return 0;
     }
@@ -1433,6 +1480,7 @@ static struct {
     int consumed;
     u64 pump;
     u64 deadline;
+    u64 idle;
 } tls_rx;
 
 static const char *http_tls_error;
@@ -1451,9 +1499,13 @@ static int tls_tr_recv(void *ctx, void *buf, u32 max)
     for (;;) {
         tcp_service(c);
         int n = tcp_read(c, buf, max);
-        if (n > 0)
+        if (n > 0) {
+            /* Progress, so restart the clock: this is an idle timeout, not a
+               cap on how long a big page may take to arrive. */
+            tls_rx.deadline = timer_ms() + tls_rx.idle;
             return n;
-        if (c->state == TS_CLOSED || c->got_fin)
+        }
+        if (c->state == TS_CLOSED || c->got_fin || c->got_rst)
             return -1;
         if (timer_ms() > tls_rx.deadline)
             return -1;
@@ -1471,8 +1523,12 @@ static int tls_tr_recv(void *ctx, void *buf, u32 max)
 int net_http_request(NetIf *ifp, u32 host, u16 port,
                      const HttpRequest *req, int *status)
 {
+    http_fail_note = "no answer";
     TcpConn *c = tcp_connect(ifp, host, port, req->timeout_ms);
-    if (!c) return -1;
+    if (!c) {
+        http_fail_note = tcp_last_reset ? "connection reset" : "no answer";
+        return -1;
+    }
 
     /* Port 443 is served by the TLS client; everything else stays plain.
        Certificate validation is not implemented, so this protects the
@@ -1483,6 +1539,7 @@ int net_http_request(NetIf *ifp, u32 host, u16 port,
         tls_rx.conn = c;
         tls_rx.consumed = 0;
         tls_rx.deadline = timer_ms() + (u64)req->timeout_ms;
+        tls_rx.idle = (u64)req->timeout_ms;
         tls_rx.pump = timer_ms();
 
         TlsTransport tr;
@@ -1494,6 +1551,8 @@ int net_http_request(NetIf *ifp, u32 host, u16 port,
         int r = tls_connect(&tls_session, &tr, req->host ? req->host : "");
         if (r != 0) {
             http_tls_error = tls_error_text(r);
+            http_fail_note = c->got_rst ? "connection reset during TLS"
+                                        : http_tls_error;
             tcp_close(c);
             if (req->out && req->max > 0) req->out[0] = 0;
             if (status) *status = 0;
@@ -1532,6 +1591,7 @@ int net_http_request(NetIf *ifp, u32 host, u16 port,
             (req->body && req->body_len &&
              tls_write(tls, req->body, req->body_len) < 0)) {
             http_tls_error = "TLS write failed";
+            http_fail_note = http_tls_error;
             tcp_close(c);
             if (req->out && req->max > 0) req->out[0] = 0;
             if (status) *status = 0;
@@ -1603,6 +1663,9 @@ int net_http_request(NetIf *ifp, u32 host, u16 port,
 
     tcp_close(c);
     if (got <= 0 || !out) {
+        http_fail_note = c->got_rst ? "connection reset"
+                       : c->got_fin ? "closed without a reply"
+                                    : "no answer";
         if (out && max > 0) out[0] = 0;
         if (status) *status = 0;
         return -1;
@@ -1612,7 +1675,10 @@ int net_http_request(NetIf *ifp, u32 host, u16 port,
     int code = 0;
     int body = http_split(out, got, &code);
     if (status) *status = code;
-    if (code == 0) return -2;
+    if (code == 0) {
+        http_fail_note = "malformed reply";
+        return -2;
+    }
     return body;
 }
 
@@ -1815,7 +1881,13 @@ int net_http_url(const char *url, char *out, int max, char *err, int errlen,
         return -1;
     }
 
+    http_trace[0] = 0;
+
     char cur[192];
+    char last_host[64];
+    int last_port = 0;
+    u32 last_ip = 0;
+    last_host[0] = 0;
     int cl = 0;
     while (url[cl] && cl < (int)sizeof(cur) - 1) {
         cur[cl] = url[cl];
@@ -1844,8 +1916,22 @@ int net_http_url(const char *url, char *out, int max, char *err, int errlen,
                              path, sizeof(path), err, errlen) < 0)
             return -1;
 
+        last_port = port;
+        last_ip = ip;
+        {
+            int k = 0;
+            while (host[k] && k < (int)sizeof(last_host) - 1) {
+                last_host[k] = host[k];
+                k++;
+            }
+            last_host[k] = 0;
+        }
+
         int status = 0;
         int rc = net_http_request(ifp, ip, (u16)port, &req, &status);
+
+        if (rc < 0)
+            trace_hop(last_host, last_port, last_ip, http_fail_note);
 
         if (rc >= 0 &&
             (status == 301 || status == 302 || status == 303 ||

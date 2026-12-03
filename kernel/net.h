@@ -56,6 +56,10 @@ int    net_http_request(NetIf *ifp, u32 host, u16 port,
 /* Paint callback used while a request is in flight. */
 void   net_set_wait_hook(void (*fn)(void));
 
+/* Why the last net_http_url() request failed, e.g. "google.com:80
+   142.250.0.1 connection reset".  Empty when nothing has failed. */
+const char *net_http_trace(void);
+
 int    net_http_url(const char *url, char *out, int max, char *err, int errlen,
                     int timeout_ms);
 int    net_http_url_ex(const char *url, const HttpRequest *req,

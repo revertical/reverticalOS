@@ -842,7 +842,13 @@ flattened to text:
 - each word keeps its own colour, font and underline, so links are clickable
   exactly where they are drawn; the target is resolved against the current URL
 - `Location` redirects (301/302/303/307/308) are followed for up to six hops,
-  including root-relative and relative targets
+  including scheme-relative, root-relative and relative targets
+- if a request gets no answer at all, the same address is tried once with the
+  other scheme, because some hosts now reset plain port 80 and a few only
+  speak TLS
+- a failed load prints what the last attempt actually did, e.g.
+  `www.google.com:443 142.250.0.1 no answer` or `connection reset`, which
+  separates a dropped packet from a filtered port
 - a large response streams out of the TCP receive buffer instead of stalling
   at 8 KiB, and reading stops as soon as `Content-Length` or the chunk
   terminator is satisfied

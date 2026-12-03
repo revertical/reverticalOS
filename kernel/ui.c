@@ -828,6 +828,20 @@ static int starts_with_ci(const char *s, const char *prefix)
     return 1;
 }
 
+/* Rebuild a URL with a different scheme. */
+static void url_scheme_swap(char *out, int max, const char *url,
+                            const char *scheme)
+{
+    const char *p = url;
+    int k = 0;
+    if (starts_with_ci(p, "http://")) p += 7;
+    else if (starts_with_ci(p, "https://")) p += 8;
+    while (scheme[k] && k < max - 1) { out[k] = scheme[k]; k++; }
+    for (int i = 0; p[i] && k < max - 1; i++)
+        out[k++] = p[i];
+    out[k] = 0;
+}
+
 static void browser_about(const char *url)
 {
     page_reset();
@@ -1032,6 +1046,21 @@ static void browser_navigate(const char *url, int w, int record)
         char err[64];
         int r = net_http_url(full, browser_body, sizeof(browser_body), err,
                              sizeof(err), 8000);
+
+        /* Nothing came back at all.  Plenty of hosts now answer plain HTTP
+           on port 80 with a reset or a bare close, and a few only speak
+           TLS.  Try the other scheme once before giving up. */
+        if (r < 0 && r > -300) {
+            char alt[URL_MAX + 8];
+            url_scheme_swap(alt, sizeof(alt), full,
+                            starts_with_ci(full, "https://") ? "http://"
+                                                             : "https://");
+            int r2 = net_http_url(alt, browser_body, sizeof(browser_body),
+                                  err, sizeof(err), 10000);
+            if (r2 > -300)
+                r = r2;
+        }
+
         if (r > 0) {
             const char *note = "Rendering ";
             int n = 0;
@@ -1075,6 +1104,11 @@ static void browser_navigate(const char *url, int w, int record)
             page_add_line("");
             page_add_line(err);
             page_add_line("");
+            if (net_http_trace()[0]) {
+                page_add_line("Last attempt:");
+                page_add_line(net_http_trace());
+                page_add_line("");
+            }
             page_add_line("Check the network:");
             page_add_line(net_status_line());
             page_add_line("");
