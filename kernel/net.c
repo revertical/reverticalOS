@@ -913,7 +913,11 @@ static void tcp_input(NetIf *ifp, const u8 *ip, const u8 *tcp, u32 len)
             if (copy) {
                 memcpy(c->rx + c->rxlen, tcp + hdr, copy);
                 c->rxlen += (int)copy;
-                c->rcv_nxt += payload;
+                /* Ack only what was actually stored.  Advancing by the full
+                   payload when the buffer could not take it all would tell
+                   the peer the tail was received, and it would never be
+                   retransmitted. */
+                c->rcv_nxt += copy;
             }
             tcp_send(ifp, c->rip, c->lport, c->rport, c->snd_nxt, c->rcv_nxt,
                      0x10, 0, 0);
@@ -1076,6 +1080,11 @@ static int http_find_header(const char *buf, int hlen, const char *name,
     while (i + nlen + 1 < hlen) {
         if ((i == 0 || buf[i - 1] == '\n') && ci_prefix(buf + i, name)) {
             int k = i + nlen;
+            /* The value starts after "Name:", not after "Name".  Without
+               this the caller received a string beginning with ':', and the
+               Content-Length number parser stopped at once and produced 0. */
+            if (k < hlen && buf[k] == ':')
+                k++;
             while (k < hlen && (buf[k] == ' ' || buf[k] == '\t')) k++;
             int o = 0;
             while (k < hlen && buf[k] != '\r' && buf[k] != '\n' &&
@@ -1149,7 +1158,9 @@ static int http_split(char *buf, int len, int *status_out)
             if (!chunked && http_find_header(buf, i, "Content-Length",
                                              cl, sizeof(cl))) {
                 want = 0;
-                for (const char *q = cl; *q >= '0' && *q <= '9'; q++)
+                const char *q = cl;
+                while (*q && (*q < '0' || *q > '9')) q++;
+                for (; *q >= '0' && *q <= '9'; q++)
                     want = want * 10 + (*q - '0');
             }
             memmove(buf, buf + start, (size_t)n);
