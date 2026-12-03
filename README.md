@@ -199,7 +199,8 @@ is preferred, and the UI scales with the display height.
 - Wi-Fi: PCI radio discovery reports the actual card found (or that there is
   none), plus a simulated station for scan, WPA2-PSK association, PBKDF2/HMAC
   key derivation and a four-way handshake
-- Browser app with an address bar, history, HTML-to-text rendering and links
+- Browser app with an address bar, history, an HTML + CSS layout engine and
+  clickable links
 - GUI installer in the live environment: create an account, pick a disk, erase,
   write MBR, stage 2, kernel, modules, a FAT16 ESP and a fresh RVFS volume,
   verify, then restart through the power screen
@@ -701,7 +702,9 @@ came up.
 - TCP client and a tiny server (port 80), with SYN/SYN-ACK/ACK, data, FIN
 - HTTP/1.1 client (`net_http_request`, `net_http_url_ex`, `net_http_post`) with
   GET, POST, PUT, HEAD and DELETE, `Host:`/`Connection:` headers, `Content-Length`
-  and `Transfer-Encoding: chunked` decoding, redirects and status parsing
+  and `Transfer-Encoding: chunked` decoding, redirects, status parsing, and a
+  receive buffer that is consumed and re-advertised, so bodies are not limited
+  to one window
 
 The request API hands back a `HttpRequest` with the status code, headers and
 body, so a module can talk to a JSON API as easily as the browser fetches a
@@ -815,11 +818,28 @@ toolbar has back, forward and home buttons plus an editable address bar.
   pages; `about:display` reports the active mode, the framebuffer size in MB
   and how an external monitor is driven
 
-HTML is converted to styled text: tags, comments, entities, headings, paragraphs
-and links are handled, scripts and styles are skipped, and anchors become a
-clickable numbered link list at the bottom of the page. There is no CSS layout
-and no JavaScript; `https://` addresses are fetched over the TLS 1.2 client
-described above.
+HTML and CSS are rendered by a layout engine in `kernel/html.c` rather than
+flattened to text:
+
+- block and inline boxes, whitespace collapsing, word wrapping, left, centred
+  and right alignment, `<pre>`, `<br>`, `<hr>`, list markers, tables as rows,
+  images as their `alt` text and form fields as boxed labels
+- a CSS cascade over tag, `.class` and `#id` selectors, descendant selectors
+  included, with `style=` attributes winning, covering colour, backgrounds,
+  font size and weight, alignment, margins, padding, borders, line height,
+  `display:flex` rows and `display:none`
+- each word keeps its own colour, font and underline, so links are clickable
+  exactly where they are drawn; the target is resolved against the current URL
+- `Location` redirects (301/302/303/307/308) are followed for up to six hops,
+  including root-relative and relative targets
+- a large response streams out of the TCP receive buffer instead of stalling
+  at 8 KiB, and reading stops as soon as `Content-Length` or the chunk
+  terminator is satisfied
+
+Every table is capped (24 KiB of visible text, 3,072 runs, 512 lines, 220 CSS
+rules), so a hostile page cannot exhaust memory. There is no JavaScript and
+external stylesheets are not fetched; `about:` pages keep the simple text
+renderer. `https://` addresses use the TLS 1.2 client described above.
 
 ## Revertical AI
 

@@ -707,6 +707,7 @@ typedef struct {
     int responded;
     u8 rx[TCP_RXMAX];
     int rxlen;
+    int rxpos;          /* bytes already read by the application */
 } TcpConn;
 
 static TcpConn conns[TCP_CONNS];
@@ -758,6 +759,30 @@ static void tcp_send(NetIf *ifp, u32 dst, u16 sport, u16 dport,
     wr16(packet + 16, checksum(packet, 20 + len, sum));
 
     ip_send(ifp, dst, IP_TCP, packet, 20 + len);
+}
+
+/* Copy buffered payload out of a connection.  The buffer is compacted and a
+   window update is sent, so a response larger than TCP_RXMAX keeps flowing
+   instead of stalling at 8 KB. */
+static int tcp_read(TcpConn *c, void *dst, u32 max)
+{
+    int avail = c->rxlen - c->rxpos;
+    if (avail <= 0)
+        return 0;
+    u32 n = (u32)avail < max ? (u32)avail : max;
+    memcpy(dst, c->rx + c->rxpos, n);
+    c->rxpos += (int)n;
+    if (c->rxpos >= c->rxlen) {
+        c->rxpos = 0;
+        c->rxlen = 0;
+    } else if (c->rxpos >= TCP_RXMAX / 2) {
+        memmove(c->rx, c->rx + c->rxpos, (size_t)(c->rxlen - c->rxpos));
+        c->rxlen -= c->rxpos;
+        c->rxpos = 0;
+    }
+    tcp_send(c->ifp, c->rip, c->lport, c->rport, c->snd_nxt, c->rcv_nxt,
+             0x10, 0, 0);
+    return (int)n;
 }
 
 static int tcp_send_data(TcpConn *c, const void *data, u32 len)
@@ -908,6 +933,15 @@ static void tcp_input(NetIf *ifp, const u8 *ip, const u8 *tcp, u32 len)
 
     if (payload) {
         if (seq == c->rcv_nxt) {
+            /* Drop the bytes the application has already taken before
+               appending, so the buffer can never run off its end. */
+            if (c->rxpos > 0) {
+                if (c->rxpos < c->rxlen)
+                    memmove(c->rx, c->rx + c->rxpos,
+                            (size_t)(c->rxlen - c->rxpos));
+                c->rxlen -= c->rxpos;
+                c->rxpos = 0;
+            }
             u32 space = TCP_RXMAX - (u32)c->rxlen;
             u32 copy = payload < space ? payload : space;
             if (copy) {
@@ -1106,6 +1140,9 @@ static int hex_digit(char c)
     return -1;
 }
 
+/* Location header of the most recent response, for redirect handling. */
+static char http_location[192];
+
 /* Transfer-Encoding: chunked bodies are decoded in place. */
 static int http_dechunk(char *buf, int len)
 {
@@ -1163,6 +1200,9 @@ static int http_split(char *buf, int len, int *status_out)
                 for (; *q >= '0' && *q <= '9'; q++)
                     want = want * 10 + (*q - '0');
             }
+            http_location[0] = 0;
+            (void)http_find_header(buf, i, "Location",
+                                   http_location, sizeof(http_location));
             memmove(buf, buf + start, (size_t)n);
             buf[n] = 0;
             if (chunked)
@@ -1175,6 +1215,61 @@ static int http_split(char *buf, int len, int *status_out)
         }
     }
     buf[0] = 0;
+    return 0;
+}
+
+/* Inspect the response head.  Returns 1 once the header block is complete and
+   reports the framing: *chunked, or *want = Content-Length (-1 if absent). */
+static int http_scan(const char *buf, int len, int *hdr, int *chunked,
+                     int *want)
+{
+    *hdr = -1;
+    *chunked = 0;
+    *want = -1;
+    for (int i = 0; i + 3 < len; i++) {
+        if (buf[i] == '\r' && buf[i + 1] == '\n' &&
+            buf[i + 2] == '\r' && buf[i + 3] == '\n') {
+            *hdr = i + 4;
+            break;
+        }
+    }
+    if (*hdr < 0)
+        return 0;
+
+    char te[32];
+    if (http_find_header(buf, *hdr - 4, "Transfer-Encoding", te, sizeof(te)) &&
+        ci_contains(te, "chunked"))
+        *chunked = 1;
+    if (!*chunked) {
+        char cl[24];
+        if (http_find_header(buf, *hdr - 4, "Content-Length", cl, sizeof(cl))) {
+            int v = 0;
+            const char *q = cl;
+            while (*q && (*q < '0' || *q > '9')) q++;
+            for (; *q >= '0' && *q <= '9'; q++)
+                v = v * 10 + (*q - '0');
+            *want = v;
+        }
+    }
+    return 1;
+}
+
+/* True once the whole body has arrived, so the reader can stop instead of
+   waiting for a close the server may never send. */
+static int http_complete(const char *buf, int len)
+{
+    int hdr, chunked, want;
+    if (!http_scan(buf, len, &hdr, &chunked, &want))
+        return 0;
+    if (chunked) {
+        if (len >= hdr + 5 && buf[len - 5] == '0' && buf[len - 4] == '\r' &&
+            buf[len - 3] == '\n' && buf[len - 2] == '\r' &&
+            buf[len - 1] == '\n')
+            return 1;
+        return 0;
+    }
+    if (want >= 0)
+        return len - hdr >= want;
     return 0;
 }
 
@@ -1227,15 +1322,9 @@ static int tls_tr_recv(void *ctx, void *buf, u32 max)
     (void)ctx;
     TcpConn *c = tls_rx.conn;
     for (;;) {
-        int fresh = c->rxlen - tls_rx.consumed;
-        if (fresh > 0) {
-            u32 n = (u32)fresh;
-            if (n > max)
-                n = max;
-            memcpy(buf, c->rx + tls_rx.consumed, n);
-            tls_rx.consumed += (int)n;
-            return (int)n;
-        }
+        int n = tcp_read(c, buf, max);
+        if (n > 0)
+            return n;
         if (c->state == TS_CLOSED || c->got_fin)
             return -1;
         if (timer_ms() > tls_rx.deadline)
@@ -1334,24 +1423,42 @@ int net_http_request(NetIf *ifp, u32 host, u16 port,
             if (n <= 0)
                 break;
             got += n;
+            if (http_complete(out, got))
+                break;
         }
         if (got > 0)
             tls_close(tls);
     } else {
+        u64 last_data = start;
+        int last_got = -1;
+        int framed = -1;      /* 0 = no Content-Length and not chunked */
         while (timer_ms() - start < (u64)req->timeout_ms) {
             net_poll();
-            int fresh = c->rxlen - got;
-            if (fresh > 0) {
-                int room = max - got - 1;
-                if (fresh > room) fresh = room;
-                if (fresh > 0) {
-                    memcpy(out + got, c->rx + got, (size_t)fresh);
-                    got += fresh;
-                }
-                if (got >= max - 1) break;
+            if (got < max - 1) {
+                int n = tcp_read(c, out + got, (u32)(max - 1 - got));
+                if (n > 0)
+                    got += n;
             }
-            if (c->got_fin) break;
-            if (c->state == TS_CLOSED) break;
+            if (got != last_got) {
+                last_got = got;
+                last_data = timer_ms();
+            }
+            if (got > 0 && http_complete(out, got))
+                break;
+            if (got >= max - 1)
+                break;
+            if (c->got_fin || c->state == TS_CLOSED)
+                break;
+            if (framed < 0 && got > 16) {
+                int hdr, chunked, want;
+                if (http_scan(out, got, &hdr, &chunked, &want))
+                    framed = (chunked || want >= 0) ? 1 : 0;
+            }
+            /* HTTP/1.0 style responses carry no length: once the data has
+               stopped for a moment, treat the page as finished. */
+            if (framed == 0 && got > 0 &&
+                timer_ms() - last_data > 1200)
+                break;
         }
     }
 
@@ -1497,42 +1604,140 @@ static int http_resolve_url(const char *url, const HttpRequest *req,
     return 0;
 }
 
+/* Join a Location header against the URL that produced it. */
+static int url_join(const char *base, const char *loc, char *out, int max)
+{
+    int n = 0;
+    if (!loc || !loc[0])
+        return -1;
+    if (ci_prefix(loc, "http://") || ci_prefix(loc, "https://")) {
+        while (loc[n] && n < max - 1) { out[n] = loc[n]; n++; }
+        out[n] = 0;
+        return 0;
+    }
+
+    int auth = 0;
+    for (int i = 0; base[i]; i++) {
+        if (base[i] == ':' && base[i + 1] == '/' && base[i + 2] == '/') {
+            auth = i + 3;
+            break;
+        }
+    }
+    if (!auth)
+        return -1;
+    int aend = auth;
+    while (base[aend] && base[aend] != '/' && base[aend] != '?' &&
+           base[aend] != '#')
+        aend++;
+
+    if (loc[0] == '/' && loc[1] == '/') {          /* //host/path */
+        for (int i = 0; i < auth && n < max - 1; i++) out[n++] = base[i];
+        for (int i = 0; loc[i] && n < max - 1; i++) out[n++] = loc[i];
+        out[n] = 0;
+        return 0;
+    }
+    if (loc[0] == '/') {                            /* /path */
+        for (int i = 0; i < aend && n < max - 1; i++) out[n++] = base[i];
+        for (int i = 0; loc[i] && n < max - 1; i++) out[n++] = loc[i];
+        out[n] = 0;
+        return 0;
+    }
+    if (loc[0] == '?') {                            /* ?query */
+        int q = aend;
+        while (base[q] && base[q] != '?' && base[q] != '#') q++;
+        for (int i = 0; i < q && n < max - 1; i++) out[n++] = base[i];
+        for (int i = 0; loc[i] && n < max - 1; i++) out[n++] = loc[i];
+        out[n] = 0;
+        return 0;
+    }
+
+    int slash = -1;
+    for (int i = aend; base[i] && base[i] != '?' && base[i] != '#'; i++)
+        if (base[i] == '/')
+            slash = i;
+    if (slash >= 0) {
+        for (int i = 0; i <= slash && n < max - 1; i++) out[n++] = base[i];
+    } else {
+        for (int i = 0; i < aend && n < max - 1; i++) out[n++] = base[i];
+        if (n < max - 1) out[n++] = '/';
+    }
+    for (int i = 0; loc[i] && n < max - 1; i++) out[n++] = loc[i];
+    out[n] = 0;
+    return 0;
+}
+
 int net_http_url(const char *url, char *out, int max, char *err, int errlen,
                  int timeout_ms)
 {
     if (errlen > 0) err[0] = 0;
-    char host[64], path[96];
-    int port = 80;
-    NetIf *ifp = 0;
-    u32 ip = 0;
-
-    HttpRequest req;
-    req.method = "GET";
-    req.host = host;
-    req.path = path;
-    req.headers = 0;
-    req.body = 0;
-    req.body_len = 0;
-    req.out = out;
-    req.max = max;
-    req.timeout_ms = timeout_ms;
-
-    if (http_resolve_url(url, &req, &ifp, &ip, &port, host, sizeof(host),
-                         path, sizeof(path), err, errlen) < 0)
+    if (!url || !url[0] || max < 32) {
+        set_err(err, errlen, "Empty address");
         return -1;
-
-    int status = 0;
-    int rc = net_http_request(ifp, ip, (u16)port, &req, &status);
-    if (rc < 0 && rc != -3 && errlen > 0) {
-        const char *e = rc == -1 ? "Connection failed or timed out"
-                                 : "Malformed HTTP response";
-        if (rc == -4 && http_tls_error)
-            e = http_tls_error;
-        set_err(err, errlen, e);
     }
-    if (rc >= 0 && status >= 300 && errlen > 0)
-        set_err(err, errlen, "HTTP error status");
-    return rc >= 0 && status >= 300 ? -status : rc;
+
+    char cur[192];
+    int cl = 0;
+    while (url[cl] && cl < (int)sizeof(cur) - 1) {
+        cur[cl] = url[cl];
+        cl++;
+    }
+    cur[cl] = 0;
+
+    for (int hop = 0; hop < 6; hop++) {
+        char host[64], path[160];
+        int port = 80;
+        NetIf *ifp = 0;
+        u32 ip = 0;
+
+        HttpRequest req;
+        req.method = "GET";
+        req.host = host;
+        req.path = path;
+        req.headers = 0;
+        req.body = 0;
+        req.body_len = 0;
+        req.out = out;
+        req.max = max;
+        req.timeout_ms = timeout_ms;
+
+        if (http_resolve_url(cur, &req, &ifp, &ip, &port, host, sizeof(host),
+                             path, sizeof(path), err, errlen) < 0)
+            return -1;
+
+        int status = 0;
+        int rc = net_http_request(ifp, ip, (u16)port, &req, &status);
+
+        if (rc >= 0 &&
+            (status == 301 || status == 302 || status == 303 ||
+             status == 307 || status == 308) &&
+            http_location[0]) {
+            char next[192];
+            if (url_join(cur, http_location, next, sizeof(next)) == 0) {
+                int k = 0;
+                while (next[k] && k < (int)sizeof(cur) - 1) {
+                    cur[k] = next[k];
+                    k++;
+                }
+                cur[k] = 0;
+                continue;
+            }
+        }
+
+        if (rc < 0 && rc != -3 && errlen > 0) {
+            const char *e = rc == -1 ? "Connection failed or timed out"
+                                     : rc == -2 ? "Malformed HTTP response"
+                                                : "Request failed";
+            if (rc == -4 && http_tls_error)
+                e = http_tls_error;
+            set_err(err, errlen, e);
+        }
+        if (rc >= 0 && status >= 400 && errlen > 0)
+            set_err(err, errlen, "HTTP error status");
+        return rc >= 0 && status >= 300 ? -status : rc;
+    }
+
+    set_err(err, errlen, "Too many redirects");
+    return -3;
 }
 
 /* Send an arbitrary method/body to an http:// URL.  Used by the AI app to

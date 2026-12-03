@@ -24,6 +24,7 @@
 #include "ata.h"
 #include "kbd.h"
 #include "net.h"
+#include "html.h"
 #include "wifi.h"
 #include "rvmod.h"
 #include "accounts.h"
@@ -653,6 +654,7 @@ static void draw_badge(int x, int y, u32 color, int radius)
 /* ------------------------------------------------------------------------- */
 #define URL_MAX 120
 #define PAGE_MAX 8192
+#define BODY_MAX 131072
 #define PAGE_LINES 240
 #define PAGE_COLS 96
 #define PAGE_LINKS 8
@@ -661,8 +663,13 @@ static char browser_url[URL_MAX] = "about:home";
 static char browser_text[PAGE_MAX];
 static int  browser_text_len;
 static char browser_status[80] = "Ready";
-static int  browser_scroll;
+static int  browser_scroll;        /* pixels in HTML mode, lines otherwise */
 static int  browser_loading;
+static int  browser_html;          /* current page came from html_layout() */
+static int  browser_max_scroll;
+static int  browser_html_len;
+static int  browser_html_w;
+static char browser_body[BODY_MAX];
 
 static char browser_lines[PAGE_LINES][PAGE_COLS + 1];
 static int  browser_line_count;
@@ -747,181 +754,6 @@ static void page_add_link(const char *label, const char *href)
     browser_link_count++;
 }
 
-/* ------------------------------------------------------------------------- */
-/*  Very small HTML to text converter                                         */
-/* ------------------------------------------------------------------------- */
-static int starts_with_ci(const char *s, const char *prefix)
-{
-    while (*prefix) {
-        char a = *s++;
-        char b = *prefix++;
-        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
-        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
-        if (a != b || !a) return 0;
-    }
-    return 1;
-}
-
-static void html_convert(const char *html, int len)
-{
-    char out[PAGE_MAX];
-    page_reset();
-    int olen = 0;
-    int i = 0;
-    int space = 0;
-    int blank = 0;
-    char link_href[URL_MAX];
-    char link_label[44];
-    int link_n = 0;
-    int in_link = 0;
-    int in_skip = 0;
-
-    link_href[0] = 0;
-    link_label[0] = 0;
-
-    while (i < len && olen < PAGE_MAX - 1) {
-        char c = html[i];
-        if (c == '<') {
-            if (i + 3 < len && html[i + 1] == '!' && html[i + 2] == '-' &&
-                html[i + 3] == '-') {
-                i += 4;
-                while (i + 2 < len && !(html[i] == '-' && html[i + 1] == '-' &&
-                                        html[i + 2] == '>'))
-                    i++;
-                i += 3;
-                continue;
-            }
-            int close = 0;
-            i++;
-            if (i < len && html[i] == '/') { close = 1; i++; }
-            const char *rest = html + i;
-            if (!in_skip && (starts_with_ci(rest, "script") ||
-                             starts_with_ci(rest, "style"))) {
-                in_skip = 1;
-            }
-            if (in_skip && close && (starts_with_ci(rest, "script") ||
-                                     starts_with_ci(rest, "style"))) {
-                in_skip = 0;
-            }
-
-            if (!in_skip && !close && starts_with_ci(rest, "a ")) {
-                int k = i + 1;
-                while (k + 5 < len && !(html[k] == 'h' &&
-                                        starts_with_ci(html + k, "href")))
-                    k++;
-                if (k + 5 < len) {
-                    k += 4;
-                    while (k < len && (html[k] == ' ' || html[k] == '=' ||
-                                       html[k] == '"' || html[k] == '\''))
-                        k++;
-                    int h = 0;
-                    while (k < len && html[k] != '"' && html[k] != '\'' &&
-                           html[k] != '>' && html[k] != ' ' && h < URL_MAX - 1)
-                        link_href[h++] = html[k++];
-                    link_href[h] = 0;
-                    in_link = 1;
-                    link_n = 0;
-                }
-            }
-            if (!in_skip && close && starts_with_ci(rest, "a")) {
-                if (in_link && link_n > 0) {
-                    link_label[link_n] = 0;
-                    char num[16];
-                    int n = 0;
-                    int v = browser_link_count + 1;
-                    if (v >= 10) num[n++] = (char)('0' + v / 10);
-                    num[n++] = (char)('0' + v % 10);
-                    num[n] = 0;
-                    if (olen + n + 3 < PAGE_MAX) {
-                        out[olen++] = ' ';
-                        out[olen++] = '[';
-                        for (int q = 0; num[q]; q++) out[olen++] = num[q];
-                        out[olen++] = ']';
-                    }
-                    page_add_link(link_label, link_href);
-                }
-                in_link = 0;
-                link_n = 0;
-            }
-
-            if (!in_skip && (close || 1)) {
-                if (starts_with_ci(rest, "p") || starts_with_ci(rest, "div") ||
-                    starts_with_ci(rest, "br") || starts_with_ci(rest, "tr") ||
-                    starts_with_ci(rest, "li") || starts_with_ci(rest, "h1") ||
-                    starts_with_ci(rest, "h2") || starts_with_ci(rest, "h3") ||
-                    starts_with_ci(rest, "title") ||
-                    starts_with_ci(rest, "ul") ||
-                    starts_with_ci(rest, "table")) {
-                    if (olen > 0 && out[olen - 1] != '\n') {
-                        out[olen++] = '\n';
-                        blank = 0;
-                    }
-                    if (!close && (starts_with_ci(rest, "p") ||
-                                   starts_with_ci(rest, "h") ||
-                                   starts_with_ci(rest, "ul"))) {
-                        if (blank < 1 && olen + 1 < PAGE_MAX) {
-                            out[olen++] = '\n';
-                            blank++;
-                        }
-                    }
-                }
-            }
-
-            while (i < len && html[i] != '>') i++;
-            i++;
-            continue;
-        }
-
-        i++;
-        if (in_skip)
-            continue;
-        if (c == '&') {
-            const char *semi = html + i;
-            int n = 0;
-            while (n < 10 && semi + n < html + len && semi[n] != ';') n++;
-            if (semi + n < html + len && semi[n] == ';') {
-                char ent = 0;
-                if (n == 3 && starts_with_ci(semi, "amp")) ent = '&';
-                else if (n == 2 && starts_with_ci(semi, "lt")) ent = '<';
-                else if (n == 2 && starts_with_ci(semi, "gt")) ent = '>';
-                else if (n == 4 && starts_with_ci(semi, "quot")) ent = '"';
-                else if (n == 4 && starts_with_ci(semi, "nbsp")) ent = ' ';
-                else if (n == 2 && starts_with_ci(semi, "39")) ent = '\'';
-                if (ent) { c = ent; i += n + 1; }
-            }
-        }
-        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-            space = 1;
-            continue;
-        }
-        if (space) {
-            if (olen > 0 && out[olen - 1] != '\n' && out[olen - 1] != ' ')
-                out[olen++] = ' ';
-            space = 0;
-        }
-        if (c == '\n') {
-            out[olen++] = '\n';
-            blank = 0;
-            continue;
-        }
-        if (olen < PAGE_MAX - 1) {
-            out[olen++] = c;
-            if (in_link && link_n < 43) link_label[link_n++] = c;
-            blank = 0;
-        }
-    }
-    if (olen > 0 && out[olen - 1] != '\n')
-        out[olen++] = '\n';
-    out[olen] = 0;
-
-    for (int k = 0; k < olen; k++)
-        browser_text[k] = out[k];
-    browser_text[olen] = 0;
-    browser_text_len = olen;
-    browser_scroll = 0;
-    browser_line_count = 0;
-}
-
 static void browser_wrap(int maxw)
 {
     browser_line_count = 0;
@@ -979,6 +811,19 @@ static void browser_wrap(int maxw)
 static int browser_page_maxw(int w)
 {
     return w - S(24);
+}
+
+static int starts_with_ci(const char *s, const char *prefix)
+{
+    while (*prefix) {
+        char a = *s++;
+        char b = *prefix++;
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+        if (a != b || !a)
+            return 0;
+    }
+    return 1;
 }
 
 static void browser_about(const char *url)
@@ -1156,6 +1001,7 @@ static void browser_navigate(const char *url, int w, int record)
     browser_loading = 1;
 
     if (starts_with_ci(browser_url, "about:")) {
+        browser_html = 0;
         browser_about(browser_url);
         int n = 0;
         const char *s = "Local page";
@@ -1174,27 +1020,37 @@ static void browser_navigate(const char *url, int w, int record)
         }
 
         char err[64];
-        char body[PAGE_MAX];
-        int r = net_http_url(full, body, sizeof(body), err, sizeof(err), 5000);
-        if (r >= 0) {
-            html_convert(body, r);
+        int r = net_http_url(full, browser_body, sizeof(browser_body), err,
+                             sizeof(err), 8000);
+        if (r > 0) {
+            browser_html_len = r;
+            browser_html_w = browser_page_maxw(w);
+            html_layout(browser_body, r, browser_html_w);
+            browser_html = 1;
+            browser_scroll = 0;
             int n = 0;
             const char *s = "Loaded ";
             while (s[n]) { browser_status[n] = s[n]; n++; }
             for (int k = 0; browser_url[k] && n < 63; k++)
                 browser_status[n++] = browser_url[k];
             browser_status[n] = 0;
+        } else if (r == 0) {
+            browser_html = 0;
+            page_reset();
+            page_add_line("Empty page");
+            page_add_line("");
+            page_add_line("The server answered, but sent no page body.");
         } else if (r <= -300) {
+            browser_html = 0;
             page_reset();
             page_add_line("HTTP error");
             page_add_number("Status ", (u32)(-r));
             page_add_line(browser_url);
             page_add_line("");
-            page_add_line("The server answered, but not with a 200 page.");
-            page_add_line("Redirects are not implemented, so a site that");
-            page_add_line("moves to another address stops here. Put the");
-            page_add_line("new address in the bar and press Enter.");
+            page_add_line("The server answered, but not with a page.");
+            page_add_line("Check the address, or try again later.");
         } else {
+            browser_html = 0;
             page_reset();
             page_add_line("Could not load the page");
             page_add_line("======================");
@@ -1226,7 +1082,8 @@ static void browser_navigate(const char *url, int w, int record)
     }
 
     browser_loading = 0;
-    browser_wrap(browser_page_maxw(w));
+    if (!browser_html)
+        browser_wrap(browser_page_maxw(w));
     if (record)
         browser_history_push(browser_url);
 }
@@ -1281,29 +1138,124 @@ void app_browser_body(int x, int y, int w, int h)
     gfx_fill_rect(x, y + S(50), w, 1, C_LINE);
 
     int maxw = browser_page_maxw(w);
-    if (maxw != browser_wrap_w) {
-        browser_wrap_w = maxw;
-        browser_wrap(maxw);
-    }
-
     int content_y = y + S(56);
-    int link_h = S(20);
-    int link_area = browser_link_count ? (browser_link_count * link_h + S(18)) : 0;
-    int content_h = h - (content_y - y) - link_area - S(6);
     int line_h = S(17);
-    int visible = content_h / line_h;
-    if (visible < 1) visible = 1;
-    browser_visible_lines = visible;
-
-    if (browser_scroll > browser_line_count - visible)
-        browser_scroll = browser_line_count - visible;
-    if (browser_scroll < 0)
-        browser_scroll = 0;
 
     if (browser_loading) {
         text_at(&g_font_ui15sb, x + S(4), content_y + S(20),
                 "Loading...", C_INK, 240);
     }
+
+    if (browser_html) {
+        /* Reflow after a window resize, so the page uses the full width. */
+        if (maxw != browser_html_w) {
+            browser_html_w = maxw;
+            html_layout(browser_body, browser_html_len, maxw);
+            if (browser_scroll > html_page.height - (h - S(62)))
+                browser_scroll = html_page.height - (h - S(62));
+            if (browser_scroll < 0)
+                browser_scroll = 0;
+        }
+        int content_h = h - (content_y - y) - S(6);
+        int scroll_max = html_page.height - content_h;
+        if (scroll_max < 0) scroll_max = 0;
+        browser_max_scroll = scroll_max;
+        if (browser_scroll > scroll_max) browser_scroll = scroll_max;
+        if (browser_scroll < 0) browser_scroll = 0;
+        browser_visible_lines = content_h / line_h;
+        if (browser_visible_lines < 1) browser_visible_lines = 1;
+
+        gfx_set_clip(x, content_y, w, content_h);
+        int ox = x + S(4);
+        int oy = content_y - browser_scroll;
+
+        /* block backgrounds and borders sit behind the text */
+        for (int i = 0; i < html_page.block_count; i++) {
+            HtmlBlock *b = &html_page.blocks[i];
+            if (b->h <= 0)
+                continue;
+            int by = oy + b->y;
+            if (by > content_y + content_h || by + (int)b->h < content_y)
+                continue;
+            int bx = ox + b->x;
+            if (b->has_bg)
+                gfx_fill_rect(bx, by, b->w, b->h, b->bg);
+            if (b->has_border) {
+                gfx_fill_rect(bx, by, b->w, 1, b->border);
+                gfx_fill_rect(bx, by + b->h - 1, b->w, 1, b->border);
+                gfx_fill_rect(bx, by, 1, b->h, b->border);
+                gfx_fill_rect(bx + b->w - 1, by, 1, b->h, b->border);
+            }
+        }
+
+        for (int i = 0; i < html_page.line_count; i++) {
+            HtmlLine *l = &html_page.lines[i];
+            int ly = oy + l->y;
+            if (ly + (int)l->h < content_y)
+                continue;
+            if (ly > content_y + content_h)
+                break;
+            if (l->rule) {
+                gfx_fill_rect(ox + l->x, ly + l->h / 2, l->w, 1, C_LINE);
+                continue;
+            }
+            int px = ox + l->x;
+            int baseline = ly + l->ascent;
+            for (int k = 0; k < l->count; k++) {
+                HtmlRun *r = &html_page.runs[l->first + k];
+                const FontDef *f = html_font(r->font);
+                const char *t = html_page.text + r->off;
+                int rw = gfx_text_width(f, t, 0);
+                if (r->bits & 8) {
+                    int by = baseline - (int)f->ascent;
+                    gfx_fill_rect(px - S(3), by, rw + S(6),
+                                  (int)f->line_height, r->bg);
+                }
+                if (r->bits & 4) {
+                    int by = baseline - (int)f->ascent - S(2);
+                    int bh = (int)f->line_height + S(2);
+                    gfx_fill_round(px - S(4), by, rw + S(8), bh, S(4),
+                                   0xFFFFFF, 255);
+                    gfx_panel(px - S(4), by, rw + S(8), bh, S(4),
+                              0xFFFFFF, 0, 0xB9C6DE, 255);
+                }
+                text_at(f, px, baseline, t, r->color, 240);
+                if (r->bits & 1)
+                    gfx_fill_rect(px, baseline + 2, rw, 1, r->color);
+                px += rw;
+            }
+        }
+        gfx_reset_clip();
+
+        if (scroll_max > 0) {
+            int sy = content_y + S(2);
+            int sh = content_h - S(4);
+            int th = sh * content_h / html_page.height;
+            if (th < S(16)) th = S(16);
+            int ty = sy + (sh - th) * browser_scroll / scroll_max;
+            gfx_fill_round(x + w - S(4), sy, S(3), sh, S(2), 0xE2E9F5, 200);
+            gfx_fill_round(x + w - S(4), ty, S(3), th, S(2), 0x9FB0CC, 230);
+        }
+        return;
+    }
+
+    if (maxw != browser_wrap_w) {
+        browser_wrap_w = maxw;
+        browser_wrap(maxw);
+    }
+
+    int link_h = S(20);
+    int link_area = browser_link_count ? (browser_link_count * link_h + S(18)) : 0;
+    int content_h = h - (content_y - y) - link_area - S(6);
+    int visible = content_h / line_h;
+    if (visible < 1) visible = 1;
+    browser_visible_lines = visible;
+    browser_max_scroll = 0;
+
+    if (browser_scroll > browser_line_count - visible)
+        browser_scroll = browser_line_count - visible;
+    if (browser_scroll < 0)
+        browser_scroll = 0;
 
     gfx_set_clip(x, content_y, w, content_h);
     for (int i = 0; i < visible; i++) {
@@ -1389,6 +1341,14 @@ static void browser_url_append(int c)
 
 static void browser_scroll_step(int delta)
 {
+    if (browser_html) {
+        browser_scroll += delta * S(24);
+        if (browser_scroll > browser_max_scroll)
+            browser_scroll = browser_max_scroll;
+        if (browser_scroll < 0)
+            browser_scroll = 0;
+        return;
+    }
     browser_scroll += delta;
     if (browser_scroll < 0)
         browser_scroll = 0;
@@ -1415,18 +1375,32 @@ static void browser_resolve(const char *href, char *out, int max)
     }
 
     const char *base = browser_url;
-    if (!starts_with_ci(base, "http://")) {
+    int auth = 0;
+    for (int i = 0; base[i]; i++) {
+        if (base[i] == ':' && base[i + 1] == '/' && base[i + 2] == '/') {
+            auth = i + 3;
+            break;
+        }
+    }
+    if (!auth) {
         out[0] = 0;
         return;
     }
+    int aend = auth;
+    while (base[aend] && base[aend] != '/' && base[aend] != '?' &&
+           base[aend] != '#')
+        aend++;
 
-    int auth = 7;                    /* past "http://" */
-    int blen = (int)strlen(base);
+    /* //host/path keeps the scheme of the current page. */
+    if (href[0] == '/' && href[1] == '/') {
+        for (int i = 0; i < auth && n < max - 1; i++) out[n++] = base[i];
+        for (int i = 0; href[i] && n < max - 1; i++) out[n++] = href[i];
+        out[n] = 0;
+        return;
+    }
 
     if (href[0] == '/') {
-        /* Root-relative: keep scheme and authority only. */
-        while (auth < blen && base[auth] != '/') auth++;
-        for (int i = 0; i < auth && n < max - 1; i++) out[n++] = base[i];
+        for (int i = 0; i < aend && n < max - 1; i++) out[n++] = base[i];
         for (int i = 0; href[i] && n < max - 1; i++) out[n++] = href[i];
         out[n] = 0;
         return;
@@ -1434,19 +1408,18 @@ static void browser_resolve(const char *href, char *out, int max)
 
     /* Relative: replace everything after the last '/' of the base path. */
     int slash = -1;
-    for (int i = blen - 1; i >= auth; i--) {
-        if (base[i] == '/') { slash = i; break; }
-    }
+    for (int i = aend; base[i] && base[i] != '?' && base[i] != '#'; i++)
+        if (base[i] == '/')
+            slash = i;
     if (slash >= 0) {
         for (int i = 0; i <= slash && n < max - 1; i++) out[n++] = base[i];
     } else {
-        for (int i = 0; i < blen && n < max - 1; i++) out[n++] = base[i];
+        for (int i = 0; i < aend && n < max - 1; i++) out[n++] = base[i];
         if (n < max - 1) out[n++] = '/';
     }
     for (int i = 0; href[i] && n < max - 1; i++) out[n++] = href[i];
     out[n] = 0;
 }
-
 static void browser_goto_link(int index)
 {
     if (index < 0 || index >= browser_link_count)
@@ -1508,11 +1481,27 @@ static int app_browser_click(int x, int y, int w, int h, int mx, int my)
         return 1;
     }
 
-    int link = browser_link_hit(mx, my, x, y, w, h);
-    if (link >= 0) {
-        browser_focus_url = 0;
-        browser_goto_link(link);
-        return 1;
+    if (browser_html) {
+        int cy = y + S(56);
+        int ch = h - S(56) - S(6);
+        if (my >= cy && my < cy + ch) {
+            int li = html_hit_link(mx - (x + S(4)), my - cy + browser_scroll);
+            browser_focus_url = 0;
+            if (li >= 0) {
+                char url[URL_MAX];
+                browser_resolve(html_link_url(li), url, sizeof(url));
+                if (url[0])
+                    browser_navigate(url, w, 1);
+            }
+            return 1;
+        }
+    } else {
+        int link = browser_link_hit(mx, my, x, y, w, h);
+        if (link >= 0) {
+            browser_focus_url = 0;
+            browser_goto_link(link);
+            return 1;
+        }
     }
 
     if (my > y + S(50)) {
@@ -4302,7 +4291,10 @@ static int ui_keyboard(void)
         case KEY_PGUP:  browser_scroll_step(-(browser_visible_lines - 2)); break;
         case KEY_PGDN:  browser_scroll_step(browser_visible_lines - 2); break;
         case KEY_HOME:  browser_scroll = 0; break;
-        case KEY_END:   browser_scroll = browser_line_count; break;
+        case KEY_END:
+            browser_scroll = browser_html ? browser_max_scroll
+                                          : browser_line_count;
+            break;
         case KEY_ESC:
             browser_focus_url = 0;
             break;
