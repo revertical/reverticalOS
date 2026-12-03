@@ -43,13 +43,7 @@ int pci_find(u16 vendor, u16 device, u8 cls, int *bus, int *dev, int *func)
                     continue;
                 u16 v = (u16)(id & 0xFFFF);
                 u16 devid = (u16)(id >> 16);
-                /* Configuration space offset 8: byte 8 is the programming
-                   interface, 9 the subclass, 10 the base class, 11 the
-                   revision.  A 32-bit read therefore puts the base class in
-                   bits 16-23 - reading bits 24-31 gives the revision, which
-                   is why every "is this a network controller" test used to
-                   fail on real hardware. */
-                u8 class = (u8)((pci_read32(b, d, f, PCI_CLASS) >> 16) & 0xFF);
+                u8 class = PCI_CLASS_BASE(pci_read32(b, d, f, PCI_CLASS));
                 if (vendor != 0xFFFF && v != vendor) continue;
                 if (device != 0xFFFF && devid != device) continue;
                 if (cls != 0xFF && class != cls) continue;
@@ -73,11 +67,11 @@ int pci_find_class(u8 base, u8 sub, u8 prog_if,
                 if ((id & 0xFFFF) == 0xFFFF)
                     continue;
                 u32 cls = pci_read32(b, d, f, PCI_CLASS);
-                if (((cls >> 16) & 0xFF) != base)
+                if (PCI_CLASS_BASE(cls) != base)
                     continue;
-                if (sub != 0xFF && ((cls >> 8) & 0xFF) != sub)
+                if (sub != 0xFF && PCI_CLASS_SUB(cls) != sub)
                     continue;
-                if (prog_if != 0xFF && (cls & 0xFF) != prog_if)
+                if (prog_if != 0xFF && PCI_CLASS_PROGIF(cls) != prog_if)
                     continue;
                 *bus = b;
                 *dev = d;

@@ -160,11 +160,9 @@ static void detect_radio(void)
                 u16 vendor = (u16)(id & 0xFFFFu);
                 if (vendor == 0xFFFFu)
                     continue;
-                /* Base class 0x02 (network), subclass 0x80 (other).  Getting
-                   these offsets wrong is why a real Intel card was invisible:
-                   bits 24-31 are the revision, not the class. */
+                /* Base class 0x02 (network), sub-class 0x80 (other). */
                 u32 cls = pci_read32(b, d, f, PCI_CLASS);
-                if (((cls >> 16) & 0xFF) != 0x02 || ((cls >> 8) & 0xFF) != 0x80)
+                if (PCI_CLASS_BASE(cls) != 0x02 || PCI_CLASS_SUB(cls) != 0x80)
                     continue;
 
                 u16 device = (u16)(id >> 16);

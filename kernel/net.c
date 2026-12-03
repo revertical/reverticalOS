@@ -651,9 +651,23 @@ static void dns_input(const u8 *p, u32 len)
     if (len < 12 || rd16(p) != dns_id) return;
     u16 answers = rd16(p + 6);
     u32 off = 12;
+    /* Skip the question name.  It is normally sent uncompressed, so the
+       loop stops *on* the root label rather than after it: advancing a flat
+       four bytes then landed one byte inside QCLASS and every answer was
+       parsed from garbage. */
+    int name_done = 0;
     while (off < len && p[off]) {
-        if ((p[off] & 0xC0) == 0xC0) { off += 2; break; }
+        if ((p[off] & 0xC0) == 0xC0) {
+            if (off + 2 > len) return;
+            off += 2;
+            name_done = 1;
+            break;
+        }
         off += 1u + p[off];
+    }
+    if (!name_done) {
+        if (off >= len || p[off] != 0) return;
+        off++;                           /* the root label terminator */
     }
     if (off + 4 > len) return;
     off += 4;                            /* skip QTYPE/QCLASS */

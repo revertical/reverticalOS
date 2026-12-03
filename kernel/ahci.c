@@ -143,7 +143,11 @@ static int issue(AhciPort *p, u8 command, u64 lba, u16 count,
         memset(prdt, 0, 16);
         w32(prdt, 0x00, (u32)(uintptr_t)bounce);
         w32(prdt, 0x04, 0);
-        w32(prdt, 0x08, bytes - 1);
+        /* PRDT entry: 00h DBA, 04h DBAU, 08h reserved, 0Ch DBC/IOC.  The
+           byte count lives in the *last* dword, not the third one.  Writing
+           it to 08h left DBC at 0, so every transfer moved a single byte
+           and IDENTIFY came back as an empty model with a bogus size. */
+        w32(prdt, 0x0C, bytes - 1);
     } else {
         memset(prdt, 0, 16);
     }
@@ -193,7 +197,11 @@ static int issue(AhciPort *p, u8 command, u64 lba, u16 count,
 static void identify(AhciPort *p)
 {
     u16 id[256];
-    if (issue(p, CMD_IDENTIFY, 0, 1, id, 0) != 0) {
+    if (issue(p, CMD_IDENTIFY, 0, 1, id, 0) != 0 || id[0] == 0) {
+        /* Word 0 is never zero on a real ATA device.  An "ok" command with
+           an empty buffer means the PIO data never arrived, which happens on
+           some emulated controllers; do not register a device we cannot
+           read. */
         serial_write("ahci: identify failed on port ");
         serial_dec(p->port);
         serial_write("\r\n");
@@ -255,9 +263,16 @@ void ahci_init(void)
         if (!(pi & (1u << port)))
             continue;
         volatile u8 *r = abar + HBA_PORT_BASE + port * HBA_PORT_SIZE;
-        u32 sig = r32(r, 0x24);
-        if (sig != 0x00000101u)
+        /* PxSSTS.DET == 3 means a device is attached and the link is up.
+           PxSIG is the obvious test, but several firmwares (and QEMU) do not
+           implement that register and return 0xFFFFFFFF, so it cannot be
+           the only gate. */
+        u32 ssts = r32(r, 0x28);
+        if ((ssts & 0x0Fu) != 0x03u)
             continue;
+        u32 sig = r32(r, 0x24);
+        if (sig != 0xFFFFFFFFu && sig != 0x00000101u)
+            continue;                            /* not a plain ATA disk */
 
         AhciPort *p = &ports[port_count];
         p->present = 1;

@@ -6,7 +6,24 @@
 #define PCI_VENDOR 0
 #define PCI_DEVICE 2
 #define PCI_COMMAND 4
+/* Offset 0x08 is a single 32-bit register.  Reading it returns, little
+   endian, the four bytes at 0x08..0x0B:
+
+       bits  0-7   revision id
+       bits  8-15  programming interface
+       bits 16-23  sub-class
+       bits 24-31  base class
+
+   PCI_CLASS is only the aligned offset to read; decode it with the macros
+   below.  Testing bits 16-23 for the base class silently compares against
+   the sub-class instead, which is why every "is this a network controller"
+   check used to miss. */
 #define PCI_CLASS 9
+#define PCI_CLASS_REV(v)    ((u8)((v) & 0xFFu))
+#define PCI_CLASS_PROGIF(v) ((u8)(((v) >> 8) & 0xFFu))
+#define PCI_CLASS_SUB(v)    ((u8)(((v) >> 16) & 0xFFu))
+#define PCI_CLASS_BASE(v)   ((u8)(((v) >> 24) & 0xFFu))
+
 #define PCI_BAR0 0x10
 #define PCI_BAR1 0x14
 

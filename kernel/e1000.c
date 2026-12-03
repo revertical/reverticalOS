@@ -218,6 +218,13 @@ void e1000_poll(void)
 
 int e1000_present(void) { return present; }
 
+static void serial_byte(u8 v)
+{
+    static const char hex[] = "0123456789abcdef";
+    serial_putc(hex[v >> 4]);
+    serial_putc(hex[v & 0xF]);
+}
+
 int e1000_init(void)
 {
     int bus = -1, dev = -1, func = -1;
@@ -232,7 +239,7 @@ int e1000_init(void)
                 u32 id = pci_read32(b, d, f, 0);
                 if ((id & 0xFFFFu) == 0xFFFFu || (id & 0xFFFFu) != 0x8086u)
                     continue;
-                u8 base = (u8)((pci_read32(b, d, f, PCI_CLASS) >> 16) & 0xFF);
+                u8 base = PCI_CLASS_BASE(pci_read32(b, d, f, PCI_CLASS));
                 u16 did = (u16)(id >> 16);
                 if (base != 0x02 || !e1000_supported(did))
                     continue;
@@ -336,17 +343,15 @@ int e1000_init(void)
     link_check_ms = timer_ms();
     serial_write("e1000: MAC ");
     for (int i = 0; i < 6; i++) {
-        serial_hex(mac[i] >> 4);
-        serial_hex(mac[i] & 0xF);
-        if (i != 5) serial_write(":");
+        serial_byte(mac[i]);
+        if (i != 5)
+            serial_write(":");
     }
     serial_write(" link ");
     serial_write(last_link ? "up" : "down");
     serial_write(" id ");
-    serial_hex(devid >> 12);
-    serial_hex((devid >> 8) & 0xF);
-    serial_hex((devid >> 4) & 0xF);
-    serial_hex(devid & 0xF);
+    serial_byte((u8)(devid >> 8));
+    serial_byte((u8)devid);
     serial_write("\r\n");
     return 0;
 }
