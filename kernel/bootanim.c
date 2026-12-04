@@ -96,7 +96,8 @@ static void boot_frame(u64 t, const RvImage *logo, const RvImage *wordmark)
     int cx = w / 2;
     int cy = h * 42 / 100;
 
-    memcpy(gfx.back, gfx.bootbg, (size_t)w * (size_t)h * 4);
+    /* The spare buffer holds the boot background until the desktop starts. */
+    memcpy(gfx.back, gfx.wallpaper, (size_t)w * (size_t)h * 4);
 
     int fade = (int)(t * 255 / 460);
     if (fade > 255) fade = 255;
@@ -203,8 +204,6 @@ void boot_anim_run(void)
     if (ui_scale < 80) ui_scale = 80;
     if (ui_scale > 120) ui_scale = 120;
 
-    u32 *saved_back = gfx.back;
-    gfx.back = gfx.wallpaper;         /* boot frames land in the spare buffer */
     gfx_reset_clip();
 
     serial_write("boot: animation start\r\n");
@@ -218,7 +217,6 @@ void boot_anim_run(void)
     boot_frame(BOOT_MS, &logo, &wordmark);
     gfx_present();
 
-    gfx.back = saved_back;
     gfx_reset_clip();
     serial_write("boot: animation complete\r\n");
 }

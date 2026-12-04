@@ -3,24 +3,42 @@
 #include "string.h"
 #include "trig.h"
 
-#define MAX_W 1600
-#define MAX_H 1200
+#define MAX_W BOOT_MAX_W
+#define MAX_H BOOT_MAX_H
 
+/* Two full-screen buffers: the composition target and the wallpaper.  The
+   boot animation draws into the composition buffer and uses the wallpaper
+   buffer for its background image, so a third buffer is not needed; the
+   cross-fade to the desktop keeps a half-scale snapshot instead (see
+   gfx_fade_capture).  At 1920x1200 that is 20.7 MB instead of 27.6 MB. */
 static u32 buffer_back[MAX_W * MAX_H];
 static u32 buffer_wall[MAX_W * MAX_H];
-static u32 buffer_boot[MAX_W * MAX_H];
 static u32 gfx_bpp = 32;
 
 /* Firmware display table, captured by the UEFI loader. */
 static u32 mode_w[64];
 static u32 mode_h[64];
 static int mode_count;
+static int mode_order[64];   /* display order, largest first */
 static u64 gop_proto;
+
+/* Point the compositor at a firmware mode.  Buffers and backgrounds are the
+   caller's business: gfx_init runs before the assets exist, gfx_set_mode
+   after. */
+static int gop_apply(int index);
 static int display_switchable;
 static int wallpaper_cached;
 static RvImage wall_src;
 static int bootbg_cached;
 static RvImage boot_src;
+
+/* Half-scale copy of the last boot frame, blended up into the desktop during
+   the start-up fade.  Reading the boot frame back out of the framebuffer
+   would be far too slow on write-combining memory, and a full copy would cost
+   the third screen buffer this saves. */
+#define FADE_DIV 2
+static u32 fade_src[(MAX_W / FADE_DIV) * (MAX_H / FADE_DIV)];
+static int fade_w, fade_h;
 
 Gfx gfx;
 
@@ -119,13 +137,56 @@ void gfx_init(const BootInfo *bi)
             mode_h[i] = bi->mode_h[i];
         }
         mode_count = (int)n;
+        /* The display page shows a fixed number of rows and the firmware
+           lists its modes smallest first, so sort the useful ones to the
+           top.  mode_order keeps the firmware index, which SetMode needs. */
+        for (int i = 0; i < mode_count; i++)
+            mode_order[i] = i;
+        for (int i = 1; i < mode_count; i++) {
+            int v = mode_order[i];
+            u32 va = mode_w[v] * mode_h[v];
+            int j = i - 1;
+            while (j >= 0 &&
+                   mode_w[mode_order[j]] * mode_h[mode_order[j]] < va) {
+                mode_order[j + 1] = mode_order[j];
+                j--;
+            }
+            mode_order[j + 1] = v;
+        }
         gop_proto = bi->gop_ptr;
         display_switchable = (bi->display_flags & BOOT_DISPLAY_SWITCHABLE) != 0;
     }
-    gfx_clear_root_clip();
     gfx.back = buffer_back;
     gfx.wallpaper = buffer_wall;
-    gfx.bootbg = buffer_boot;
+
+    /* The loaders cap their search at BOOT_MAX_W/H, but a firmware that
+       boots us straight into a larger mode (or a loader built with a bigger
+       cap) must not leave the machine with no screen at all.  Pick the
+       largest mode the firmware offers that fits and switch to it. */
+    if (gfx.width > MAX_W || gfx.height > MAX_H) {
+        int best = -1;
+        u32 best_px = 0;
+        for (int i = 0; i < mode_count; i++) {
+            int k = mode_order[i];
+            if (mode_w[k] > MAX_W || mode_h[k] > MAX_H)
+                continue;
+            u32 px = mode_w[k] * mode_h[k];
+            if (px > best_px) {
+                best_px = px;
+                best = k;
+            }
+        }
+        if (best >= 0 && gop_apply(best) == 0) {
+            serial_write("gfx: mode too large, switched to ");
+            serial_write(gfx_mode_text());
+            serial_write("\r\n");
+        }
+    }
+
+    /* After the mode is final, so the root clip matches the buffers: a clip
+       left at the old, larger size would let a draw run past the end of
+       buffer_back. */
+    gfx_clear_root_clip();
 
     serial_write("gfx: ");
     serial_dec(gfx.width);
@@ -267,32 +328,29 @@ int gfx_mode_get(int index, u32 *w, u32 *h)
 {
     if (index < 0 || index >= mode_count)
         return -1;
-    if (w) *w = mode_w[index];
-    if (h) *h = mode_h[index];
+    int k = mode_order[index];
+    if (w) *w = mode_w[k];
+    if (h) *h = mode_h[k];
     return 0;
 }
 
 int gfx_mode_current(void)
 {
-    for (int i = 0; i < mode_count; i++)
-        if (mode_w[i] == gfx.width && mode_h[i] == gfx.height)
+    for (int i = 0; i < mode_count; i++) {
+        int k = mode_order[i];
+        if (mode_w[k] == gfx.width && mode_h[k] == gfx.height)
             return i;
+    }
     return -1;
 }
 
 int gfx_can_switch(void) { return display_switchable && gop_proto != 0; }
 
-int gfx_set_mode(int index)
+static int gop_apply(int index)
 {
-    if (!gfx_can_switch() || index < 0 || index >= mode_count)
-        return -1;
-    if (mode_w[index] == gfx.width && mode_h[index] == gfx.height)
-        return 0;
-
     GopProto *gop = (GopProto *)(uintptr_t)gop_proto;
-    if (!gop->set_mode || !gop->mode)
+    if (!gop || !gop->set_mode || !gop->mode)
         return -1;
-
     if (gop->set_mode(gop, (u32)index) != 0) {
         serial_write("gfx: SetMode refused\r\n");
         return -1;
@@ -310,10 +368,22 @@ int gfx_set_mode(int index)
     gfx.stride = m->info->ppsl ? m->info->ppsl : m->info->hres;
     gfx.fb = (u32 *)(uintptr_t)m->fb_base;
     gfx_bpp = 32;
+    return 0;
+}
+
+int gfx_set_mode(int index)
+{
+    if (!gfx_can_switch() || index < 0 || index >= mode_count)
+        return -1;
+    int k = mode_order[index];
+    if (mode_w[k] == gfx.width && mode_h[k] == gfx.height)
+        return 0;
+    if (gop_apply(k) != 0)
+        return -1;
 
     gfx_clear_root_clip();
     gfx_reset_clip();
-    gfx_load_backgrounds();
+    gfx_reload_wallpaper();
 
     serial_write("gfx: mode -> ");
     serial_write(gfx_mode_text());
@@ -335,12 +405,13 @@ void gfx_load_backgrounds(void)
         if (asset_load(ASSET_BOOTBG, &boot_src))
             bootbg_cached = 1;
     }
-    scale_cover(&wall_src, gfx.wallpaper, (int)gfx.width, (int)gfx.height);
-
+    /* The single spare buffer carries the boot background while the splash
+       runs; gfx_reload_wallpaper() replaces it with the desktop wallpaper
+       before the UI starts, and on every later mode change. */
     if (bootbg_cached)
-        scale_cover(&boot_src, gfx.bootbg, (int)gfx.width, (int)gfx.height);
+        scale_cover(&boot_src, gfx.wallpaper, (int)gfx.width, (int)gfx.height);
     else
-        memset(gfx.bootbg, 0, gfx.width * gfx.height * 4);
+        scale_cover(&wall_src, gfx.wallpaper, (int)gfx.width, (int)gfx.height);
 
     serial_write("gfx: backgrounds ready\r\n");
 }
@@ -421,22 +492,59 @@ void gfx_present(void)
     gfx_present_rect(0, 0, (int)gfx.width, (int)gfx.height);
 }
 
-void gfx_present_fade(const u32 *from, u8 t)
+void gfx_fade_capture(void)
 {
+    int sw = (int)gfx.width / FADE_DIV;
+    int sh = (int)gfx.height / FADE_DIV;
+    if (sw < 1) sw = 1;
+    if (sh < 1) sh = 1;
+    for (int y = 0; y < sh; y++) {
+        const u32 *row = gfx.back + (u32)(y * FADE_DIV) * gfx.width;
+        u32 *out = fade_src + (u32)y * sw;
+        for (int x = 0; x < sw; x++)
+            out[x] = row[x * FADE_DIV];
+    }
+    fade_w = sw;
+    fade_h = sh;
+}
+
+/* Blend the captured boot frame towards the composition buffer and write the
+   result straight to the screen.  Called once per fade step from kmain. */
+void gfx_present_fade(u8 t)
+{
+    if (fade_w <= 0 || fade_h <= 0) {
+        gfx_present();
+        return;
+    }
+    u32 xstep = ((u32)fade_w << 16) / gfx.width;
     for (u32 y = 0; y < gfx.height; y++) {
-        const u32 *src = from + y * gfx.width;
+        const u32 *src = fade_src +
+                         (u32)((y * (u32)fade_h) / gfx.height) * (u32)fade_w;
         u32 *dst = gfx.fb + y * gfx.stride;
         const u32 *cur = gfx.back + y * gfx.width;
-        for (u32 x = 0; x < gfx.width; x++)
-            dst[x] = blend_rgb(src[x], cur[x], t);
+        u32 xf = 0;
+        for (u32 x = 0; x < gfx.width; x++) {
+            dst[x] = blend_rgb(src[xf >> 16], cur[x], t);
+            xf += xstep;
+        }
     }
 }
 
 void gfx_reload_wallpaper(void)
 {
+    /* Reuse the decoded source when there is one: asset_load() hands out
+       fresh arena memory every call, and a mode switch would leak a copy of
+       the wallpaper each time. */
+    if (wallpaper_cached) {
+        scale_cover(&wall_src, gfx.wallpaper, (int)gfx.width, (int)gfx.height);
+        return;
+    }
     RvImage img;
-    if (asset_load(ASSET_WALLPAPER, &img))
+    if (asset_load(ASSET_WALLPAPER, &img)) {
         scale_cover(&img, gfx.wallpaper, (int)gfx.width, (int)gfx.height);
+        wall_src = img;
+        wallpaper_cached = 1;
+    }
 }
 
 void gfx_copy_wallpaper(void)

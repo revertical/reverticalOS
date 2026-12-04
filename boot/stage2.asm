@@ -255,9 +255,12 @@ probe_video:
     jb      .next_mode
     cmp     ebx, 600
     jb      .next_mode
-    cmp     eax, 1680
+    ; Keep this in step with BOOT_MAX_W/BOOT_MAX_H in kernel/bootinfo.h: the
+    ; kernel has composition buffers for exactly this size, and the BIOS path
+    ; has no way to change the mode once the kernel is running.
+    cmp     eax, 1920
     ja      .next_mode
-    cmp     ebx, 1100
+    cmp     ebx, 1200
     ja      .next_mode
 
     ; require a sane aspect ratio (1.20 .. 1.85)

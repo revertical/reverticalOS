@@ -621,11 +621,22 @@ repaints the desktop:
 
 ## Displays and HDMI
 
-The framebuffer is whatever mode the firmware picked, up to 1920x1200; the VBE
-and GOP mode filters both accept 1080p and 1200p, so a monitor that offers them
-is no longer pushed down to 1600x1200. The kernel draws at the native size and
-reports it - `about:display` shows the mode, the framebuffer size in megabytes
-and a note about external outputs.
+The framebuffer is whatever mode the firmware picked, up to 1920x1200
+(`BOOT_MAX_W`/`BOOT_MAX_H` in `kernel/bootinfo.h`). Both loaders cap their mode
+search there: the UEFI loader and the BIOS VBE probe agree on the limit, so a
+1080p or 1200p panel is used at its own size. They did not agree before - the
+UEFI loader accepted 1920x1200 and the VBE probe 1680x1100, while the
+compositor only had buffers for 1600x1200 - which is why VBox UEFI and OVMF,
+both of which default to 1920x1080, stopped at boot instead of drawing.
+
+The kernel checks the mode again on its own: if it is ever handed something
+larger than it has buffers for, it asks the firmware for the largest mode that
+fits before touching the screen, and only stops the machine if there is no such
+mode at all. The compositor keeps two full-screen buffers (the frame and the
+wallpaper) and the start-up cross-fade keeps a half-scale snapshot of the
+last boot frame, so 1920x1200 needs about 21 MB instead of 28 MB. The kernel
+draws at the native size and reports it - `about:display` shows the mode, the
+framebuffer size in megabytes and a note about external outputs.
 
 An HDMI monitor connected before power-on is set up by the firmware itself, so
 the desktop appears on it at boot.
@@ -633,8 +644,11 @@ the desktop appears on it at boot.
 On UEFI machines the kernel can also switch between the modes the firmware
 offers, without a reboot. The loader records every mode it finds before
 `ExitBootServices` and hands the kernel the graphics protocol pointer; the
-**Display** app lists them and calls `SetMode`, then rebuilds the layout,
-repositions the windows, rescales the wallpaper and repaints at the new size.
+**Display** app lists them, largest first, and calls `SetMode`, then rebuilds
+the layout, repositions the windows, rescales the wallpaper and repaints at the
+new size. (The firmware lists its modes smallest first and the app only has
+room for a fixed number of rows, so the list is sorted for display while the
+firmware index is kept for `SetMode`.)
 That covers moving between the internal panel and an attached monitor, and
 raising or lowering the resolution.
 
@@ -910,7 +924,9 @@ wired up yet. That comes in the next build.
 make          # rebuild assets + kernel + image + ISO + ESP
 make image    # BIOS hard-disk image only
 make iso      # BIOS + UEFI live CD / USB image only
-make check-iso # validate El Torito, hybrid MBR, FAT image and ISO tree
+make check-iso # validate El Torito, hybrid MBR, FAT image and ISO tree,
+               # and that both loaders and the kernel agree on the display limit
+make check-limits # just the framebuffer-limit check
 make esp      # stand-alone FAT16 ESP image
 make apps     # rebuild .rvx/.lib modules (also done by make)
 make assets   # regenerate visual assets (needs Python 3 + Pillow)

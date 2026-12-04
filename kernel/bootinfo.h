@@ -37,6 +37,13 @@ typedef struct __attribute__((packed)) BootInfo {
 #define BOOTINFO_BYTES 640u   /* zeroed by both loaders before filling */
 #define BOOT_DISPLAY_SWITCHABLE 0x0001u
 
+/* Largest framebuffer the compositor has buffers for.  Both loaders cap
+   their mode search here, and the kernel checks again on its own, so a
+   firmware that reports 1920x1080 (VBox UEFI, OVMF) or a 16:10 panel's
+   1920x1200 is usable instead of stopping the machine at boot. */
+#define BOOT_MAX_W 1920u
+#define BOOT_MAX_H 1200u
+
 #define BOOTINFO_MAGIC 0x4F425652u   /* 'RVBO' */
 
 #define BOOT_DRIVE_CD    0xFFFFFFFFu  /* live CD, no running disk */

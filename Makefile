@@ -178,7 +178,10 @@ iso: $(BUILD)/cdstage1.bin $(BUILD)/stage2-cd.bin $(BUILD)/kernel.bin \
 		--esp $(BUILD)/esp.img --loader $(BUILD)/bootx64.efi \
 		--mbr $(BUILD)/mbr.bin --output $(BUILD)/revertical.iso
 
-check-iso: iso
+check-limits:
+	$(PYTHON) tools/checklimits.py
+
+check-iso: iso check-limits
 	$(PYTHON) tools/checkiso.py $(BUILD)/revertical.iso
 
 run: image

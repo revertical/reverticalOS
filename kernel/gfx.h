@@ -11,8 +11,8 @@ typedef struct {
     u32 stride;      /* pixels per scanline */
     u32 *fb;         /* hardware framebuffer */
     u32 *back;       /* composition buffer */
-    u32 *wallpaper;  /* desktop wallpaper, scaled to the screen */
-    u32 *bootbg;     /* boot animation background */
+    u32 *wallpaper;  /* desktop wallpaper, scaled to the screen; holds the
+                        boot background until the desktop starts */
 } Gfx;
 
 extern Gfx gfx;
@@ -39,7 +39,10 @@ void gfx_set_root_clip(int x, int y, int w, int h);
 void gfx_clear_root_clip(void);
 void gfx_present(void);
 void gfx_present_rect(int x, int y, int w, int h);
-void gfx_present_fade(const u32 *from, u8 t);
+/* Start-up cross-fade: snapshot the last boot frame, then blend it towards
+   the composed desktop on each step (0 = boot frame, 255 = desktop). */
+void gfx_fade_capture(void);
+void gfx_present_fade(u8 t);
 void gfx_reload_wallpaper(void);
 void gfx_copy_wallpaper(void);
 void gfx_copy_wallpaper_rect(int x, int y, int w, int h);

@@ -27,13 +27,13 @@
 extern u8 __bss_start[];
 extern u8 __bss_end[];
 
-static void fade_to_desktop(const u32 *from)
+static void fade_to_desktop(void)
 {
     const int steps = 26;
     for (int i = 0; i <= steps; i++) {
         int lin = i * 255 / steps;
         int t = lin * lin * (765 - 2 * lin) / 65025;
-        gfx_present_fade(from, (u8)t);
+        gfx_present_fade((u8)t);
         if (i < steps)
             timer_delay_ms(26);
     }
@@ -144,15 +144,15 @@ void kmain(BootInfo *bi)
 
     boot_anim_run();
 
-    /* The final boot frame lives in gfx.wallpaper. Stash it, restore the
-       wallpaper, then cross-fade into the freshly composed desktop. */
-    memcpy(gfx.bootbg, gfx.wallpaper,
-           (size_t)gfx.width * (size_t)gfx.height * 4);
+    /* The final boot frame is in the composition buffer.  Keep a small copy
+       of it for the cross-fade, put the desktop wallpaper in the spare
+       buffer, then compose the desktop and fade into it. */
+    gfx_fade_capture();
     gfx_reload_wallpaper();
 
     ui_init();
     ui_render();
-    fade_to_desktop(gfx.bootbg);
+    fade_to_desktop();
     gfx_present();
 
     serial_write("desktop: online\r\n");

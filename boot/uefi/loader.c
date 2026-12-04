@@ -448,6 +448,8 @@ static EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *gop_info;
    SetMode, which is how an HDMI monitor attached at boot can be moved to its
    own resolution without rebooting. */
 #define DISP_MAX 64
+#define BOOT_MAX_W 1920u
+#define BOOT_MAX_H 1200u
 static u32 disp_w[DISP_MAX];
 static u32 disp_h[DISP_MAX];
 static u32 disp_count;
@@ -483,9 +485,12 @@ static int choose_mode(void)
         if (info->pixel_format == 2)          /* BitMask: kernel cannot use */
             continue;
         /* 1920x1200 covers 1080p and 16:10 laptop panels, which is what an
-           HDMI monitor or the internal panel offers. */
-        if (info->horizontal_resolution > 1920 ||
-            info->vertical_resolution > 1200)
+           HDMI monitor or the internal panel offers.  This must match
+           BOOT_MAX_W/BOOT_MAX_H in kernel/bootinfo.h; the kernel checks the
+           mode again and picks a smaller one if a build of this loader is
+           ever given a larger cap. */
+        if (info->horizontal_resolution > BOOT_MAX_W ||
+            info->vertical_resolution > BOOT_MAX_H)
             continue;
         if (info->horizontal_resolution < 640 ||
             info->vertical_resolution < 480)
