@@ -820,11 +820,14 @@ tools/hosttest/tcp.sh close      # 60 KB, no framing, closed by FIN
 tools/hosttest/tcp.sh dropsyn    # first SYN lost
 tools/hosttest/tcp.sh dropdata   # first response segment lost
 tools/hosttest/tcp.sh dropmid    # segment lost mid-transfer
+tools/hosttest/tcp.sh dns        # two names, each must get its own address
 ```
 
 Each run prints every frame it saw with both checksums verified and fails if
-any checksum was wrong. All of these are how the stack was validated without
-booting the kernel.
+any checksum was wrong. The `dns` run is a regression test: a lookup that
+reused the previous answer made the first site work and every site after it
+open the first site's server. All of these are how the stack was validated
+without booting the kernel.
 
 ## Wi-Fi
 

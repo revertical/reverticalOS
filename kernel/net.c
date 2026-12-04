@@ -638,6 +638,14 @@ u32 net_resolve(NetIf *ifp, const char *host, int timeout_ms)
 
     if (!ifp || !ifp->ip) return 0;
 
+    /* The answer flag and address belong to one lookup.  Leaving them set
+       from the previous call made the loop below run zero times, so every
+       hostname after the first returned the first host's address (and then
+       cached it under its own name): Google worked, 7-zip.org and
+       api.groq.com resolved to Google and came back 404. */
+    dns_done = 0;
+    dns_answer = 0;
+
     u8 query[256];
     memset(query, 0, sizeof(query));
     dns_id++;
@@ -1655,7 +1663,7 @@ int net_http_request(NetIf *ifp, u32 host, u16 port,
                                                   ? req->path : "/");
     n = buf_put(head, n, (int)sizeof(head), " HTTP/1.1\r\nHost: ");
     n = buf_put(head, n, (int)sizeof(head), req->host ? req->host : "");
-    if (port != 80) {
+    if (port != 80 && port != 443) {
         n = buf_put(head, n, (int)sizeof(head), ":");
         n = buf_put_u32(head, n, (int)sizeof(head), port);
     }

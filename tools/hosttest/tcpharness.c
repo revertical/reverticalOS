@@ -119,8 +119,49 @@ static u32 parse_ip(const char *s)
     return (parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3];
 }
 
+/* Resolve a list of names through the real resolver and print what came
+   back.  tcpwire.py's "dns" mode answers the queries; two names are enough
+   to catch a resolver that returns the previous answer for the next name. */
+static int run_dns(int argc, char **argv)
+{
+    if (argc < 8) {
+        fprintf(stderr, "usage: %s dns <ip> <mask> <gw> <mac> <name>...\n",
+                argv[0]);
+        return 2;
+    }
+
+    memset(&g_if, 0, sizeof(g_if));
+    memcpy(g_if.name, "eth0", 5);
+    g_if.up = 1;
+    g_if.link = 1;
+    g_if.dhcp_done = 1;
+    g_if.send = fake_send;
+    sscanf(argv[5], "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx",
+           &g_if.mac[0], &g_if.mac[1], &g_if.mac[2],
+           &g_if.mac[3], &g_if.mac[4], &g_if.mac[5]);
+    net_init();
+    net_register(&g_if);
+
+    g_if.ip = parse_ip(argv[2]);
+    g_if.mask = parse_ip(argv[3]);
+    g_if.gw = parse_ip(argv[4]);
+    g_if.dns = g_if.gw;
+
+    int fl = fcntl(g_in, F_GETFL, 0);
+    fcntl(g_in, F_SETFL, fl | O_NONBLOCK);
+
+    for (int i = 6; i < argc; i++) {
+        u32 ip = net_resolve(&g_if, argv[i], 4000);
+        fprintf(stderr, "dns %s %s\n", argv[i], net_ip_text(ip));
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc > 1 && strcmp(argv[1], "dns") == 0)
+        return run_dns(argc, argv);
+
     if (argc < 7) {
         fprintf(stderr,
                 "usage: %s <ip> <mask> <gw> <mac> <dst-ip> <port> [path]\n",

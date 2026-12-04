@@ -215,8 +215,147 @@ class Peer:
         self.send_window()
 
 
+DNS_MAP = {"a.test": "10.9.9.10", "b.test": "10.9.9.11"}
+DNS_FALLBACK = "10.9.9.99"
+
+
+def dns_reply(query, ip):
+    """Echo the question and add one A record."""
+    i = 12
+    while i < len(query) and query[i]:
+        i += 1 + query[i]
+    i += 1
+    qend = i + 4
+    question = query[12:qend]
+    hdr = query[:2] + struct.pack("!HHHHH", 0x8180, 1, 1, 0, 0)
+    ans = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + ip2b(ip)
+    return hdr + question + ans
+
+
+def qname(query):
+    i = 12
+    labels = []
+    while i < len(query) and query[i]:
+        n = query[i]
+        labels.append(query[i + 1:i + 1 + n].decode("latin-1"))
+        i += 1 + n
+    return ".".join(labels)
+
+
+def run_dns(mode):
+    """Resolve two names over the wire and check each got its own address.
+
+    This is a regression test for a resolver that kept the previous lookup's
+    "answered" flag: the second name then returned the first name's address
+    without sending a query, so every site after the first opened the wrong
+    server (Google answered 404 for everything).
+    """
+    here = os.path.dirname(os.path.abspath(__file__))
+    root = os.path.dirname(os.path.dirname(here))
+    exe = os.path.join(root, "build", "tcpharness")
+
+    p = subprocess.Popen(
+        [exe, "dns", GUEST, "255.255.255.0", GW, "52:54:00:aa:bb:02",
+         "a.test", "b.test"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        bufsize=0)
+    os.set_blocking(p.stdout.fileno(), False)
+    os.set_blocking(p.stderr.fileno(), False)
+
+    def send(fb):
+        p.stdin.write(fb.hex().encode() + b"\n")
+        p.stdin.flush()
+
+    buf = b""
+    err = b""
+    queries = []
+    deadline = time.time() + 15
+    while time.time() < deadline and p.poll() is None:
+        r, _, _ = select.select([p.stdout, p.stderr], [], [], 0.01)
+        for f in r:
+            chunk = f.read()
+            if not chunk:
+                continue
+            if f is p.stdout:
+                buf += chunk
+            else:
+                err += chunk
+        while b"\n" in buf:
+            line, buf = buf.split(b"\n", 1)
+            line = line.strip()
+            if not line:
+                continue
+            fb = bytes.fromhex(line.decode())
+            if len(fb) < 14:
+                continue
+            etype = struct.unpack("!H", fb[12:14])[0]
+            pkt = fb[14:]
+            if etype == 0x0806:
+                if struct.unpack("!H", pkt[6:8])[0] == 1:
+                    spa = pkt[14:18]
+                    arp = (struct.pack("!HHBBH", 1, 0x0800, 6, 4, 2) +
+                           SERVER_MAC + ip2b(GW) + GUEST_MAC + spa)
+                    send(frame(GUEST_MAC, SERVER_MAC, 0x0806, arp))
+                continue
+            if etype != 0x0800 or pkt[9] != 17:
+                continue
+            ihl = (pkt[0] & 15) * 4
+            total = struct.unpack("!H", pkt[2:4])[0]
+            sport, dport = struct.unpack("!HH", pkt[ihl:ihl + 4])
+            if dport != 53:
+                continue
+            query = pkt[ihl + 8:total]
+            name = qname(query)
+            queries.append(name)
+            answer = dns_reply(query, DNS_MAP.get(name, DNS_FALLBACK))
+            udp = struct.pack("!HHHH", 53, sport, 8 + len(answer), 0) + answer
+            # Reply from the address that was asked, so the resolver sees a
+            # normal answer whether it queried Cloudflare or the gateway.
+            send(frame(GUEST_MAC, SERVER_MAC, 0x0800,
+                       ip4(".".join(str(x) for x in pkt[16:20]), GUEST, 17,
+                           udp)))
+        if p.poll() is not None:
+            break
+
+    time.sleep(0.05)
+    try:
+        err += p.stderr.read()
+    except Exception:
+        pass
+    try:
+        p.kill()
+    except Exception:
+        pass
+
+    got = {}
+    for line in err.decode("latin-1", "replace").splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[0] == "dns":
+            got[parts[1]] = parts[2]
+        else:
+            print(line)
+
+    failures = 0
+    for name, want in DNS_MAP.items():
+        have = got.get(name, "none")
+        ok = have == want
+        print("%s %-8s want %s got %s" % ("ok  " if ok else "FAIL", name,
+                                          want, have))
+        if not ok:
+            failures += 1
+    if len(queries) != 2:
+        print("FAIL sent %d queries, expected 2" % len(queries))
+        failures += 1
+    if failures:
+        print("dns: %d problem(s)" % failures)
+        return 1
+    return 0
+
+
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else "normal"
+    if mode == "dns":
+        sys.exit(run_dns(mode))
     here = os.path.dirname(os.path.abspath(__file__))
     root = os.path.dirname(os.path.dirname(here))
     exe = os.path.join(root, "build", "tcpharness")
