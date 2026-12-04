@@ -5,6 +5,7 @@
  */
 
 #include "rvmod.h"
+#include "ui.h"
 #include "net.h"
 #include "wifi.h"
 #include "timer.h"
@@ -29,22 +30,46 @@ void rvapi_reset(void)
     api_heap_used = 0;
 }
 
+/* A module runs synchronously on the kernel stack, so the desktop would sit
+   still until _start() returns.  Painting is pumped from here: the output
+   window then fills in as the program prints, and the pointer keeps moving.
+   At most one repaint every 25 ms, because ui_pump() redraws the whole
+   scene. */
+static void api_pump(void)
+{
+    static u64 last;
+    u64 now = timer_ms();
+    if (last && now - last < 25)
+        return;
+    last = now;
+    ui_pump();
+}
+
 void rv_print(const char *s)
 {
     if (!s)
         return;
+    int since = 0;
     while (*s) {
         if (api_out_len < API_OUTPUT_MAX - 1)
             api_out[api_out_len++] = *s;
         serial_putc(*s);
         s++;
+        if (++since >= 48) {
+            since = 0;
+            api_pump();
+        }
     }
     api_out[api_out_len] = 0;
 }
 
 u32 rv_tick_ms(void)
 {
-    return (u32)timer_ms();
+    u32 now = (u32)timer_ms();
+    /* Programs that poll the clock without printing still get a responsive
+       desktop. */
+    api_pump();
+    return now;
 }
 
 void *rv_alloc(u32 bytes)

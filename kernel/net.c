@@ -679,10 +679,20 @@ u32 net_resolve(NetIf *ifp, const char *host, int timeout_ms)
     dns_add_server(servers, &ns, 6, 0x08080808u);
     if (!ns) return 0;
 
-    u32 per = (u32)(timeout_ms > 0 ? timeout_ms : 4000) / (u32)ns;
-    if (per < 1200) per = 1200;
+    u64 hard_end = timer_ms() + (u64)(timeout_ms > 0 ? timeout_ms : 4000);
 
     for (int s = 0; s < ns && !dns_done; s++) {
+        u64 now = timer_ms();
+        if (now >= hard_end)
+            break;
+        /* Share what is left between the servers that have not been tried.
+           The first one is a quick probe: if the preferred resolver is
+           filtered, that should cost a fraction of a second rather than a
+           full slice of the budget. */
+        u64 slice = (hard_end - now) / (u64)(ns - s);
+        if (s == 0 && slice > 700) slice = 700;
+        if (slice < 350) slice = 350;
+
         dns_last_server = servers[s];
         dns_done = 0;
         dns_answer = 0;
@@ -691,13 +701,13 @@ u32 net_resolve(NetIf *ifp, const char *host, int timeout_ms)
 
         u64 start = timer_ms();
         u64 pump = start;
-        u64 resend = start + per / 2;
-        while (timer_ms() - start < (u64)per && !dns_done) {
+        u64 resend = start + slice / 2;
+        while (timer_ms() - start < slice && !dns_done) {
             net_poll();
             /* A UDP query is as lost as anything else: ask again while there
                is still time instead of giving up on the first drop. */
             if (!dns_done && timer_ms() >= resend) {
-                resend = timer_ms() + per / 2;
+                resend = timer_ms() + slice / 2;
                 udp_send(ifp, ifp->ip, servers[s],
                          49000 + (dns_id & 0x3FF), 53, query, k);
             }
@@ -1131,11 +1141,23 @@ static void tcp_input(NetIf *ifp, const u8 *ip, const u8 *tcp, u32 len)
     }
 
     if (flags & 0x01) {
-        c->rcv_nxt = seq + payload + 1;
-        c->got_fin = 1;
-        tcp_send(ifp, c->rip, c->lport, c->rport, c->snd_nxt, c->rcv_nxt,
-                 0x10, tcp_win(c), 0, 0);
-        if (!c->server) c->state = TS_CLOSE_WAIT;
+        /* A FIN only closes the stream when it sits exactly where the next
+           byte belongs.  Accepting one that arrived ahead of a missing
+           segment used to advance rcv_nxt past the hole, so the peer thought
+           the gap was delivered, never retransmitted it and the response
+           ended short. */
+        if (seq + payload == c->rcv_nxt) {
+            c->rcv_nxt = seq + payload + 1;
+            c->got_fin = 1;
+            tcp_send(ifp, c->rip, c->lport, c->rport, c->snd_nxt,
+                     c->rcv_nxt, 0x10, tcp_win(c), 0, 0);
+            if (!c->server) c->state = TS_CLOSE_WAIT;
+        } else if (!payload) {
+            /* A bare FIN ahead of the hole: repeat what we have so the peer
+               retransmits the missing bytes first. */
+            tcp_send(ifp, c->rip, c->lport, c->rport, c->snd_nxt,
+                     c->rcv_nxt, 0x10, tcp_win(c), 0, 0);
+        }
     }
 }
 
@@ -1585,7 +1607,9 @@ int net_http_request(NetIf *ifp, u32 host, u16 port,
                      const HttpRequest *req, int *status)
 {
     http_fail_note = "no answer";
-    TcpConn *c = tcp_connect(ifp, host, port, req->timeout_ms);
+    int conn_ms = req->timeout_ms > 0 ? req->timeout_ms : 4000;
+    if (conn_ms > 5000) conn_ms = 5000;
+    TcpConn *c = tcp_connect(ifp, host, port, conn_ms);
     if (!c) {
         http_fail_note = tcp_last_reset ? "connection reset" : "no answer";
         return -1;
@@ -1839,6 +1863,9 @@ static int http_resolve_url(const char *url, const HttpRequest *req,
     }
 
     int timeout_ms = req->timeout_ms > 0 ? req->timeout_ms : 4000;
+    /* A lookup is not worth the whole request budget: a resolver that does
+       not answer must not eat the time the connection needs. */
+    if (timeout_ms > 4000) timeout_ms = 4000;
     NetIf *ifp = 0;
     u32 ip = 0;
     if (host_is_local(host)) {

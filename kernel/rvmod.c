@@ -1,6 +1,7 @@
 /* Module loader for RVLB libraries and RVEX executables (x86-64, v2). */
 
 #include "rvmod.h"
+#include "ui.h"
 #include "rvfs.h"
 #include "string.h"
 #include "serial.h"
@@ -213,6 +214,8 @@ static int load_module(const char *path, int want_lib)
 
     for (u32 i = 0; i < hdr.sym_count; i++) {
         RvModuleSymbol sym;
+        if ((i & 7) == 0)
+            ui_pump();
         if (read_exact(path, sym_off + i * (u32)sizeof(sym), &sym,
                        sizeof(sym)) != 0) {
             set_error("Cannot read module symbol");
@@ -320,6 +323,7 @@ static int load_module(const char *path, int want_lib)
     serial_write("\r\n");
 
     last_exit = 0;
+    ui_pump();
     rvmod_trampoline(entry, (uintptr_t)app_stack + sizeof(app_stack) - 16);
     last_exit = 0;
     arena_used = mark;                 /* executables are freed after exit */

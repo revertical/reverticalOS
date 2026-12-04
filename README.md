@@ -506,9 +506,12 @@ python3 tools/rvlink.py inspect build/apps/hello.rvx
 ```
 
 To run one, open **Files**, go to `/System/Apps`, and double-click a `.rvx`.
-The **Program Output** window opens with its text output, or with the loader
-error (bad magic, unresolved import, checksum mismatch, and so on). Unknown
-imports are reported by name.
+The **Program Output** window opens before the program runs and fills in as it
+prints, or shows the loader error (bad magic, unresolved import, checksum
+mismatch, and so on). Unknown imports are reported by name. A module runs
+synchronously, so the loader and `rv_print`/`rv_tick_ms` pump the desktop
+while it works: the pointer keeps moving and the output appears line by line
+instead of the machine looking frozen until `_start()` returns.
 
 `rvstd.lib` exports `rvstd_banner`, `rvstd_strlen`, `rvstd_itoa`, `rvstd_fib`
 and `rvstd_gcd`; `hello.rvx` imports both the kernel API and that library, so it
@@ -708,7 +711,10 @@ came up.
   lookup
 - TCP client and a tiny server (port 80), with SYN/SYN-ACK/ACK, data, FIN,
   duplicate ACKs for out-of-order segments, and retransmission of an
-  unanswered SYN or of unacknowledged data
+  unanswered SYN or of unacknowledged data. A FIN is only accepted when it
+  sits exactly at the next expected byte; a FIN that arrives ahead of a lost
+  segment is answered with an ACK instead, so the hole is retransmitted rather
+  than the response ending short
 - HTTP/1.1 client (`net_http_request`, `net_http_url_ex`, `net_http_post`) with
   GET, POST, PUT, HEAD and DELETE, `Host:`/`Connection:` headers, `Content-Length`
   and `Transfer-Encoding: chunked` decoding, redirects, status parsing, and a
@@ -733,10 +739,12 @@ counters.  A failed load also prints the host, port and address of the hop
 that failed, so `www.google.com:443 142.250.0.1 connection reset` separates a
 filtered port from a dropped packet.
 
-The wait loops also call back into the UI every 40 ms, so the desktop keeps
-painting while a page loads: the address bar shows `Loading <url>` and then
-`Rendering <url>`, and the pointer still moves instead of the machine
-appearing frozen for the length of the fetch.
+The wait loops also call back into the UI every 40 ms, so the desktop stays
+usable while a page loads: the address bar shows `Loading <url>` and then
+`Rendering <url>`, and input is still handled, so the pointer moves, windows
+drag and the dock responds. Anything that would start a second load or another
+program while one is running is remembered and run when it finishes, so a
+click cannot re-enter the network stack or the module loader.
 
 Once the wired interface has a DHCP lease, `http://neverssl.com/` works through
 VirtualBox NAT, and `https://api.groq.com/` answers over TLS. In the installed
@@ -779,8 +787,30 @@ tools/hosttest/tls.sh api.groq.com 443 /openai/v1/models
 
 The first script checks the primitives against the NIST GCM vectors and the
 RFC 7748 X25519 vectors; the second runs the real client against a live server
-and prints the status line it gets back. Both are how this code was validated
-without booting the kernel.
+and prints the status line it gets back.
+
+`tools/hosttest/tcp.sh` compiles the real `kernel/net.c` into a host binary
+that talks to a userspace peer over a hex frame pipe. The peer answers ARP,
+completes the handshake, honours the window the client advertises and
+retransmits from `snd_una` when nothing is acknowledged, so it exercises the
+parts a socket-based harness skips: checksums, the receive buffer and its
+window updates, retransmission and the FIN path. It covers a small response, a
+60 KB body with `Content-Length`, the same body chunked and close-delimited, a
+dropped SYN, a dropped first segment and a lost segment mid-transfer:
+
+```sh
+tools/hosttest/tcp.sh            # small response
+tools/hosttest/tcp.sh big        # 60 KB with Content-Length
+tools/hosttest/tcp.sh chunked    # 60 KB, chunked
+tools/hosttest/tcp.sh close      # 60 KB, no framing, closed by FIN
+tools/hosttest/tcp.sh dropsyn    # first SYN lost
+tools/hosttest/tcp.sh dropdata   # first response segment lost
+tools/hosttest/tcp.sh dropmid    # segment lost mid-transfer
+```
+
+Each run prints every frame it saw with both checksums verified and fails if
+any checksum was wrong. All of these are how the stack was validated without
+booting the kernel.
 
 ## Wi-Fi
 

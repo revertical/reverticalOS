@@ -159,6 +159,15 @@ static void files_launch(int index);
 static int app_files_click(int x, int y, int w, int h, int mx, int my);
 static int app_browser_click(int x, int y, int w, int h, int mx, int my);
 static void browser_navigate(const char *url, int w, int record);
+
+/* Set while a long operation pumps the desktop (a page load, an RVEX module
+   running).  Input is still handled -- the pointer moves, windows drag, the
+   dock works -- but anything that would re-enter the network stack or the
+   module loader is remembered and run when the operation finishes. */
+static int ui_busy;
+static int ui_pump_depth;
+static char ui_pending_url[128];
+static int ui_pending_url_set;
 static int browser_url_focused(void);
 static int app_settings_click(int x, int y, int w, int h, int mx, int my);
 static int app_display_click(int x, int y, int w, int h, int mx, int my);
@@ -813,8 +822,6 @@ static int browser_page_maxw(int w)
     return w - S(24);
 }
 
-static void ui_wait_pump(void);
-
 static int starts_with_ci(const char *s, const char *prefix)
 {
     while (*prefix) {
@@ -1012,6 +1019,19 @@ static void browser_navigate(const char *url, int w, int record)
     if (!url || !url[0])
         return;
 
+    if (ui_busy) {
+        /* A link or the address bar was used while another load is running.
+           Keep the last one and start it as soon as this load is done. */
+        int k = 0;
+        while (url[k] && k < (int)sizeof(ui_pending_url) - 1) {
+            ui_pending_url[k] = url[k];
+            k++;
+        }
+        ui_pending_url[k] = 0;
+        ui_pending_url_set = 1;
+        return;
+    }
+
     int i = 0;
     while (url[i] && i < URL_MAX - 1) {
         browser_url[i] = url[i];
@@ -1043,7 +1063,11 @@ static void browser_navigate(const char *url, int w, int record)
             starts_with_ci(browser_url, "https://")) {
             memcpy(full, browser_url, (size_t)i + 1);
         } else {
-            const char *scheme = "http://";
+            /* A bare hostname means HTTPS.  Almost every site serves it now,
+               and plain port 80 is filtered on a lot of networks, so asking
+               for http first costs a whole connect timeout before the retry
+               below gets anywhere.  The retry still covers http-only hosts. */
+            const char *scheme = "https://";
             int k = 0;
             while (scheme[k]) { full[k] = scheme[k]; k++; }
             memcpy(full + k, browser_url, (size_t)i + 1);
@@ -1055,16 +1079,29 @@ static void browser_navigate(const char *url, int w, int record)
 
         /* Nothing came back at all.  Plenty of hosts now answer plain HTTP
            on port 80 with a reset or a bare close, and a few only speak
-           TLS.  Try the other scheme once before giving up. */
-        if (r < 0 && r > -300) {
+           TLS.  Try the other scheme once before giving up.  A reply that
+           arrived and then failed (a TLS error, say) is not retried: the
+           server was reached, and a second full attempt only doubles the
+           wait. */
+        if (r == -1) {
             char alt[URL_MAX + 8];
             url_scheme_swap(alt, sizeof(alt), full,
                             starts_with_ci(full, "https://") ? "http://"
                                                              : "https://");
             int r2 = net_http_url(alt, browser_body, sizeof(browser_body),
                                   err, sizeof(err), 10000);
-            if (r2 > -300)
+            if (r2 > -300) {
                 r = r2;
+                if (r2 > 0) {
+                    /* Show the scheme that actually answered. */
+                    int k = 0;
+                    while (alt[k] && k < URL_MAX - 1) {
+                        browser_url[k] = alt[k];
+                        k++;
+                    }
+                    browser_url[k] = 0;
+                }
+            }
         }
 
         if (r > 0) {
@@ -1074,7 +1111,7 @@ static void browser_navigate(const char *url, int w, int record)
             for (int k = 0; browser_url[k] && n < 63; k++)
                 browser_status[n++] = browser_url[k];
             browser_status[n] = 0;
-            ui_wait_pump();
+            ui_pump();
             browser_html_len = r;
             browser_html_w = browser_page_maxw(w);
             html_layout(browser_body, r, browser_html_w);
@@ -1965,6 +2002,8 @@ static void files_launch(int index)
 {
     if (index < 0 || index >= fs_entry_count)
         return;
+    if (ui_busy)
+        return;                 /* a load or another program is running */
     RvfsEntry *e = &fs_entries[index];
 
     char path[192];
@@ -1974,8 +2013,21 @@ static void files_launch(int index)
     serial_write(path);
     serial_write("\r\n");
 
-    int rc = rvmod_run(path);
+    /* Show the output window before the program runs.  The loader's work and
+       the program's own output then appear as they happen, instead of the
+       desktop sitting still until _start() returns. */
     path_copy(console_title, e->name, sizeof(console_title));
+    console_source = 1;
+    if (wins[APP_CONSOLE].open) {
+        wins[APP_CONSOLE].minimized = 0;
+        wins[APP_CONSOLE].open_time = ui_now;
+        focus_app(APP_CONSOLE);
+    } else {
+        toggle_app(APP_CONSOLE);
+    }
+    ui_pump();
+
+    int rc = rvmod_run(path);
     console_source = (rc == 0) ? 1 : 0;
 
     char note[80];
@@ -1986,13 +2038,6 @@ static void files_launch(int index)
     note[n] = 0;
     notif_push(note, rc == 0 ? C_GREEN : C_RED);
 
-    if (wins[APP_CONSOLE].open) {
-        wins[APP_CONSOLE].minimized = 0;
-        wins[APP_CONSOLE].open_time = ui_now;
-        focus_app(APP_CONSOLE);
-    } else {
-        toggle_app(APP_CONSOLE);
-    }
 }
 
 static int app_files_click(int x, int y, int w, int h, int mx, int my)
@@ -4381,6 +4426,18 @@ static int ui_update(void)
     static u32 diag_bytes, diag_packets;
 
     ui_now = timer_ms();
+
+    if (ui_pending_url_set && !ui_busy) {
+        char next[128];
+        int k = 0;
+        while (ui_pending_url[k] && k < (int)sizeof(next) - 1) {
+            next[k] = ui_pending_url[k];
+            k++;
+        }
+        next[k] = 0;
+        ui_pending_url_set = 0;
+        browser_navigate(next, wins[APP_BROWSER].w - S(28), 1);
+    }
     int dirty = ui_keyboard();
 
     /* The diagnostics banner counts bytes and packets, so it needs a repaint
@@ -4621,24 +4678,35 @@ void ui_render(void)
     draw_cursor();
 }
 
-/* Called from the network stack while a request is in flight.  Only painting
-   happens here: input is polled and queued for the normal loop, so the
-   desktop, the pointer and the "Loading" line all keep moving during a page
-   load instead of freezing. */
-static void ui_wait_pump(void)
+/* Called from the network stack while a request is in flight, and from the
+   module loader while an RVEX program runs.  Input is handled here too, so a
+   long operation no longer looks like a frozen machine: the pointer moves,
+   windows drag, the dock and the start menu work.  Actions that would start
+   another load or another program are deferred (see ui_busy). */
+void ui_pump(void)
 {
+    if (ui_pump_depth)
+        return;                 /* already pumping: never recurse */
+    ui_pump_depth++;
+    ui_busy = 1;
+
     mouse_poll();
     ui_now = timer_ms();
+    (void)ui_update();
+
     ui_render();
     gfx_present();
     scene_pending = 0;
     cursor_pending = 0;
+
+    ui_busy = 0;
+    ui_pump_depth--;
 }
 
 void ui_run(void)
 {
     static u64 net_next_ms;
-    net_set_wait_hook(ui_wait_pump);
+    net_set_wait_hook(ui_pump);
     for (;;) {
         mouse_poll();
         ui_now = timer_ms();

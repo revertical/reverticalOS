@@ -9,4 +9,8 @@ void ui_run(void) __attribute__((noreturn));
    the windows for the new screen size and repaint from scratch. */
 void ui_display_changed(void);
 
+/* Pump input and painting while a long operation runs (page load, RVEX
+   module).  Safe to call in a loop; re-entrant calls return at once. */
+void ui_pump(void);
+
 #endif
