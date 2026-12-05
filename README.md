@@ -709,6 +709,16 @@ cable plugged in after boot is noticed, and DHCP is retried in the background
 "Ethernet down" state in a VM that finished booting before the virtual switch
 came up.
 
+Transmit descriptors are recycled from `TDH`, not from the DD bit alone.
+VirtualBox's e1000 accepts frames and advances `TDH` but never writes DD back
+into the descriptor, so a driver that only waits for DD never frees a slot:
+the ring fills after eight frames (DHCP plus a handshake) and every later send
+is dropped, which looks like "the first page loads, then DNS and TLS time
+out". `tx_slot_free()` treats a descriptor as done when the device has moved
+past it, and a send only blocks when the ring is genuinely full. Descriptor
+status is read through a `volatile` pointer so the compiler cannot hoist the
+DMA-written value out of the wait loop.
+
 `kernel/net.c` implements the rest:
 
 - Ethernet II, ARP request/reply and an 8-entry ARP cache

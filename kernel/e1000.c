@@ -140,21 +140,52 @@ static u16 eeprom_read(int address)
     return 0;
 }
 
+/* The device writes DD into the descriptor behind our back, so the read has
+   to be volatile: without it the compiler may hoist the load out of the wait
+   loop and never see the completion. */
+static int tx_dd(int i)
+{
+    return (int)(((volatile E1000Desc *)tx_ring)[i].status & 0x01u);
+}
+
+/* Is descriptor i free for a new frame?
+ *
+ * VirtualBox's e1000 accepts frames and advances TDH but never writes the DD
+ * bit back, so waiting for DD alone declared every send failed and, worse,
+ * never freed a slot: after the ring filled once (eight frames, which is
+ * DHCP plus a handshake) every later send returned -1 without transmitting.
+ * Pages loaded until the ring ran dry and then everything - DNS, TCP, TLS -
+ * timed out.  TDH is authoritative either way: descriptors before it are
+ * done. */
+static int tx_slot_free(int i)
+{
+    if (tx_dd(i))
+        return 1;
+    u32 head = reg_read(REG_TDH) % TX_COUNT;
+    u32 tail = reg_read(REG_TDT) % TX_COUNT;
+    u32 pending = (tail + TX_COUNT - head) % TX_COUNT;
+    u32 ahead = (u32)((i + TX_COUNT - (int)head) % TX_COUNT);
+    return ahead >= pending;
+}
+
 static int e1000_send(NetIf *ifp, const void *frame, u32 len)
 {
     (void)ifp;
     if (!present || len > RX_SIZE)
         return -1;
+
     int i = tx_index;
-    int guard = 0;
-    /* A set DD bit means the descriptor is free again; clear it before
-       handing the slot back to the hardware. */
-    for (; guard < 1000000; guard++) {
-        if (tx_ring[i].status & 0x01u)
-            break;
+    if (!tx_slot_free(i)) {
+        /* Only wait when the ring is genuinely full. */
+        int guard = 0;
+        for (; guard < 2000000; guard++) {
+            if (tx_slot_free(i))
+                break;
+        }
+        if (guard == 2000000)
+            return -1;
     }
-    if (guard == 1000000)
-        return -1;
+
     memcpy(tx_buf[i], frame, len);
     tx_ring[i].addr = (u64)(uintptr_t)tx_buf[i];
     tx_ring[i].len = (u16)len;
@@ -167,11 +198,10 @@ static int e1000_send(NetIf *ifp, const void *frame, u32 len)
     tx_index = (i + 1) % TX_COUNT;
     reg_write(REG_TDT, (u32)tx_index);
 
-    for (int guard = 0; guard < 1000000; guard++) {
-        if (tx_ring[i].status & 0x01u)
-            return 0;
-    }
-    return -1;
+    /* No wait for completion here: the next send checks the slot it wants,
+       so the frame is already queued and the device keeps working while the
+       caller carries on. */
+    return 0;
 }
 
 /* Read the carrier state straight from the device status register.  Virtual
@@ -203,7 +233,7 @@ void e1000_poll(void)
     }
 
     for (int guard = 0; guard < RX_COUNT; guard++) {
-        E1000Desc *d = &rx_ring[rx_index];
+        volatile E1000Desc *d = &rx_ring[rx_index];
         u16 status = d->status;
         if (!(status & 0x01u))
             break;
