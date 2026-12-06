@@ -13,19 +13,22 @@
    visible text and HTML_RUNS_MAX styled words, so a hostile page cannot
    exhaust memory. */
 
-#define HTML_TEXT_MAX   24576
-#define HTML_RUNS_MAX    3072
-#define HTML_LINES_MAX    512
-#define HTML_BLOCKS_MAX    64
-#define HTML_LINKS_MAX     32
-#define HTML_URL_MAX      160
+#define HTML_TEXT_MAX   49152
+#define HTML_RUNS_MAX    8192
+#define HTML_LINES_MAX   2048
+#define HTML_BLOCKS_MAX   192
+#define HTML_LINKS_MAX     96
+#define HTML_IMAGES_MAX    24
+#define HTML_URL_MAX      192
 
 enum {
     HTML_FONT_BODY = 0,   /* 13 px regular */
     HTML_FONT_BOLD,       /* 15 px semibold */
     HTML_FONT_LARGE,      /* 15 px regular */
     HTML_FONT_TITLE,      /* 19 px display */
-    HTML_FONT_COUNT
+    HTML_FONT_COUNT,
+    /* Ids from here up are web fonts registered at runtime. */
+    HTML_FONT_CUSTOM = 8
 };
 
 enum {
@@ -65,7 +68,14 @@ typedef struct {
     u16 pad_l, pad_r;
     u8  has_bg;
     u8  has_border;
+    u8  bsides;    /* 1 top, 2 bottom, 4 left, 8 right */
 } HtmlBlock;
+
+typedef struct {
+    i32 x, y;      /* top-left, relative to the page */
+    u16 w, h;
+    u16 img;       /* index into the resource image table */
+} HtmlImage;
 
 typedef struct {
     char text[HTML_TEXT_MAX];
@@ -79,6 +89,8 @@ typedef struct {
     HtmlLine  lines[HTML_LINES_MAX];
     HtmlRun   runs[HTML_RUNS_MAX];
     HtmlBlock blocks[HTML_BLOCKS_MAX];
+    HtmlImage images[HTML_IMAGES_MAX];
+    int  image_count;
     char links[HTML_LINKS_MAX][HTML_URL_MAX];
 } HtmlPage;
 
@@ -87,6 +99,12 @@ extern HtmlPage html_page;
 /* Parse and lay out ``len`` bytes of HTML at ``width`` pixels.  Returns the
    number of lines produced. */
 int  html_layout(const char *src, int len, int width);
+
+/* Base URL used to resolve <img src> and stylesheet references, and the CSS
+   collected from <link rel=stylesheet> (applied before the document's own
+   <style> blocks). */
+void html_set_base(const char *url);
+void html_set_external_css(const char *css, int len);
 
 /* Drawing helpers. */
 const FontDef *html_font(int id);

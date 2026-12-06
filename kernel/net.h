@@ -68,6 +68,12 @@ const char *net_http_trace(void);
 
 int    net_http_url(const char *url, char *out, int max, char *err, int errlen,
                     int timeout_ms);
+/* Binary fetch (images, fonts, downloads): same redirect and TLS handling as
+   net_http_url, but the body may contain NUL bytes.  Returns the length. */
+int    net_http_fetch(const char *url, u8 *out, int max, int timeout_ms,
+                      char *err, int errlen);
+/* Content-Type of the most recent response, e.g. "image/png". */
+const char *net_http_content_type(void);
 int    net_http_url_ex(const char *url, const HttpRequest *req,
                        char *err, int errlen);
 int    net_http_post(const char *url, const char *content_type,

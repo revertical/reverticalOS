@@ -25,12 +25,14 @@
 #include "kbd.h"
 #include "net.h"
 #include "html.h"
+#include "res.h"
+#include "dl.h"
 #include "wifi.h"
 #include "rvmod.h"
 #include "accounts.h"
 #include "power.h"
 
-#define APP_COUNT 7
+#define APP_COUNT 8
 #define DOCK_APPS 4
 enum {
     APP_BROWSER = 0,
@@ -39,7 +41,8 @@ enum {
     APP_AI,
     APP_INSTALLER,
     APP_CONSOLE,
-    APP_DISPLAY
+    APP_DISPLAY,
+    APP_DOWNLOADS
 };
 
 #define C_INK       0x16213Bu
@@ -171,6 +174,7 @@ static int ui_pending_url_set;
 static int browser_url_focused(void);
 static int app_settings_click(int x, int y, int w, int h, int mx, int my);
 static int app_display_click(int x, int y, int w, int h, int mx, int my);
+static int app_downloads_click(int x, int y, int w, int h, int mx, int my);
 static void app_installer_body(int x, int y, int w, int h);
 static int app_installer_click(int x, int y, int w, int h, int mx, int my);
 static int installed_marker(void);
@@ -207,7 +211,7 @@ static int clock_hour = -1, clock_minute = -1, clock_day = -1;
 
 static const char *app_names[APP_COUNT] = {
     "Browser", "Files", "Settings", "Revertical AI", "Installer",
-    "Program Output", "Display"
+    "Program Output", "Display", "Downloads"
 };
 
 static int S(int v)
@@ -471,8 +475,8 @@ static void window_defaults(int app)
     if (w->h > screen_h - S(150)) w->h = screen_h - S(150);
     int base_x = (screen_w - w->w) / 2;
     int base_y = (screen_h - w->h) / 2 - S(48);
-    int offx[APP_COUNT] = { -S(56), S(56), -S(20), S(20), 0, 0 };
-    int offy[APP_COUNT] = { -S(18), S(14), -S(6), S(6), 0, 0 };
+    int offx[APP_COUNT] = { -S(56), S(56), -S(20), S(20), 0, 0, 0, 0 };
+    int offy[APP_COUNT] = { -S(18), S(14), -S(6), S(6), 0, 0, 0, 0 };
     w->x = base_x + offx[app];
     w->y = base_y + offy[app];
     w->x = iclamp(w->x, S(24) - w->w, screen_w - S(24));
@@ -663,7 +667,7 @@ static void draw_badge(int x, int y, u32 color, int radius)
 /* ------------------------------------------------------------------------- */
 #define URL_MAX 120
 #define PAGE_MAX 8192
-#define BODY_MAX 131072
+#define BODY_MAX 524288
 #define PAGE_LINES 240
 #define PAGE_COLS 96
 #define PAGE_LINKS 8
@@ -675,6 +679,10 @@ static char browser_status[80] = "Ready";
 static int  browser_scroll;        /* pixels in HTML mode, lines otherwise */
 static int  browser_loading;
 static int  browser_html;          /* current page came from html_layout() */
+static int  browser_img;           /* showing one image file, not a page */
+static const Img *browser_img_pic;
+static char browser_img_note[64];
+static int  dl_dirty = 1;          /* the Downloads list needs a refresh */
 static int  browser_max_scroll;
 static int  browser_html_len;
 static int  browser_html_w;
@@ -820,6 +828,22 @@ static void browser_wrap(int maxw)
 static int browser_page_maxw(int w)
 {
     return w - S(24);
+}
+
+static int contains_ci(const char *s, const char *needle)
+{
+    int n = (int)strlen(needle);
+    if (!n)
+        return 1;
+    for (int i = 0; s[i]; i++) {
+        int k = 0;
+        while (needle[k] && s[i + k] &&
+               ((s[i + k] | 32) == (needle[k] | 32)))
+            k++;
+        if (k == n)
+            return 1;
+    }
+    return 0;
 }
 
 static int starts_with_ci(const char *s, const char *prefix)
@@ -1040,6 +1064,9 @@ static void browser_navigate(const char *url, int w, int record)
     browser_url[i] = 0;
     browser_url_select = 0;
     browser_scroll = 0;
+    browser_img = 0;
+    browser_img_pic = 0;
+    browser_img_note[0] = 0;
     browser_loading = 1;
     {
         int n = 0;
@@ -1114,6 +1141,127 @@ static void browser_navigate(const char *url, int w, int record)
             ui_pump();
             browser_html_len = r;
             browser_html_w = browser_page_maxw(w);
+
+            /* Pull in images, stylesheets and web fonts before layout, so
+               the parser already has everything the page refers to. */
+            const char *ct = net_http_content_type();
+            int is_img = contains_ci(ct, "image");
+            if (!is_img && !contains_ci(ct, "html") && !contains_ci(ct, "text/"))
+                is_img = img_format((const u8 *)browser_body, r) != 0;
+            if (is_img) {
+                const Img *pic = res_view_image((const u8 *)browser_body, r);
+                if (pic) {
+                    /* An image opened by URL is drawn, not dumped as bytes.
+                       The bytes are still kept, because a link to a picture
+                       is a download in this browser. */
+                    char saved[DL_NAME_MAX + 1];
+                    int n2 = r < BODY_MAX ? r : BODY_MAX;
+                    int write = dl_save((const u8 *)browser_body, n2,
+                                        browser_url, saved, sizeof(saved));
+                    browser_img = 1;
+                    browser_img_pic = pic;
+                    browser_html = 0;
+                    browser_loading = 0;
+                    browser_scroll = 0;
+                    browser_max_scroll = 0;
+                    page_reset();
+                    if (write > 0) {
+                        const char *p3 = "Saved ";
+                        int k3 = 0;
+                        while (p3[k3]) { browser_img_note[k3] = p3[k3]; k3++; }
+                        for (int i3 = 0; saved[i3] && k3 < 63; i3++)
+                            browser_img_note[k3++] = saved[i3];
+                        browser_img_note[k3] = 0;
+                    } else {
+                        const char *p3 = "Image";
+                        int k3 = 0;
+                        while (p3[k3]) { browser_img_note[k3] = p3[k3]; k3++; }
+                        browser_img_note[k3] = 0;
+                    }
+                    {
+                        const char *p3 = "Image ";
+                        int k3 = 0;
+                        while (p3[k3]) { browser_status[k3] = p3[k3]; k3++; }
+                        browser_status[k3] = 0;
+                        /* width x height, no printf in this kernel */
+                        char num[24];
+                        int n3 = 0, v = pic->w;
+                        while (v) { num[n3++] = (char)('0' + v % 10); v /= 10; }
+                        if (!n3) num[n3++] = '0';
+                        while (n3) browser_status[k3++] = num[--n3];
+                        browser_status[k3++] = 'x';
+                        v = pic->h; n3 = 0;
+                        while (v) { num[n3++] = (char)('0' + v % 10); v /= 10; }
+                        if (!n3) num[n3++] = '0';
+                        while (n3) browser_status[k3++] = num[--n3];
+                        browser_status[k3] = 0;
+                    }
+                    if (record)
+                        browser_history_push(browser_url);
+                    return;
+                }
+                /* A format the decoder does not know (SVG, WebP): fall
+                   through and keep it as a download. */
+            }
+            if (ct[0] && !contains_ci(ct, "html") && !contains_ci(ct, "text/")) {
+                /* Not a page: keep the bytes and show where they went.  The
+                   body is already in browser_body, so nothing is copied on
+                   the stack. */
+                char saved[DL_NAME_MAX + 1];
+                int n = r < BODY_MAX ? r : BODY_MAX;
+                if (dl_save((const u8 *)browser_body, n, browser_url,
+                            saved, sizeof(saved)) > 0) {
+                    browser_html = 0;
+                    page_reset();
+                    page_add_line("Downloaded");
+                    page_add_line("==========");
+                    page_add_line(saved);
+                    page_add_line("");
+                    page_add_line("The file is in /Downloads.");
+                    page_add_line("Open the Downloads app to use it.");
+                    browser_loading = 0;
+                    if (!browser_html)
+                        browser_wrap(browser_page_maxw(w));
+                    if (record)
+                        browser_history_push(browser_url);
+                    browser_status[0] = 0;
+                    {
+                        const char *s2 = "Saved to /Downloads";
+                        int k2 = 0;
+                        while (s2[k2]) { browser_status[k2] = s2[k2]; k2++; }
+                        browser_status[k2] = 0;
+                    }
+                    return;
+                }
+            }
+
+            char base[URL_MAX + 8];
+            if (starts_with_ci(browser_url, "http://") ||
+                starts_with_ci(browser_url, "https://")) {
+                int k = 0;
+                while (browser_url[k] && k < (int)sizeof(base) - 1) {
+                    base[k] = browser_url[k];
+                    k++;
+                }
+                base[k] = 0;
+            } else {
+                int k = 0;
+                while (full[k] && k < (int)sizeof(base) - 1) {
+                    base[k] = full[k];
+                    k++;
+                }
+                base[k] = 0;
+            }
+
+            res_reset();
+            res_scan(browser_body, r, base);
+            res_load(0);
+            html_set_base(base);
+            {
+                int css_n = 0;
+                const char *css = res_css(&css_n);
+                html_set_external_css(css, css_n);
+            }
             html_layout(browser_body, r, browser_html_w);
             browser_html = 1;
             browser_scroll = 0;
@@ -1206,7 +1354,8 @@ void app_browser_body(int x, int y, int w, int h)
     gfx_fill_rect(ax - S(3), y + S(20), S(6), S(2), C_INK);
 
     bx += nav_w + S(6);
-    int ubw = x + w - bx - S(2);
+    int dlb_w = S(28);
+    int ubw = x + w - bx - S(2) - dlb_w - S(6);
     int focused = browser_url_focused();
     gfx_fill_round(bx, y + S(4), ubw, S(26), S(8),
                    focused ? 0xFFFFFF : 0xF2F6FD, 255);
@@ -1227,6 +1376,18 @@ void app_browser_body(int x, int y, int w, int h)
         gfx_fill_rect(cx + 1, y + S(8), 1, S(17), C_ACCENT);
     }
 
+    /* Save-page button: an arrow into a tray. */
+    {
+        int dbx = x + w - S(2) - dlb_w;
+        int dby = y + S(4);
+        gfx_fill_round(dbx, dby, dlb_w, S(26), S(8), 0xFFFFFF, 200);
+        int cx2 = dbx + dlb_w / 2;
+        gfx_fill_rect(cx2 - S(1), dby + S(7), S(2), S(8), C_INK);
+        line(cx2 - S(4), dby + S(13), cx2, dby + S(17), C_INK, 235);
+        line(cx2 + S(4), dby + S(13), cx2, dby + S(17), C_INK, 235);
+        gfx_fill_rect(cx2 - S(6), dby + S(19), S(12), S(2), C_INK);
+    }
+
     text_fit(&g_font_ui13, x + S(2), y + S(44), browser_status,
              w - S(6), 0x68748F, 215);
     gfx_fill_rect(x, y + S(50), w, 1, C_LINE);
@@ -1238,6 +1399,40 @@ void app_browser_body(int x, int y, int w, int h)
     if (browser_loading) {
         text_at(&g_font_ui15sb, x + S(4), content_y + S(20),
                 "Loading...", C_INK, 240);
+    }
+
+    if (browser_img && browser_img_pic) {
+        /* A picture opened by its URL: fit it in the page area and centre
+           it, instead of laying its bytes out as text. */
+        int content_h = h - (content_y - y) - S(6);
+        if (content_h < S(20))
+            content_h = S(20);
+        int avail_w = w - S(24);
+        int avail_h = content_h - S(30);
+        if (avail_w < 1) avail_w = 1;
+        if (avail_h < 1) avail_h = 1;
+        int iw = browser_img_pic->w, ih = browser_img_pic->h;
+        if (iw > avail_w) { ih = ih * avail_w / iw; iw = avail_w; }
+        if (ih > avail_h) { iw = iw * avail_h / ih; ih = avail_h; }
+        if (iw < 1) iw = 1;
+        if (ih < 1) ih = 1;
+        int ix = x + (w - iw) / 2;
+        int iy = content_y + (content_h - ih) / 2;
+        if (iy < content_y + S(4))
+            iy = content_y + S(4);
+        gfx_set_clip(x, content_y, w, content_h);
+        gfx_fill_round(ix - S(6), iy - S(6), iw + S(12), ih + S(12), S(6),
+                       0xFFFFFF, 80);
+        RvImage rv;
+        rv.width = (u32)browser_img_pic->w;
+        rv.height = (u32)browser_img_pic->h;
+        rv.pixels = browser_img_pic->px;
+        gfx_blit_scaled(&rv, ix, iy, iw, ih);
+        gfx_reset_clip();
+        if (browser_img_note[0])
+            text_fit(&g_font_ui13, x + S(4), y + h - S(10), browser_img_note,
+                     w - S(8), 0x68748F, 200);
+        return;
     }
 
     if (browser_html) {
@@ -1275,11 +1470,27 @@ void app_browser_body(int x, int y, int w, int h)
             if (b->has_bg)
                 gfx_fill_rect(bx, by, b->w, b->h, b->bg);
             if (b->has_border) {
-                gfx_fill_rect(bx, by, b->w, 1, b->border);
-                gfx_fill_rect(bx, by + b->h - 1, b->w, 1, b->border);
-                gfx_fill_rect(bx, by, 1, b->h, b->border);
-                gfx_fill_rect(bx + b->w - 1, by, 1, b->h, b->border);
+                int sd = b->bsides ? b->bsides : 15;
+                if (sd & 1) gfx_fill_rect(bx, by, b->w, 1, b->border);
+                if (sd & 2) gfx_fill_rect(bx, by + b->h - 1, b->w, 1, b->border);
+                if (sd & 4) gfx_fill_rect(bx, by, 1, b->h, b->border);
+                if (sd & 8) gfx_fill_rect(bx + b->w - 1, by, 1, b->h, b->border);
             }
+        }
+
+        for (int i = 0; i < html_page.image_count; i++) {
+            HtmlImage *im = &html_page.images[i];
+            int iy = oy + im->y;
+            if (iy > content_y + content_h || iy + (int)im->h < content_y)
+                continue;
+            const Img *pic = res_image_get((int)im->img);
+            if (!pic)
+                continue;
+            RvImage rv;
+            rv.width = (u32)pic->w;
+            rv.height = (u32)pic->h;
+            rv.pixels = (u32 *)pic->px;
+            gfx_blit_scaled(&rv, ox + im->x, iy, (int)im->w, (int)im->h);
         }
 
         for (int i = 0; i < html_page.line_count; i++) {
@@ -1568,10 +1779,34 @@ static int app_browser_click(int x, int y, int w, int h, int mx, int my)
     }
 
     int ubx = x + S(2) + step * 3;
-    int ubw = x + w - ubx - S(2);
+    int dlb_w = S(28);
+    int ubw = x + w - ubx - S(2) - dlb_w - S(6);
     if (mx >= ubx && mx < ubx + ubw && my >= y + S(4) && my < y + S(30)) {
         browser_focus_url = 1;
         browser_url_select = 1;
+        return 1;
+    }
+    if (mx >= x + w - S(2) - dlb_w && mx < x + w - S(2) &&
+        my >= y + S(4) && my < y + S(30)) {
+        if (!ui_busy && browser_url[0] && !starts_with_ci(browser_url, "about:")) {
+            char saved[DL_NAME_MAX + 1];
+            char note[80];
+            /* The browser still holds the bytes of the page it fetched, so
+               saving is a write, not a second request. */
+            if (browser_html_len > 0 &&
+                dl_save((const u8 *)browser_body, browser_html_len, browser_url,
+                        saved, sizeof(saved)) > 0) {
+                int k = 0;
+                const char *p2 = "Saved ";
+                while (p2[k]) { note[k] = p2[k]; k++; }
+                for (int i = 0; saved[i] && k < 79; i++) note[k++] = saved[i];
+                note[k] = 0;
+                notif_push(note, C_GREEN);
+            } else {
+                notif_push(dl_last()[0] ? dl_last() : "Download failed", C_RED);
+            }
+            dl_dirty = 1;
+        }
         return 1;
     }
 
@@ -2206,6 +2441,281 @@ static void app_files_body(int x, int y, int w, int h)
     }
     foot[n] = 0;
     text_at(&g_font_ui13, x + S(2), y + h - S(4), foot, C_MUTED, 180);
+}
+
+/* ------------------------------------------------------------------------- */
+/*  App: Downloads                                                            */
+/* ------------------------------------------------------------------------- */
+#define DL_MAX        48
+#define DL_IMG_PX     (256 * 256)
+#define DL_FILE_MAX   (96 * 1024)
+
+static DlEntry dl_entries[DL_MAX];
+static int dl_count;
+static int dl_selected = -1;
+static int dl_ready;
+static char dl_preview[1000];
+static int dl_preview_len;
+static Img dl_image;
+static int dl_image_ok;
+static int dl_image_fail;   /* an image, but too big for the preview buffer */
+static u8 dl_filebuf[DL_FILE_MAX];
+static u32 dl_image_px[DL_IMG_PX];
+
+static void dl_refresh(void)
+{
+    dl_count = dl_list(dl_entries, DL_MAX);
+    dl_ready = rvfs_mounted();
+    if (dl_selected >= dl_count)
+        dl_selected = dl_count - 1;
+    /* Show something as soon as the app opens, rather than an empty pane. */
+    if (dl_selected < 0 && dl_count > 0)
+        dl_selected = 0;
+    dl_preview_len = 0;
+    dl_image_ok = 0;
+    dl_image_fail = 0;
+}
+
+static int dl_is_image(const char *name)
+{
+    return has_ext(name, "png") || has_ext(name, "jpg") ||
+           has_ext(name, "jpeg") || has_ext(name, "gif") ||
+           has_ext(name, "bmp");
+}
+
+static void dl_open(int index)
+{
+    if (index < 0 || index >= dl_count)
+        return;
+    char path[192];
+    int n = 0;
+    const char *dir = DL_DIR "/";
+    while (dir[n]) { path[n] = dir[n]; n++; }
+    for (int i = 0; dl_entries[index].name[i] && n < 180; i++)
+        path[n++] = dl_entries[index].name[i];
+    path[n] = 0;
+
+    dl_preview_len = 0;
+    dl_image_ok = 0;
+    dl_image_fail = 0;
+
+    if (has_ext(dl_entries[index].name, "rvx")) {
+        if (ui_busy)
+            return;
+        path_copy(console_title, dl_entries[index].name, sizeof(console_title));
+        console_source = 1;
+        if (wins[APP_CONSOLE].open) {
+            wins[APP_CONSOLE].minimized = 0;
+            wins[APP_CONSOLE].open_time = ui_now;
+            focus_app(APP_CONSOLE);
+        } else {
+            toggle_app(APP_CONSOLE);
+        }
+        ui_pump();
+        int rc = rvmod_run(path);
+        console_source = (rc == 0) ? 1 : 0;
+        return;
+    }
+
+    int r = rvfs_read(path, 0, dl_filebuf, sizeof(dl_filebuf));
+    if (r <= 0) {
+        dl_preview_len = 0;
+        return;
+    }
+
+    if (dl_is_image(dl_entries[index].name)) {
+        if (img_decode(dl_filebuf, r, dl_image_px, DL_IMG_PX, &dl_image))
+            dl_image_ok = 1;
+        else
+            dl_image_fail = 1;
+        return;
+    }
+
+    int k = r < (int)sizeof(dl_preview) - 1 ? r : (int)sizeof(dl_preview) - 1;
+    memcpy(dl_preview, dl_filebuf, (size_t)k);
+    dl_preview[k] = 0;
+    for (int i = 0; i < k; i++)
+        if (dl_preview[i] == '\r' || dl_preview[i] == '\t')
+            dl_preview[i] = ' ';
+    dl_preview_len = k;
+}
+
+static int app_downloads_click(int x, int y, int w, int h, int mx, int my)
+{
+    if (!dl_ready)
+        return 1;
+    if (dl_dirty) {
+        dl_refresh();
+        dl_dirty = 0;
+    }
+
+    int listw = w * 52 / 100;
+    int ry = y + S(52);
+    int rh = S(38);
+    int maxrows = (h - S(78)) / rh;
+    if (maxrows < 1) maxrows = 1;
+    for (int i = 0; i < dl_count && i < maxrows; i++) {
+        int yy = ry + i * rh;
+        if (mx >= x && mx < x + listw && my >= yy && my < yy + rh) {
+            dl_selected = i;
+            dl_open(i);
+            return 1;
+        }
+    }
+
+    /* The selection menu: three buttons under the preview pane. */
+    int pvx = x + listw + S(8);
+    int pvw = w - listw - S(8);
+    int by = y + h - S(96);
+    if (dl_selected >= 0 && dl_selected < dl_count &&
+        mx >= pvx + S(12) && mx < pvx + pvw - S(12)) {
+        if (my >= by && my < by + S(24)) {
+            dl_open(dl_selected);
+            return 1;
+        }
+        if (my >= by + S(30) && my < by + S(54)) {
+            int r = dl_copy_to(dl_entries[dl_selected].name, "/");
+            notif_push(r > 0 ? "Copied to /" : "Copy failed",
+                       r > 0 ? C_GREEN : C_RED);
+            return 1;
+        }
+        if (my >= by + S(60) && my < by + S(84)) {
+            dl_delete(dl_entries[dl_selected].name);
+            notif_push("Deleted", C_TEAL);
+            dl_refresh();
+            return 1;
+        }
+    }
+    return 1;
+}
+
+static void dl_button(int x, int y, int w, const char *label, u32 fg,
+                      u32 bg)
+{
+    gfx_fill_round(x, y, w, S(24), S(7), bg, 235);
+    text_center(&g_font_ui13, x + w / 2, y + S(17), label, fg, 245);
+}
+
+static void app_downloads_body(int x, int y, int w, int h)
+{
+    if (dl_dirty) {
+        int had = dl_selected;
+        dl_refresh();
+        dl_dirty = 0;
+        if (dl_selected != had)
+            dl_open(dl_selected);
+    }
+
+    text_at(&g_font_title19, x + S(4), y + S(24), "Downloads", C_INK, 245);
+
+    char sub[64];
+    int n = 0;
+    const char *d = "/Downloads";
+    while (d[n]) { sub[n] = d[n]; n++; }
+    const char *sep = "  ·  ";
+    while (*sep) sub[n++] = *sep++;
+    if (dl_count == 0) sub[n++] = '0';
+    else {
+        char num[8];
+        int k = 0, v = dl_count;
+        while (v) { num[k++] = (char)('0' + v % 10); v /= 10; }
+        while (k) sub[n++] = num[--k];
+    }
+    const char *tail = " files";
+    while (*tail) sub[n++] = *tail++;
+    sub[n] = 0;
+    text_at(&g_font_ui13, x + S(4), y + S(42), sub, C_MUTED, 215);
+
+    if (!dl_ready) {
+        text_at(&g_font_ui13, x + S(4), y + S(72),
+                "An RVFS volume is needed to keep downloads.",
+                C_MUTED, 215);
+        return;
+    }
+
+    int listw = w * 52 / 100;
+    int ry = y + S(52);
+    int rh = S(38);
+    int maxrows = (h - S(78)) / rh;
+    if (maxrows < 1) maxrows = 1;
+
+    for (int i = 0; i < dl_count && i < maxrows; i++) {
+        int yy = ry + i * rh;
+        DlEntry *e = &dl_entries[i];
+        if (i == dl_selected)
+            gfx_fill_round(x - S(2), yy - S(2), listw, rh - S(2), S(9),
+                           0xE8F0FE, 240);
+        doc_tile(x + S(4), yy + S(5), S(24));
+        text_fit(&g_font_ui13, x + S(38), yy + S(20), e->name,
+                 listw - S(70), C_INK, 245);
+        char sz[12];
+        fmt_size(sz, e->size);
+        text_at(&g_font_ui13, x + listw - tw(&g_font_ui13, sz) - S(4),
+                yy + S(20), sz, 0x93A0B8, 210);
+    }
+
+    if (dl_count == 0)
+        text_at(&g_font_ui13, x + S(6), ry + S(20),
+                "Nothing downloaded yet", C_MUTED, 180);
+
+    /* preview + the file menu */
+    int pvx = x + listw + S(8);
+    int pvw = w - listw - S(8);
+    int pvh = h - S(110);
+    gfx_panel(pvx, y + S(50), pvw, pvh, S(12), 0xFFFFFF, 150,
+              0xDCE4F2, 190);
+
+    if (dl_selected >= 0 && dl_selected < dl_count) {
+        DlEntry *e = &dl_entries[dl_selected];
+        text_tracked(&g_font_ui13, pvx + S(12), y + S(70), "PREVIEW",
+                     0x8A94AE, 225, 2);
+        text_fit(&g_font_ui15sb, pvx + S(12), y + S(92), e->name,
+                 pvw - S(24), C_INK, 245);
+
+        if (dl_image_ok && dl_image.w > 0 && dl_image.h > 0) {
+            RvImage rv;
+            rv.width = (u32)dl_image.w;
+            rv.height = (u32)dl_image.h;
+            rv.pixels = dl_image.px;
+            int iw = dl_image.w, ih = dl_image.h;
+            int avail_w = pvw - S(24);
+            int avail_h = pvh - S(64);
+            if (iw > avail_w) {
+                ih = ih * avail_w / iw;
+                iw = avail_w;
+            }
+            if (ih > avail_h) {
+                iw = iw * avail_h / ih;
+                ih = avail_h;
+            }
+            if (iw > 0 && ih > 0)
+                gfx_blit_scaled(&rv, pvx + S(12), y + S(104), iw, ih);
+        } else if (dl_image_fail) {
+            text_at(&g_font_ui13, pvx + S(12), y + S(112),
+                    "This image is too large to preview here.", C_MUTED, 200);
+            text_at(&g_font_ui13, pvx + S(12), y + S(132),
+                    "Open it in the browser or copy it to /.", C_MUTED, 200);
+        } else if (dl_preview_len > 0) {
+            draw_wrapped(&g_font_ui13, pvx + S(12), y + S(112),
+                         pvw - S(24), dl_preview, 0x4A5670, 230, S(17),
+                         imax(1, (pvh - S(70)) / S(17)));
+        } else {
+            text_at(&g_font_ui13, pvx + S(12), y + S(112),
+                    "Click a file to open it", C_MUTED, 200);
+        }
+
+        int by = y + h - S(96);
+        int bw = pvw - S(24);
+        dl_button(pvx + S(12), by, bw, "Open", 0xFFFFFF, C_ACCENT);
+        dl_button(pvx + S(12), by + S(30), bw, "Copy to /", C_INK, 0xE8F0FE);
+        dl_button(pvx + S(12), by + S(60), bw, "Delete", 0xFFFFFF, C_RED);
+    } else {
+        text_at(&g_font_ui13, pvx + S(12), y + S(72),
+                "Select a file to preview it.", C_MUTED, 200);
+    }
+
+    text_at(&g_font_ui13, x + S(2), y + h - S(4),
+            "Downloads arrive here from the browser", C_MUTED, 175);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -3103,7 +3613,8 @@ static void draw_window(int app)
     gfx_panel(x, y, w->w, w->h, S(17), C_PANEL, 247, 0xFFFFFF, 200);
 
     static const u32 tints[APP_COUNT] = {
-        C_TEAL, C_ACCENT, 0x6E7E9Eu, C_PINK, 0x2F9B8Fu, 0x2FBF71u, 0xE8A33Du
+        C_TEAL, C_ACCENT, 0x6E7E9Eu, C_PINK, 0x2F9B8Fu, 0x2FBF71u, 0xE8A33Du,
+        0x3C74FFu
     };
     draw_badge(x + S(24), y + S(26), tints[app], S(6));
     text_at(&g_font_ui15sb, x + S(40), y + S(31), app_names[app],
@@ -3128,6 +3639,7 @@ static void draw_window(int app)
     case APP_INSTALLER: app_installer_body(cx, cy, cw, ch); break;
     case APP_CONSOLE:  app_console_body(cx, cy, cw, ch); break;
     case APP_DISPLAY:  app_display_body(cx, cy, cw, ch); break;
+    case APP_DOWNLOADS: app_downloads_body(cx, cy, cw, ch); break;
     }
     gfx_reset_clip();
 }
@@ -3553,7 +4065,8 @@ static void draw_start_menu(void)
     gfx_fill_rect(x + S(12), y + S(32), w - S(24), 1, C_LINE);
 
     static const u32 tints[APP_COUNT] = {
-        C_TEAL, C_ACCENT, 0x6E7E9Eu, C_PINK, 0x2F9B8Fu, 0x2FBF71u, 0xE8A33Du
+        C_TEAL, C_ACCENT, 0x6E7E9Eu, C_PINK, 0x2F9B8Fu, 0x2FBF71u, 0xE8A33Du,
+        0x3C74FFu
     };
 
     for (int i = 0; i < START_ENTRIES; i++) {
@@ -4243,6 +4756,14 @@ static void handle_click(void)
             int bx = w->x + S(14), by = w->y + S(58);
             int bw = w->w - S(28), bh = w->h - S(72);
             if (app_display_click(bx, by, bw, bh, mx, my)) {
+                focus_app(app);
+                return;
+            }
+        }
+        if (app == APP_DOWNLOADS) {
+            int bx = w->x + S(14), by = w->y + S(58);
+            int bw = w->w - S(28), bh = w->h - S(72);
+            if (app_downloads_click(bx, by, bw, bh, mx, my)) {
                 focus_app(app);
                 return;
             }

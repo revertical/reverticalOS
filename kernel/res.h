@@ -1,0 +1,41 @@
+#ifndef RVOS_RES_H
+#define RVOS_RES_H
+
+#include "types.h"
+#include "img.h"
+
+/* Sub-resources of a page: images, external stylesheets and web fonts.
+
+   The browser scans a document before layout, fetches what it found and
+   decodes it, then the HTML engine asks for an image by URL while it lays
+   out.  Everything is bounded: a fixed number of images, one shared pixel
+   pool, one CSS buffer and a couple of font families. */
+
+#define RES_MAX_IMAGES 12
+
+void res_reset(void);
+
+/* Scan ``len`` bytes of HTML served from ``base_url`` for resources. */
+void res_scan(const char *html, int len, const char *base_url);
+
+/* Fetch and decode everything the scan found.  Returns the number of images
+   that decoded.  ``step`` is called before each fetch so the caller can
+   paint progress. */
+int  res_load(void (*step)(int done, int total));
+
+/* Decode a fetched image file for viewing, outside any page. */
+const Img *res_view_image(const u8 *data, int len);
+
+/* Decoded image index for a URL, or -1. */
+int  res_image_index(const char *url);
+const Img *res_image_get(int index);
+const char *res_image_url(int index);
+int  res_image_count(void);
+
+/* CSS collected from <link rel=stylesheet>, for html_layout. */
+const char *res_css(int *len);
+
+/* Resolve a relative reference against the page URL. */
+void res_join(const char *base, const char *rel, char *out, int max);
+
+#endif

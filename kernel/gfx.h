@@ -65,6 +65,10 @@ void gfx_ellipse_dots(int cx, int cy, int rx, int ry, u32 color, u8 alpha, int p
 
 void gfx_blit(const RvImage *img, int x, int y);
 void gfx_blit_alpha(const RvImage *img, int x, int y, u8 alpha);
+void gfx_blit_scaled(const RvImage *img, int x, int y, int w, int h);
+
+/* Register a font whose glyph atlas was produced at runtime (web fonts). */
+int  gfx_font_register(const FontDef *def, u32 *pixels, u32 w, u32 h);
 
 int  gfx_text(const FontDef *font, int x, int baseline, const char *text,
               u32 color, u8 alpha, int tracking);

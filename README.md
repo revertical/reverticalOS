@@ -177,7 +177,7 @@ is preferred, and the UI scales with the display height.
 - Window manager: drag, focus, minimise, close, open animation, hover states, tooltips
 - PS/2 and USB mice with the same hardware cursor
 - Four dock apps - Browser, Files, Settings, Revertical AI - plus the live
-  Installer and a Program Output console
+  Installer, Downloads and a Program Output console in the start menu
 - Input: polled PS/2 keyboard/mouse, Synaptics (including ALPS GlidePoint)
   and Elan touchpad detection, polled xHCI USB with HID boot and
   report-descriptor keyboards/mice, absolute USB touchscreens and precision
@@ -199,8 +199,9 @@ is preferred, and the UI scales with the display height.
 - Wi-Fi: PCI radio discovery reports the actual card found (or that there is
   none), plus a simulated station for scan, WPA2-PSK association, PBKDF2/HMAC
   key derivation and a four-way handshake
-- Browser app with an address bar, history, an HTML + CSS layout engine and
-  clickable links
+- Browser app with an address bar, history, an HTML + CSS layout engine,
+  clickable links, inline PNG/JPEG/GIF/BMP images, downloaded web fonts and a
+  Downloads app for everything the browser saves
 - GUI installer in the live environment: create an account, pick a disk, erase,
   write MBR, stage 2, kernel, modules, a FAT16 ESP and a fresh RVFS volume,
   verify, then restart through the power screen
@@ -901,11 +902,22 @@ flattened to text:
 
 - block and inline boxes, whitespace collapsing, word wrapping, left, centred
   and right alignment, `<pre>`, `<br>`, `<hr>`, list markers, tables as rows,
-  images as their `alt` text and form fields as boxed labels
+  images drawn inline (scaled to the available width) and form fields as boxed
+  labels
 - a CSS cascade over tag, `.class` and `#id` selectors, descendant selectors
   included, with `style=` attributes winning, covering colour, backgrounds,
-  font size and weight, alignment, margins, padding, borders, line height,
-  `display:flex` rows and `display:none`
+  font size and weight, alignment, margins, padding, per-side borders, line
+  height, `display:flex` rows and `display:none`
+- external stylesheets from `<link rel=stylesheet>` are fetched before layout,
+  cut to the first 40 KiB (the rules that carry a page's look come first), and
+  `@media` and other at-rule blocks are skipped cleanly
+- `@font-face` web fonts in TrueType and WOFF are downloaded, unpacked and
+  rasterised into a glyph atlas, so `font-family` can name a real downloaded
+  face; up to two families per page
+- `@font-face` and `<link>` targets are resolved against the page URL, including
+  scheme-relative (`//host/path`) references
+- an image URL is displayed as a picture, fitted to the window; a non-image
+  attachment is saved to `/Downloads`
 - each word keeps its own colour, font and underline, so links are clickable
   exactly where they are drawn; the target is resolved against the current URL
 - `Location` redirects (301/302/303/307/308) are followed for up to six hops,
@@ -920,10 +932,30 @@ flattened to text:
   at 8 KiB, and reading stops as soon as `Content-Length` or the chunk
   terminator is satisfied
 
-Every table is capped (24 KiB of visible text, 3,072 runs, 512 lines, 220 CSS
-rules), so a hostile page cannot exhaust memory. There is no JavaScript and
-external stylesheets are not fetched; `about:` pages keep the simple text
-renderer. `https://` addresses use the TLS 1.2 client described above.
+Every table is capped (48 KiB of visible text, 8,192 runs, 2,048 lines, 192
+block boxes, 24 images and 400 CSS rules), so a hostile page cannot exhaust
+memory. There is no JavaScript; `about:` pages keep the simple text renderer.
+`https://` addresses use the TLS 1.2 client described above.
+
+Images are decoded in `kernel/img.c`: PNG at every bit depth and filter, GIF
+(including interlaced frames and transparency), BMP 8/24/32-bit and baseline
+JPEG, including 4:2:0 and 4:2:2 chroma subsampling and restart markers. The
+decoders run on the host as well, so `tools/hosttest` can check them against
+reference output. A decoded image lives in one shared pixel pool, so a page
+with many pictures does not fragment memory.
+
+### Downloads
+
+Opening a link that is not a page — a `.zip`, a PDF, an image — files it in
+`/Downloads` on the mounted volume, named after the URL, and says where it
+went. An image opened by its own URL is also drawn in the window, scaled to
+fit, so `http://host/pic.gif` shows the picture instead of its bytes; the
+bytes are still saved. The toolbar's download button saves the page that is
+already loaded, without a second request.
+
+The **Downloads** app (in the start menu) lists what is there, previews text
+and images, and offers Open, Copy to / and Delete. Files survive a reboot on
+an installed system because they are written to RVFS.
 
 ## Revertical AI
 

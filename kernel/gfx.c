@@ -904,6 +904,38 @@ void gfx_blit_alpha(const RvImage *img, int x, int y, u8 alpha)
     }
 }
 
+/* Draw an image scaled to w x h.  Nearest neighbour keeps this cheap; page
+   images are usually shown near their natural size. */
+void gfx_blit_scaled(const RvImage *img, int x, int y, int w, int h)
+{
+    if (!img || !img->pixels || w <= 0 || h <= 0 || !img->width || !img->height)
+        return;
+    int x0 = imax(clip_x0, x);
+    int y0 = imax(clip_y0, y);
+    int x1 = imin(clip_x1, x + w);
+    int y1 = imin(clip_y1, y + h);
+    if (x0 >= x1 || y0 >= y1) return;
+
+    int iw = (int)img->width, ih = (int)img->height;
+    for (int yy = y0; yy < y1; yy++) {
+        int sy = (yy - y) * ih / h;
+        if (sy < 0) sy = 0;
+        if (sy >= ih) sy = ih - 1;
+        const u32 *src = img->pixels + (u32)sy * img->width;
+        u32 *dst = gfx.back + (u32)yy * gfx.width;
+        for (int xx = x0; xx < x1; xx++) {
+            int sx = (xx - x) * iw / w;
+            if (sx < 0) sx = 0;
+            if (sx >= iw) sx = iw - 1;
+            u32 p = src[sx];
+            u32 a = p >> 24;
+            if (!a) continue;
+            if (a >= 255) dst[xx] = p & 0xFFFFFFu;
+            else put_pixel(&dst[xx], p & 0xFFFFFFu, a);
+        }
+    }
+}
+
 /* ------------------------------------------------------------------------- */
 /*  Text                                                                      */
 /* ------------------------------------------------------------------------- */
@@ -917,6 +949,34 @@ typedef struct {
 static FontCache fonts[8];
 static int font_count;
 
+static void font_index(FontCache *fc)
+{
+    for (int c = 0; c < 256; c++)
+        fc->index[c] = 0xFFFF;
+    for (u16 i = 0; i < fc->def->count; i++) {
+        u16 cp = fc->def->glyphs[i].cp;
+        if (cp < 256 && fc->index[cp] == 0xFFFF)
+            fc->index[cp] = i;
+    }
+}
+
+/* A web font arrives with its atlas already rasterised: register it so the
+   text path treats it exactly like a built-in face. */
+int gfx_font_register(const FontDef *def, u32 *pixels, u32 w, u32 h)
+{
+    for (int i = 0; i < font_count; i++)
+        if (fonts[i].def == def) return 1;
+    if (font_count >= 8) return 0;
+    FontCache *fc = &fonts[font_count++];
+    fc->def = def;
+    fc->atlas.width = w;
+    fc->atlas.height = h;
+    fc->atlas.pixels = pixels;
+    fc->loaded = 1;
+    font_index(fc);
+    return 1;
+}
+
 static FontCache *font_cache(const FontDef *def)
 {
     for (int i = 0; i < font_count; i++)
@@ -924,6 +984,8 @@ static FontCache *font_cache(const FontDef *def)
     if (font_count >= 8) return 0;
     FontCache *fc = &fonts[font_count++];
     fc->def = def;
+    fc->atlas.width = fc->atlas.height = 0;
+    fc->atlas.pixels = 0;
     fc->loaded = asset_load(def->asset, &fc->atlas);
     if (!fc->loaded) {
         serial_write("gfx: missing font atlas\r\n");
@@ -931,13 +993,7 @@ static FontCache *font_cache(const FontDef *def)
     }
     /* Text is ASCII, so a flat table removes the linear glyph scan that used
        to run for every character of every label on every frame. */
-    for (int c = 0; c < 256; c++)
-        fc->index[c] = 0xFFFF;
-    for (u16 i = 0; i < def->count; i++) {
-        u16 cp = def->glyphs[i].cp;
-        if (cp < 256 && fc->index[cp] == 0xFFFF)
-            fc->index[cp] = i;
-    }
+    font_index(fc);
     return fc;
 }
 

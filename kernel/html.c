@@ -20,12 +20,14 @@
 
 #include "html.h"
 #include "gfx.h"
+#include "font.h"
+#include "res.h"
 #include "string.h"
 
 HtmlPage html_page;
 
-#define CSS_SRC_MAX    24576
-#define CSS_RULE_MAX     220
+#define CSS_SRC_MAX    40960
+#define CSS_RULE_MAX     400
 #define CSS_SEL_MAX       96
 #define CSS_DECL_MAX     256
 #define TAG_MAX           48
@@ -44,6 +46,12 @@ static const FontDef *const font_tab[HTML_FONT_COUNT] = {
 
 const FontDef *html_font(int id)
 {
+    if (id >= HTML_FONT_CUSTOM) {
+        const FontDef *d = font_def(id - HTML_FONT_CUSTOM + 1);
+        if (d)
+            return d;
+        id = HTML_FONT_BODY;
+    }
     if (id < 0 || id >= HTML_FONT_COUNT)
         id = HTML_FONT_BODY;
     return font_tab[id];
@@ -292,10 +300,14 @@ typedef struct {
     u8  row;         /* display:flex container */
     u8  iblock;      /* display:inline/inline-block */
     u8  has_border;
+    u8  bsides;      /* 1 top, 2 bottom, 4 left, 8 right */
+    u8  family;      /* 0 = built-in face, else a loaded web font */
 } Style;
 
 static int eff_font(const Style *s)
 {
+    if (s->family)
+        return HTML_FONT_CUSTOM + s->family - 1;
     if (s->font >= HTML_FONT_TITLE)
         return HTML_FONT_TITLE;
     if (s->bold)
@@ -324,6 +336,7 @@ static void block_reset(Style *s)
     s->line_h = 0;
     s->has_bg = 0;
     s->has_border = 0;
+    s->bsides = 0;
     s->bg = 0xFFFFFFFFu;
     s->border = DEFAULT_RULE;
 }
@@ -444,6 +457,21 @@ static void prop_apply(Style *st, const char *p, int pn,
         int px;
         if (parse_len(v, vn, 13, &px) && px > 0)
             st->font = (u8)size_to_font(px);
+    } else if (ci_eqn(p, pn, "font-family")) {
+        /* The first family in the list that is actually loaded wins. */
+        int i = 0;
+        while (i < vn) {
+            int s0 = i;
+            while (i < vn && v[i] != ',') i++;
+            int len = i - s0;
+            int id = font_family_id(v + s0, len);
+            if (id) {
+                st->family = (u8)id;
+                break;
+            }
+            if (i < vn)
+                i++;
+        }
     } else if (ci_eqn(p, pn, "font-weight")) {
         if (ci_has(v, j - i, "bold") || ci_has(v, j - i, "600") ||
             ci_has(v, j - i, "700") || ci_has(v, j - i, "800") ||
@@ -496,20 +524,28 @@ static void prop_apply(Style *st, const char *p, int pn,
         int px;
         if (parse_len(v, vn, 13, &px))
             st->pad_r = px < 0 ? 0 : (u16)px;
-    } else if (ci_eqn(p, pn, "border") || ci_eqn(p, pn, "border-top") ||
-               ci_eqn(p, pn, "border-bottom")) {
-        if (!ci_has(v, j - i, "none") && !ci_has(v, j - i, "0")) {
-            st->has_border = 1;
+    } else if (ci_eqn(p, pn, "border") || ci_eqn(p, pn, "border-width") ||
+               ci_eqn(p, pn, "border-style") || ci_eqn(p, pn, "border-top") ||
+               ci_eqn(p, pn, "border-bottom") || ci_eqn(p, pn, "border-left") ||
+               ci_eqn(p, pn, "border-right")) {
+        int side = 15;
+        if (ci_eqn(p, pn, "border-top")) side = 1;
+        else if (ci_eqn(p, pn, "border-bottom")) side = 2;
+        else if (ci_eqn(p, pn, "border-left")) side = 4;
+        else if (ci_eqn(p, pn, "border-right")) side = 8;
+        if (ci_has(v, j - i, "none") || ci_has(v, j - i, "0")) {
+            st->bsides &= (u8)~side;
+        } else {
+            st->bsides |= (u8)side;
             u32 c;
             if (color_parse(v, vn, &c))
                 st->border = c;
         }
+        st->has_border = st->bsides != 0;
     } else if (ci_eqn(p, pn, "border-color")) {
         u32 c;
-        if (color_parse(v, vn, &c)) {
+        if (color_parse(v, vn, &c))
             st->border = c;
-            st->has_border = 1;
-        }
     } else if (ci_eqn(p, pn, "line-height")) {
         int px;
         if (parse_len(v, vn, 13, &px) && px > 0)
@@ -753,6 +789,26 @@ static void css_apply(Style *st, const char *tag, const char *cls,
 /* ------------------------------------------------------------------------- */
 static const char *g_src;
 static int g_len;
+
+static char g_base[HTML_URL_MAX];
+static const char *ext_css;
+static int ext_css_len;
+
+void html_set_base(const char *url)
+{
+    int k = 0;
+    while (url && url[k] && k < HTML_URL_MAX - 1) {
+        g_base[k] = url[k];
+        k++;
+    }
+    g_base[k] = 0;
+}
+
+void html_set_external_css(const char *css, int len)
+{
+    ext_css = css;
+    ext_css_len = len;
+}
 static int g_skip_to;             /* jump target set by <style>/<script> */
 static int g_in_head;
 static int hidden_depth;          /* open elements with display:none */
@@ -994,6 +1050,7 @@ static int block_new(const Style *st)
     b->pad_r = st->pad_r;
     b->has_bg = st->has_bg;
     b->has_border = st->has_border;
+    b->bsides = st->bsides;
     return html_page.block_count;   /* 1-based */
 }
 
@@ -1552,9 +1609,72 @@ static void handle_open(const char *name, const char *at, int an)
         return;
     }
     if (str_eq(name, "img")) {
-        char alt[96];
-        alt[0] = 0;
+        char src[HTML_URL_MAX], alt[96], wa[16], ha[16];
+        src[0] = alt[0] = wa[0] = ha[0] = 0;
+        attr_get(at, an, "src", src, sizeof(src));
         attr_get(at, an, "alt", alt, sizeof(alt));
+        attr_get(at, an, "width", wa, sizeof(wa));
+        attr_get(at, an, "height", ha, sizeof(ha));
+
+        int idx = -1;
+        if (src[0]) {
+            char dec[HTML_URL_MAX], full[HTML_URL_MAX];
+            attr_decode(src, (int)strlen(src), dec, sizeof(dec));
+            if (!(dec[0] == 'd' && dec[1] == 'a' && dec[2] == 't' &&
+                  dec[3] == 'a' && dec[4] == ':')) {
+                res_join(g_base, dec, full, sizeof(full));
+                idx = res_image_index(full);
+            }
+        }
+
+        const Img *im = res_image_get(idx);
+        if (im && im->w > 0 && im->h > 0) {
+            flush_word();
+            finish_line();
+            ensure_gap();
+
+            int avail = style_avail(&st);
+            int w = im->w, h = im->h;
+            int want_w = 0, want_h = 0;
+            for (int i = 0; wa[i]; i++)
+                if (wa[i] >= '0' && wa[i] <= '9')
+                    want_w = want_w * 10 + (wa[i] - '0');
+            for (int i = 0; ha[i]; i++)
+                if (ha[i] >= '0' && ha[i] <= '9')
+                    want_h = want_h * 10 + (ha[i] - '0');
+            if (want_w > 0 && want_w < 4000) {
+                w = want_w;
+                h = want_h > 0 ? want_h : im->h * want_w / im->w;
+            }
+            if (w > avail) {
+                h = h * avail / w;
+                w = avail;
+            }
+            if (h > 640) {
+                w = w * 640 / h;
+                h = 640;
+            }
+            if (w < 1) w = 1;
+            if (h < 1) h = 1;
+
+            if (html_page.image_count < HTML_IMAGES_MAX) {
+                HtmlImage *hi = &html_page.images[html_page.image_count++];
+                int x = (int)st.indent + (int)st.pad_l;
+                if (st.align == HTML_ALIGN_CENTER)
+                    x += (avail - w) / 2;
+                else if (st.align == HTML_ALIGN_RIGHT)
+                    x += avail - w;
+                hi->x = x;
+                hi->y = cur_y;
+                hi->w = (u16)w;
+                hi->h = (u16)h;
+                hi->img = (u16)idx;
+            }
+            cur_y += h + 4;
+            pending_gap = 0;
+            return;
+        }
+
         if (alt[0]) {
             flush_word();
             for (int i = 0; alt[i] && i < 60; i++)
@@ -1705,6 +1825,16 @@ static void html_reset(void)
     g_skip_to = -1;
     css_count = 0;
     css_src_len = 0;
+
+    /* Linked stylesheets come before the document's own <style> blocks, so
+       the page's rules still win where both match. */
+    if (ext_css && ext_css_len > 0) {
+        int n = ext_css_len < CSS_SRC_MAX - 1 ? ext_css_len : CSS_SRC_MAX - 1;
+        memcpy(css_src, ext_css, (size_t)n);
+        css_src_len = n;
+        css_src[n] = 0;
+        css_parse(css_src, n);
+    }
 
     Style base;
     style_base(&base);

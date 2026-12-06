@@ -10,6 +10,7 @@
  */
 
 #include "net.h"
+#include "inflate.h"
 #include "tls.h"
 #include "e1000.h"
 #include "wifi.h"
@@ -1396,6 +1397,15 @@ static int hex_digit(char c)
 /* Location header of the most recent response, for redirect handling. */
 static char http_location[192];
 
+/* Content-Type and Content-Encoding of the most recent response. */
+static char http_ctype[64];
+static char http_cenc[16];
+
+/* Decompressed bodies are staged here before they go back to the caller's
+   buffer, which may be smaller than the decoded page. */
+#define HTTP_PLAIN_MAX (768 * 1024)
+static char http_plain[HTTP_PLAIN_MAX];
+
 /* Transfer-Encoding: chunked bodies are decoded in place. */
 static int http_dechunk(char *buf, int len)
 {
@@ -1456,6 +1466,12 @@ static int http_split(char *buf, int len, int *status_out)
             http_location[0] = 0;
             (void)http_find_header(buf, i, "Location",
                                    http_location, sizeof(http_location));
+            http_ctype[0] = 0;
+            http_cenc[0] = 0;
+            (void)http_find_header(buf, i, "Content-Type",
+                                   http_ctype, sizeof(http_ctype));
+            (void)http_find_header(buf, i, "Content-Encoding",
+                                   http_cenc, sizeof(http_cenc));
             memmove(buf, buf + start, (size_t)n);
             buf[n] = 0;
             if (chunked)
@@ -1771,6 +1787,32 @@ int net_http_request(NetIf *ifp, u32 host, u16 port,
     if (code == 0) {
         http_fail_note = "malformed reply";
         return -2;
+    }
+
+    /* Servers usually only compress when asked, but a proxy may compress
+       anyway: undo it rather than handing the parser binary. */
+    if (body > 0 && http_cenc[0]) {
+        int n = -1;
+        if (ci_contains(http_cenc, "gzip"))
+            n = inflate_gzip((const u8 *)out, body, (u8 *)http_plain,
+                             HTTP_PLAIN_MAX);
+        else if (ci_contains(http_cenc, "deflate")) {
+            n = inflate_zlib((const u8 *)out, body, (u8 *)http_plain,
+                             HTTP_PLAIN_MAX);
+            if (n <= 0)
+                n = inflate_raw((const u8 *)out, body, (u8 *)http_plain,
+                                HTTP_PLAIN_MAX);
+        }
+        if (n > 0) {
+            if (n > max - 1)
+                n = max - 1;
+            memcpy(out, http_plain, (size_t)n);
+            out[n] = 0;
+            body = n;
+        } else {
+            out[0] = 0;
+            body = 0;
+        }
     }
     return body;
 }
@@ -2118,6 +2160,17 @@ int net_http_post(const char *url, const char *content_type,
     req.max = max;
     req.timeout_ms = timeout_ms;
     return net_http_url_ex(url, &req, err, errlen);
+}
+
+const char *net_http_content_type(void)
+{
+    return http_ctype;
+}
+
+int net_http_fetch(const char *url, u8 *out, int max, int timeout_ms,
+                   char *err, int errlen)
+{
+    return net_http_url(url, (char *)out, max, err, errlen, timeout_ms);
 }
 
 u32 net_dns_server(void)
