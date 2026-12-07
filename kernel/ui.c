@@ -1261,6 +1261,7 @@ static void browser_navigate(const char *url, int w, int record)
                 int css_n = 0;
                 const char *css = res_css(&css_n);
                 html_set_external_css(css, css_n);
+                html_set_css_base(res_css_base());
             }
             html_layout(browser_body, r, browser_html_w);
             browser_html = 1;
@@ -1469,6 +1470,18 @@ void app_browser_body(int x, int y, int w, int h)
             int bx = ox + b->x;
             if (b->has_bg)
                 gfx_fill_rect(bx, by, b->w, b->h, b->bg);
+            if (b->bg_img && b->w && b->h) {
+                /* background-image, stretched over the box: a logo is a
+                   picture in CSS, not an <img> */
+                const Img *pic = res_image_get((int)b->bg_img - 1);
+                if (pic && pic->w > 0 && pic->h > 0) {
+                    RvImage rv;
+                    rv.width = (u32)pic->w;
+                    rv.height = (u32)pic->h;
+                    rv.pixels = (u32 *)pic->px;
+                    gfx_blit_scaled(&rv, bx, by, (int)b->w, (int)b->h);
+                }
+            }
             if (b->has_border) {
                 int sd = b->bsides ? b->bsides : 15;
                 if (sd & 1) gfx_fill_rect(bx, by, b->w, 1, b->border);

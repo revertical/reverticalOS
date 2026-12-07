@@ -32,6 +32,15 @@ const Img *res_image_get(int index);
 const char *res_image_url(int index);
 int  res_image_count(void);
 
+/* Whether any comma-separated part of a selector names only classes the
+   scanned document uses.  The CSS parser uses it to skip rules that cannot
+   match; a full site stylesheet is mostly rules for other pages. */
+int  res_sel_relevant(const char *sel, int n);
+
+/* The URL of the first linked stylesheet: relative references inside it
+   resolve against that, not against the page. */
+const char *res_css_base(void);
+
 /* CSS collected from <link rel=stylesheet>, for html_layout. */
 const char *res_css(int *len);
 

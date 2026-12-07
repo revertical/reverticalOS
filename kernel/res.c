@@ -12,7 +12,7 @@
 #define RES_URL_MAX    192
 #define RES_BUF_MAX    (512 * 1024)
 #define RES_POOL_PX    (340 * 1024)
-#define RES_CSS_MAX    (40 * 1024)
+#define RES_CSS_MAX    (112 * 1024)
 #define RES_MAX_CSS    3
 #define RES_MAX_FONTS  2
 
@@ -73,6 +73,88 @@ static int starts_ci(const char *s, const char *p)
 static int url_is_absolute(const char *u)
 {
     return starts_ci(u, "http://") || starts_ci(u, "https://");
+}
+
+static int is_space(char c)
+{
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+static int is_name(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '-' || c == '_';
+}
+
+/* A Bloom filter over the class names the document actually uses.  A rule
+   whose selector needs a class that is not there cannot match, so both the
+   CSS parser and the background-image scanner can skip it: a full site
+   stylesheet is a hundred kilobytes of rules for pages we are not looking
+   at. */
+static u32 class_bits[64];
+
+static u32 class_hash(const char *s, int n)
+{
+    u32 h = 2166136261u;
+    for (int i = 0; i < n; i++) {
+        h ^= (u8)lower_c(s[i]);
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static void class_add(const char *s, int n)
+{
+    if (n <= 0 || n > 64)
+        return;
+    u32 h = class_hash(s, n);
+    class_bits[(h >> 5) & 63] |= 1u << (h & 31);
+}
+
+static int class_seen(const char *s, int n)
+{
+    u32 h = class_hash(s, n);
+    return (class_bits[(h >> 5) & 63] >> (h & 31)) & 1u;
+}
+
+static void classes_clear(void)
+{
+    for (unsigned i = 0; i < sizeof(class_bits) / sizeof(class_bits[0]); i++)
+        class_bits[i] = 0;
+}
+
+/* One comma-separated part of a selector: every class it names must exist. */
+static int sel_part_ok(const char *p, int n)
+{
+    for (int i = 0; i < n; i++) {
+        if (p[i] == '[') {              /* attribute test: skip it whole */
+            while (i < n && p[i] != ']')
+                i++;
+            continue;
+        }
+        if (p[i] != '.')
+            continue;
+        int j = i + 1;
+        while (j < n && is_name(p[j]))
+            j++;
+        if (j > i + 1 && !class_seen(p + i + 1, j - i - 1))
+            return 0;
+        i = j - 1;
+    }
+    return 1;
+}
+
+int res_sel_relevant(const char *sel, int n)
+{
+    int s = 0;
+    for (int i = 0; i <= n; i++) {
+        if (i == n || sel[i] == ',') {
+            if (sel_part_ok(sel + s, i - s))
+                return 1;
+            s = i + 1;
+        }
+    }
+    return 0;
 }
 
 /* Resolve ``rel`` against ``base``. */
@@ -334,6 +416,41 @@ static void scan_css_fonts(const char *s, int n, const char *base)
     }
 }
 
+/* Collect the class names of one tag's attributes. */
+static void scan_classes(const char *a, int n)
+{
+    for (int i = 0; i + 5 < n; i++) {
+        if (!(ci_eq(a + i, "class", 5)))
+            continue;
+        int k = i + 5;
+        while (k < n && is_space(a[k]))
+            k++;
+        if (k >= n || a[k] != '=')
+            continue;
+        k++;
+        while (k < n && is_space(a[k]))
+            k++;
+        char q = 0;
+        if (k < n && (a[k] == '"' || a[k] == '\''))
+            q = a[k++];
+        int s0 = k;
+        while (k < n && (q ? a[k] != q : (!is_space(a[k]) && a[k] != '>')))
+            k++;
+        int t = s0;
+        while (t < k) {
+            while (t < k && is_space(a[t]))
+                t++;
+            int u = t;
+            while (u < k && !is_space(a[u]))
+                u++;
+            if (u > t)
+                class_add(a + t, u - t);
+            t = u;
+        }
+        i = k;
+    }
+}
+
 void res_reset(void)
 {
     image_count = 0;
@@ -342,12 +459,135 @@ void res_reset(void)
     css_buf[0] = 0;
     link_count = 0;
     font_count = 0;
+    classes_clear();
+}
+
+static int ends_raster(const char *s, int n)
+{
+    static const char *ext[] = { ".png", ".jpg", ".jpeg", ".gif", ".bmp",
+                                 ".ico" };
+    for (unsigned e = 0; e < sizeof(ext) / sizeof(ext[0]); e++) {
+        int el = (int)strlen(ext[e]);
+        if (n <= el)
+            continue;
+        if (ci_eq(s + n - el, ext[e], el))
+            return 1;
+    }
+    return 0;
+}
+
+static void scan_urls(const char *d, int n, const char *base)
+{
+    for (int i = 0; i + 4 < n; i++) {
+        if (!ci_eq(d + i, "url(", 4))
+            continue;
+        int j = i + 4;
+        while (j < n && (is_space(d[j]) || d[j] == '"' || d[j] == '\''))
+            j++;
+        int u0 = j;
+        while (j < n && d[j] != ')' && d[j] != '"' && d[j] != '\'' &&
+               !is_space(d[j]))
+            j++;
+        int ul = j - u0;
+        i = j;
+        if (ul <= 0 || starts_ci(d + u0, "data:"))
+            continue;
+        /* Raster formats only: the decoders do not read SVG or WebP, and a
+           rule that lists a PNG before an SVG keeps the PNG. */
+        if (!ends_raster(d + u0, ul))
+            continue;
+        char u[RES_URL_MAX], full[RES_URL_MAX];
+        int m = ul < RES_URL_MAX - 1 ? ul : RES_URL_MAX - 1;
+        for (int k = 0; k < m; k++)
+            u[k] = d[u0 + k];
+        u[m] = 0;
+        url_join(base, u, full, sizeof(full));
+        if (url_is_absolute(full))
+            add_image(full);
+    }
+}
+
+/* Background images inside the rules a document could actually match.
+   Fetching every icon in a site stylesheet would cost minutes on a narrow
+   link; the logo and the few real pictures are what a page needs. */
+static void scan_css_images(const char *s, int n, const char *base)
+{
+    int i = 0;
+    while (i < n) {
+        while (i < n && (is_space(s[i]) || s[i] == '}'))
+            i++;
+        if (i + 1 < n && s[i] == '/' && s[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < n && !(s[i] == '*' && s[i + 1] == '/'))
+                i++;
+            i += 2;
+            continue;
+        }
+        if (i >= n)
+            break;
+        int s0 = i;
+        while (i < n && s[i] != '{' && s[i] != '}')
+            i++;
+        if (i >= n)
+            break;
+        if (s[i] == '}') {
+            i++;
+            continue;
+        }
+        int sl = i - s0;
+        i++;
+        if (sl > 0 && s[s0] == '@') {
+            int depth = 1;
+            while (i < n && depth) {
+                if (s[i] == '{') depth++;
+                else if (s[i] == '}') depth--;
+                i++;
+            }
+            continue;
+        }
+        int d0 = i;
+        while (i < n && s[i] != '}')
+            i++;
+        int dl = i - d0;
+        if (i < n)
+            i++;
+        if (!res_sel_relevant(s + s0, sl))
+            continue;
+        scan_urls(s + d0, dl, base);
+    }
 }
 
 void res_scan(const char *html, int len, const char *base_url)
 {
     if (!html || len <= 0)
         return;
+
+    /* Pass one: the class names the document uses.  Selectors are tested
+       against them before a stylesheet is even fetched, and <style> blocks
+       are scanned for background images during pass two. */
+    for (int i = 0; i < len; i++) {
+        if (html[i] != '<')
+            continue;
+        int j = i + 1;
+        if (j < len && (html[j] == '!' || html[j] == '/')) {
+            while (i < len && html[i] != '>')
+                i++;
+            continue;
+        }
+        int gt = j;
+        while (gt < len && html[gt] != '>') {
+            if (html[gt] == '"' || html[gt] == '\'') {
+                char q = html[gt++];
+                while (gt < len && html[gt] != q)
+                    gt++;
+            }
+            gt++;
+        }
+        if (gt > len)
+            gt = len;
+        scan_classes(html + j, gt - j);
+        i = gt;
+    }
 
     int i = 0;
     while (i < len) {
@@ -407,6 +647,7 @@ void res_scan(const char *html, int len, const char *base_url)
             while (end + 7 < len && !(html[end] == '<' && html[end + 1] == '/'))
                 end++;
             scan_css_fonts(html + gt + 1, end - gt - 1, base_url);
+            scan_css_images(html + gt + 1, end - gt - 1, base_url);
         }
         i = gt + 1;
     }
@@ -434,8 +675,8 @@ int res_load(void (*step)(int done, int total))
         int n = fetch(link_url[i]);
         if (n <= 0)
             continue;
-        /* A large stylesheet is cut to fit: the rules that come first are
-           the ones that carry the page's layout and colours. */
+        scan_css_images((const char *)res_buf, n, link_url[i]);
+        /* A stylesheet larger than the buffer is cut to fit. */
         if (css_len < RES_CSS_MAX - 1) {
             int room = RES_CSS_MAX - 1 - css_len;
             int take = n < room ? n : room;
@@ -525,6 +766,11 @@ int res_image_count(void)
 void res_join(const char *base, const char *rel, char *out, int max)
 {
     url_join(base, rel, out, max);
+}
+
+const char *res_css_base(void)
+{
+    return link_count > 0 ? link_url[0] : "";
 }
 
 const char *res_css(int *len)

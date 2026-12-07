@@ -69,6 +69,7 @@ typedef struct {
     u8  has_bg;
     u8  has_border;
     u8  bsides;    /* 1 top, 2 bottom, 4 left, 8 right */
+    u8  bg_img;    /* 1-based resource image painted behind the block */
 } HtmlBlock;
 
 typedef struct {
@@ -104,6 +105,7 @@ int  html_layout(const char *src, int len, int width);
    collected from <link rel=stylesheet> (applied before the document's own
    <style> blocks). */
 void html_set_base(const char *url);
+void html_set_css_base(const char *url);
 void html_set_external_css(const char *css, int len);
 
 /* Drawing helpers. */

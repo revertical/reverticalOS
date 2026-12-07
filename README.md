@@ -902,15 +902,28 @@ flattened to text:
 
 - block and inline boxes, whitespace collapsing, word wrapping, left, centred
   and right alignment, `<pre>`, `<br>`, `<hr>`, list markers, tables as rows,
-  images drawn inline (scaled to the available width) and form fields as boxed
-  labels
-- a CSS cascade over tag, `.class` and `#id` selectors, descendant selectors
-  included, with `style=` attributes winning, covering colour, backgrounds,
-  font size and weight, alignment, margins, padding, per-side borders, line
-  height, `display:flex` rows and `display:none`
-- external stylesheets from `<link rel=stylesheet>` are fetched before layout,
-  cut to the first 40 KiB (the rules that carry a page's look come first), and
-  `@media` and other at-rule blocks are skipped cleanly
+  images drawn inline (scaled to the available width) and text fields as white
+  boxes of the height their CSS asks for, with a magnifier icon where a form
+  puts one
+- block metrics: `width`, `max-width` and `height` in px, em and percent,
+  `margin-left/right:auto` centring, padding that insets the children of a box,
+  and `display:block` on an inline tag, so a logo link or a styled span becomes
+  a real box
+- `background-image` and `background` `url()`s are downloaded and painted behind
+  the box that names them, resolved against the stylesheet's own URL; SVG,
+  WOFF and TTF targets are skipped
+- a CSS cascade over tag, `.class` and `#id` selectors applied in those three
+  bands so a class always beats a tag, descendant selectors included, with
+  `style=` attributes winning, covering colour, backgrounds, font size and
+  weight, alignment, margins, padding, per-side borders, line height,
+  `display:flex` rows and `display:none`
+- `position:absolute/fixed` elements are kept out of the flow; an icon inside a
+  form field is painted at the field's edge, and pseudo-class rules
+  (`:hover`, `::placeholder`) never match, so a hover colour cannot win
+- external stylesheets from `<link rel=stylesheet>` are fetched before layout
+  and parsed where they sit; only rules whose classes occur in the document are
+  kept (a typical search page uses 60-70 of 700), and `@media` and other
+  at-rule blocks are skipped cleanly
 - `@font-face` web fonts in TrueType and WOFF are downloaded, unpacked and
   rasterised into a glyph atlas, so `font-family` can name a real downloaded
   face; up to two families per page
@@ -933,8 +946,8 @@ flattened to text:
   terminator is satisfied
 
 Every table is capped (48 KiB of visible text, 8,192 runs, 2,048 lines, 192
-block boxes, 24 images and 400 CSS rules), so a hostile page cannot exhaust
-memory. There is no JavaScript; `about:` pages keep the simple text renderer.
+block boxes, 24 images and 144 CSS rules of up to 768 bytes of declarations),
+so a hostile page cannot exhaust memory. There is no JavaScript; `about:` pages keep the simple text renderer.
 `https://` addresses use the TLS 1.2 client described above.
 
 Images are decoded in `kernel/img.c`: PNG at every bit depth and filter, GIF

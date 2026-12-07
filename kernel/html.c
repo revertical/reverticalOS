@@ -26,10 +26,10 @@
 
 HtmlPage html_page;
 
-#define CSS_SRC_MAX    40960
-#define CSS_RULE_MAX     400
+#define CSS_SRC_MAX     (16 * 1024)
+#define CSS_RULE_MAX     144
 #define CSS_SEL_MAX       96
-#define CSS_DECL_MAX     256
+#define CSS_DECL_MAX     768
 #define TAG_MAX           48
 #define WORD_MAX         240
 
@@ -277,6 +277,10 @@ static int color_parse(const char *v, int n, u32 *out)
 /* Layout width, needed while resolving percentage lengths. */
 static int W_REF;
 
+/* The page's URL, for resolving the resources a style names. */
+static char g_base[HTML_URL_MAX];
+static char g_css_base[HTML_URL_MAX];
+
 /* ------------------------------------------------------------------------- */
 /*  Computed style                                                            */
 /* ------------------------------------------------------------------------- */
@@ -302,6 +306,13 @@ typedef struct {
     u8  has_border;
     u8  bsides;      /* 1 top, 2 bottom, 4 left, 8 right */
     u8  family;      /* 0 = built-in face, else a loaded web font */
+    u16 w, h;        /* explicit width and height, 0 = from content */
+    u16 bg_img;      /* 1-based resource image painted as a background */
+    u8  center;      /* margin-left/right: auto */
+    u8  hide_text;   /* text-indent: -9999px, or font-size: 0 */
+    u8  blockify;    /* display:block on a tag that is inline by default */
+    u8  abs;         /* position:absolute/fixed: out of the flow */
+    u16 shift;       /* horizontal offset added by the enclosing boxes */
 } Style;
 
 static int eff_font(const Style *s)
@@ -330,6 +341,10 @@ static void block_reset(Style *s)
 {
     s->margin_top = 0;
     s->margin_bottom = 0;
+    s->w = 0;
+    s->h = 0;
+    s->center = 0;
+    s->bg_img = 0;
     s->pad_l = 0;
     s->pad_r = 0;
     s->max_w = 0;
@@ -351,6 +366,7 @@ typedef struct {
     u8  list_kind;    /* 0 none, 1 ul, 2 ol */
     u16 list_i;
     u16 block_id;
+    int w_ref;        /* the layout width this element was entered with */
 } TagEnt;
 
 static TagEnt stack[TAG_MAX];
@@ -362,7 +378,7 @@ static int sp;
 typedef struct {
     char sel[CSS_SEL_MAX];
     char decl[CSS_DECL_MAX];
-    u8 slen, dlen;
+    u16 slen, dlen;
 } CssRule;
 
 static CssRule css_rules[CSS_RULE_MAX];
@@ -382,6 +398,13 @@ static int size_to_font(int px)
 static int parse_len(const char *v, int n, int base, int *out)
 {
     int i = 0;
+    while (i < n && is_space(v[i]))
+        i++;
+    int neg = 0;
+    if (i < n && v[i] == '-') {
+        neg = 1;
+        i++;
+    }
     while (i < n && !is_digit(v[i]) && v[i] != '.')
         i++;
     if (i >= n)
@@ -389,26 +412,37 @@ static int parse_len(const char *v, int n, int base, int *out)
     int val = 0;
     while (i < n && is_digit(v[i]))
         val = val * 10 + (v[i] - '0'), i++;
-    int unit = i;
+    /* A fractional length is common (2.5454em) and has to survive: keep
+       the digits after the point as parts of one more unit. */
+    int frac = 0, fdiv = 1;
     if (i < n && v[i] == '.') {
         i++;
-        while (i < n && is_digit(v[i]))
+        while (i < n && is_digit(v[i])) {
+            if (fdiv <= 10000) {
+                frac = frac * 10 + (v[i] - '0');
+                fdiv *= 10;
+            }
             i++;
+        }
     }
+    int unit = i;
     while (unit < n && is_space(v[unit]))
         unit++;
     int px = val;
+    int extra = (frac * base + fdiv / 2) / fdiv;   /* rounded */
     if (unit + 1 < n) {
         char a = lower_c(v[unit]), b = lower_c(v[unit + 1]);
         if (a == 'p' && b == 't')
-            px = val * 4 / 3;
+            px = val * 4 / 3 + (frac * 4 + fdiv * 3 / 2) / (fdiv * 3);
         else if (a == 'e' && b == 'm')
-            px = val * base;
+            px = val * base + extra;
         else if (a == 'r' && b == 'e')
-            px = val * base;
+            px = val * base + extra;
     } else if (unit < n && v[unit] == '%') {
-        px = base * val / 100;
+        px = (base * val + extra) / 100;
     }
+    if (neg)
+        px = -px;
     *out = px;
     return 1;
 }
@@ -428,6 +462,65 @@ static int parse_lens(const char *v, int n, int base, int *out, int maxn)
             out[c++] = px;
     }
     return c;
+}
+
+static int ends_ci(const char *s, int n, const char *tail)
+{
+    int tl = (int)strlen(tail);
+    if (n < tl)
+        return 0;
+    for (int i = 0; i < tl; i++)
+        if (lower_c(s[n - tl + i]) != lower_c(tail[i]))
+            return 0;
+    return 1;
+}
+
+/* Pull the first url(...) out of a declaration.  Vector art is skipped: the
+   decoders are raster, and rules that offer a PNG first keep it. */
+static int url_scan(const char *v, int n, char *out, int max)
+{
+    for (int i = 0; i + 4 < n; i++) {
+        if (lower_c(v[i]) != 'u' || lower_c(v[i + 1]) != 'r' ||
+            lower_c(v[i + 2]) != 'l' || v[i + 3] != '(')
+            continue;
+        int j = i + 4;
+        while (j < n && is_space(v[j]))
+            j++;
+        int q = 0;
+        if (j < n && (v[j] == '"' || v[j] == '\'')) {
+            q = v[j];
+            j++;
+        }
+        int s0 = j;
+        while (j < n && (q ? v[j] != q
+                            : (v[j] != ')' && !is_space(v[j]))))
+            j++;
+        int len = j - s0;
+        if (len <= 0)
+            continue;
+        if (ends_ci(v + s0, len, ".svg") || ends_ci(v + s0, len, ".woff") ||
+            ends_ci(v + s0, len, ".woff2") || ends_ci(v + s0, len, ".ttf"))
+            continue;
+        if (len > max - 1)
+            len = max - 1;
+        for (int k = 0; k < len; k++)
+            out[k] = v[s0 + k];
+        out[len] = 0;
+        return 1;
+    }
+    return 0;
+}
+
+static void bg_image_from(Style *st, const char *v, int n)
+{
+    char u[HTML_URL_MAX];
+    if (!url_scan(v, n, u, sizeof(u)))
+        return;
+    char full[HTML_URL_MAX];
+    res_join(g_css_base[0] ? g_css_base : g_base, u, full, sizeof(full));
+    int ix = res_image_index(full);
+    if (ix >= 0)
+        st->bg_img = (u16)(ix + 1);
 }
 
 static void prop_apply(Style *st, const char *p, int pn,
@@ -453,10 +546,21 @@ static void prop_apply(Style *st, const char *p, int pn,
             st->has_bg = 1;
             st->inline_bg = 1;
         }
+        bg_image_from(st, v, vn);
+    } else if (ci_eqn(p, pn, "background-image")) {
+        bg_image_from(st, v, vn);
     } else if (ci_eqn(p, pn, "font-size") || ci_eqn(p, pn, "size")) {
         int px;
-        if (parse_len(v, vn, 13, &px) && px > 0)
-            st->font = (u8)size_to_font(px);
+        if (parse_len(v, vn, 13, &px)) {
+            if (px <= 0)
+                st->hide_text = 1;    /* the classic screen-reader trick */
+            else
+                st->font = (u8)size_to_font(px);
+        }
+    } else if (ci_eqn(p, pn, "text-indent")) {
+        int px;
+        if (parse_len(v, vn, 13, &px) && px <= -1000)
+            st->hide_text = 1;        /* text pushed off the box */
     } else if (ci_eqn(p, pn, "font-family")) {
         /* The first family in the list that is actually loaded wins. */
         int i = 0;
@@ -499,6 +603,12 @@ static void prop_apply(Style *st, const char *p, int pn,
             st->margin_top = top < 0 ? 0 : (u16)top;
             st->margin_bottom = bot < 0 ? 0 : (u16)bot;
         }
+        if (ci_has(v, j - i, "auto"))
+            st->center = 1;
+    } else if (ci_eqn(p, pn, "margin-left") ||
+               ci_eqn(p, pn, "margin-right")) {
+        if (ci_has(v, j - i, "auto"))
+            st->center = 1;
     } else if (ci_eqn(p, pn, "margin-top")) {
         int px;
         if (parse_len(v, vn, 13, &px))
@@ -533,7 +643,24 @@ static void prop_apply(Style *st, const char *p, int pn,
         else if (ci_eqn(p, pn, "border-bottom")) side = 2;
         else if (ci_eqn(p, pn, "border-left")) side = 4;
         else if (ci_eqn(p, pn, "border-right")) side = 8;
-        if (ci_has(v, j - i, "none") || ci_has(v, j - i, "0")) {
+        /* "none", "0", "0px": no border.  A width such as "1px" must not be
+           mistaken for zero just because its colour has a 0 in it. */
+        int none = ci_eqn(v, j - i, "none");
+        int zero = 0;
+        {
+            int k = i;
+            while (k < j && is_space(v[k])) k++;
+            if (k < j && v[k] == '0') {
+                zero = 1;
+                for (int t = k + 1; t < j; t++) {
+                    char c = lower_c(v[t]);
+                    if (c != 'p' && c != 'x' && c != 'e' && c != 'm' &&
+                        c != 'r' && c != ' ' && c != '0' && c != '.')
+                        zero = 0;
+                }
+            }
+        }
+        if (none || zero) {
             st->bsides &= (u8)~side;
         } else {
             st->bsides |= (u8)side;
@@ -552,8 +679,15 @@ static void prop_apply(Style *st, const char *p, int pn,
             st->line_h = (u16)px;
     } else if (ci_eqn(p, pn, "width") || ci_eqn(p, pn, "max-width")) {
         int px;
-        if (parse_len(v, vn, W_REF, &px) && px > 0)
+        if (parse_len(v, vn, W_REF, &px) && px > 0) {
             st->max_w = (u16)px;
+            if (ci_eqn(p, pn, "width"))
+                st->w = (u16)px;
+        }
+    } else if (ci_eqn(p, pn, "height")) {
+        int px;
+        if (parse_len(v, vn, 13, &px) && px > 0 && px < 4096)
+            st->h = (u16)px;
     } else if (ci_eqn(p, pn, "display")) {
         if (ci_has(v, j - i, "none")) {
             st->hidden = 1;
@@ -561,10 +695,16 @@ static void prop_apply(Style *st, const char *p, int pn,
             st->row = 1;
             if (ci_has(v, j - i, "inline"))
                 st->iblock = 1;
+        } else if (ci_has(v, j - i, "block")) {
+            st->blockify = 1;
         } else if (ci_has(v, j - i, "inline") ||
                    ci_has(v, j - i, "table-cell")) {
             st->iblock = 1;
         }
+    } else if (ci_eqn(p, pn, "position")) {
+        if (ci_has(v, j - i, "absolute") || ci_has(v, j - i, "fixed") ||
+            ci_has(v, j - i, "sticky"))
+            st->abs = 1;
     } else if (ci_eqn(p, pn, "white-space")) {
         if (ci_has(v, j - i, "pre"))
             st->pre = 1;
@@ -621,7 +761,12 @@ static int compound_match(const char *sel, int n, const char *tag,
 
     int end = n;
     for (int k = i; k < n; k++) {
-        if (sel[k] == ':' || sel[k] == '[') { end = k; break; }
+        /* A pseudo-class or pseudo-element (:hover, ::placeholder) names a
+           state this browser does not have: the rule never applies.  An
+           attribute test is left for the element itself to decide. */
+        if (sel[k] == ':')
+            return 0;
+        if (sel[k] == '[') { end = k; break; }
     }
     if (i >= end)
         return 0;
@@ -726,14 +871,17 @@ static void css_add_rule(const char *sel, int sl, const char *d, int dl)
 {
     if (css_count >= CSS_RULE_MAX || sl <= 0 || dl <= 0)
         return;
+    /* A site stylesheet is mostly rules for pages this is not. */
+    if (!res_sel_relevant(sel, sl))
+        return;
     CssRule *r = &css_rules[css_count];
     int k = 0;
     while (k < sl && k < CSS_SEL_MAX - 1) { r->sel[k] = sel[k]; k++; }
-    r->slen = (u8)k;
+    r->slen = (u16)k;
     r->sel[k] = 0;
     k = 0;
     while (k < dl && k < CSS_DECL_MAX - 1) { r->decl[k] = d[k]; k++; }
-    r->dlen = (u8)k;
+    r->dlen = (u16)k;
     r->decl[k] = 0;
     css_count++;
 }
@@ -775,12 +923,31 @@ static void css_parse(const char *s, int n)
     }
 }
 
+/* 0 for a rule that only names tags, 1 when a class is involved, 2 for an
+   id.  Applying the three bands in turn is the part of the cascade that
+   matters: a class always beats a tag, whatever the order. */
+static int sel_weight(const char *sel)
+{
+    int w = 0;
+    for (int i = 0; sel[i]; i++) {
+        if (sel[i] == '#')
+            return 2;
+        if (sel[i] == '.')
+            w = 1;
+    }
+    return w;
+}
+
 static void css_apply(Style *st, const char *tag, const char *cls,
                       const char *id)
 {
-    for (int i = 0; i < css_count; i++) {
-        if (sel_match(css_rules[i].sel, tag, cls, id))
-            decls_apply(st, css_rules[i].decl, css_rules[i].dlen);
+    for (int band = 0; band < 3; band++) {
+        for (int i = 0; i < css_count; i++) {
+            if (sel_weight(css_rules[i].sel) != band)
+                continue;
+            if (sel_match(css_rules[i].sel, tag, cls, id))
+                decls_apply(st, css_rules[i].decl, css_rules[i].dlen);
+        }
     }
 }
 
@@ -790,9 +957,20 @@ static void css_apply(Style *st, const char *tag, const char *cls,
 static const char *g_src;
 static int g_len;
 
-static char g_base[HTML_URL_MAX];
 static const char *ext_css;
 static int ext_css_len;
+
+/* Background images named by a stylesheet resolve against the stylesheet's
+   own URL, which is often a different host from the page. */
+void html_set_css_base(const char *url)
+{
+    int k = 0;
+    while (url && url[k] && k < HTML_URL_MAX - 1) {
+        g_css_base[k] = url[k];
+        k++;
+    }
+    g_css_base[k] = 0;
+}
 
 void html_set_base(const char *url)
 {
@@ -872,7 +1050,7 @@ static void begin_line(const Style *st)
     line_y = cur_y + pending_gap;
     pending_gap = 0;
     line_avail = style_avail(st);
-    line_x0 = (int)st->indent + (int)st->pad_l;
+    line_x0 = (int)st->indent + (int)st->shift + (int)st->pad_l;
     line_align = st->align;
     line_block = cur_block;
 }
@@ -964,6 +1142,8 @@ static void append_run(const Style *st, const char *s, int n)
 
 static void place_text(const Style *st, const char *s, int n)
 {
+    if (st->hide_text)
+        return;
     int font = eff_font(st);
     int guard = 0;
     int pos = 0;
@@ -1033,16 +1213,29 @@ static void word_push(char c)
 /* ------------------------------------------------------------------------- */
 /*  Block boxes                                                               */
 /* ------------------------------------------------------------------------- */
-static int block_new(const Style *st)
+/* The box a block occupies: the parent offers ``W_REF - indent`` pixels,
+   which a max-width, an explicit width and margin:auto reshape. */
+static void block_metrics(const Style *st, int *off, int *out_w)
+{
+    int avail = W_REF - (int)st->indent;
+    if (avail < 32) avail = 32;
+    int w = avail;
+    if (st->max_w && (int)st->max_w < w) w = (int)st->max_w;
+    if (st->w && (int)st->w < w) w = (int)st->w;
+    if (w < 32) w = 32;
+    int o = st->center ? (avail - w) / 2 : 0;
+    *off = o < 0 ? 0 : o;
+    *out_w = w;
+}
+
+static int block_new(const Style *st, int off, int w)
 {
     if (html_page.block_count >= HTML_BLOCKS_MAX)
         return 0;
     HtmlBlock *b = &html_page.blocks[html_page.block_count++];
-    int w = W_REF - (int)st->indent;
-    if (w < 32) w = 32;
     b->y = cur_y;
     b->h = 0;
-    b->x = st->indent;
+    b->x = (u16)(st->indent + st->shift + off);
     b->w = (u16)w;
     b->bg = st->bg;
     b->border = st->border;
@@ -1051,6 +1244,9 @@ static int block_new(const Style *st)
     b->has_bg = st->has_bg;
     b->has_border = st->has_border;
     b->bsides = st->bsides;
+    /* A background image on an auto-height container would be stretched
+       over all of its content; only a box that sizes itself gets one. */
+    b->bg_img = st->h ? st->bg_img : 0;
     return html_page.block_count;   /* 1-based */
 }
 
@@ -1067,8 +1263,15 @@ static void pop_tag(void)
         if (e->block_id) {
             HtmlBlock *b = &html_page.blocks[e->block_id - 1];
             b->h = cur_y - b->y;
+            /* a fixed height wins when the content is shorter */
+            if (b->h < (int)e->st.h) {
+                b->h = e->st.h;
+                if (cur_y < b->y + b->h)
+                    cur_y = b->y + b->h;
+            }
             if (b->h < 0) b->h = 0;
         }
+        W_REF = e->w_ref;
         if (e->st.margin_bottom > pending_gap)
             pending_gap = e->st.margin_bottom;
     }
@@ -1098,6 +1301,7 @@ static void push_tag(const char *name, const Style *st, int is_block,
     while (id && id[k] && k < 31) { e->id[k] = id[k]; k++; }
     e->id[k] = 0;
     e->st = *st;
+    e->w_ref = W_REF;
     e->is_block = (u8)is_block;
     e->row = st->row;
     e->list_kind = 0;
@@ -1485,6 +1689,99 @@ static void open_script_tag(void)
     }
 }
 
+/* An empty text field still has to be visible: draw the box its CSS asks
+   for, as a block, so it gets a background and a border like any other. */
+static int field_block;          /* 1-based block of the last text field */
+
+static void input_field(const Style *st)
+{
+    flush_word();
+    finish_line();
+    ensure_gap();
+    int avail = style_avail(st);
+    int w = st->w ? (int)st->w : (avail > 240 ? 240 : avail);
+    if (w > avail) w = avail;
+    if (w < 32) w = 32;
+    int h = st->h ? (int)st->h : 22;
+    if (h < 18) h = 18;
+    if (h > 64) h = 64;
+
+    Style f = *st;
+    f.bg = 0xFFFFFFu;
+    f.has_bg = 1;
+    f.inline_bg = 0;
+    f.bg_img = 0;
+    f.has_border = 1;
+    f.bsides = 15;
+    f.border = 0xC8D2E4u;
+    /* A field inside a box that already has a background (the white pill of
+       a search form) needs no box of its own: the container is the box. */
+    if (cur_block && html_page.blocks[cur_block - 1].has_bg) {
+        f.has_border = 0;
+        f.bsides = 0;
+    }
+    f.w = (u16)w;
+    f.h = (u16)h;
+
+    int b = block_new(&f, 0, w);
+    if (b) {
+        HtmlBlock *bb = &html_page.blocks[b - 1];
+        bb->h = h;
+        cur_y = bb->y + h;
+        field_block = b;
+    } else {
+        cur_y += h;
+        field_block = 0;
+    }
+    pending_gap = 0;
+}
+
+/* An absolutely positioned icon inside a field (the magnifier of a search
+   box) is not part of the flow, but it is part of the picture: paint it at
+   the field's right edge instead of dropping it. */
+static int field_icon(const Style *st)
+{
+    if (!field_block || !st->bg_img)
+        return 0;
+    HtmlBlock *fb = &html_page.blocks[field_block - 1];
+    if (cur_y != fb->y + fb->h)
+        return 0;                     /* not the field we just drew */
+    /* The icon belongs to the edge of the enclosing box when there is one:
+       a search form reserves its right padding for the button. */
+    HtmlBlock *edge = fb;
+    if (cur_block && cur_block != field_block) {
+        HtmlBlock *cb = &html_page.blocks[cur_block - 1];
+        if (cb->w > fb->w && cb->y <= fb->y)
+            edge = cb;
+    }
+    const Img *pic = res_image_get((int)st->bg_img - 1);
+    if (!pic || pic->w <= 0 || pic->h <= 0)
+        return 0;
+    if (html_page.image_count >= HTML_IMAGES_MAX)
+        return 0;
+    int iw = pic->w, ih = pic->h;
+    int room = (int)fb->h - 6;
+    if (room < 8)
+        room = 8;
+    if (ih > room) {
+        iw = iw * room / ih;
+        ih = room;
+    }
+    if (iw > (int)fb->w / 2) {
+        ih = ih * ((int)fb->w / 2) / iw;
+        iw = (int)fb->w / 2;
+    }
+    if (iw < 1 || ih < 1)
+        return 0;
+    HtmlImage *hi = &html_page.images[html_page.image_count++];
+    hi->x = (i32)edge->x + (i32)edge->w - iw - 4;
+    hi->y = fb->y + (fb->h - ih) / 2;
+    hi->w = (u16)iw;
+    hi->h = (u16)ih;
+    hi->img = (u16)(st->bg_img - 1);
+    return 1;
+}
+
 static void input_label(Style *st, const char *at, int an)
 {
     char v[96];
@@ -1494,15 +1791,31 @@ static void input_label(Style *st, const char *at, int an)
     if (ci_has(type, (int)strlen(type), "hidden"))
         return;
 
+    /* A button's caption is its value; title and placeholder are tooltips
+       and ghost text, and only stand in for a text field's content. */
+    int tl = (int)strlen(type);
+    int is_button = ci_has(type, tl, "submit") || ci_has(type, tl, "reset") ||
+                    ci_has(type, tl, "button") || ci_has(type, tl, "image");
+
     const char *src = 0;
     if (attr_get(at, an, "value", v, sizeof(v)) && v[0])
         src = v;
-    else if (attr_get(at, an, "title", v, sizeof(v)) && v[0])
-        src = v;
-    else if (attr_get(at, an, "placeholder", v, sizeof(v)) && v[0])
-        src = v;
-    else if (attr_get(at, an, "aria-label", v, sizeof(v)) && v[0])
-        src = v;
+    else if (!is_button) {
+        if (attr_get(at, an, "placeholder", v, sizeof(v)) && v[0])
+            src = v;
+        else if (attr_get(at, an, "aria-label", v, sizeof(v)) && v[0])
+            src = v;
+    }
+
+    /* An icon-only submit button is a picture in CSS: the field alone reads
+       correctly without a stray box beside it. */
+    if (is_button && !src)
+        return;
+
+    if (!is_button && !src) {
+        input_field(st);
+        return;
+    }
 
     char label[120];
     int ln = 0;
@@ -1553,6 +1866,7 @@ static void handle_open(const char *name, const char *at, int an)
         pop_tag();
 
     Style st = *cur_style();
+    st.abs = 0;                  /* positioning is not inherited */
     if (is_block)
         block_reset(&st);
 
@@ -1566,6 +1880,26 @@ static void handle_open(const char *name, const char *at, int an)
     int has_href = attr_get(at, an, "href", href, sizeof(href));
 
     style_from_attrs(&st, at, an, style_attr, cls, id, name);
+
+    /* display:block on a tag that is inline by default: a logo link or a
+       styled span is a box like any other. */
+    if (!is_block && st.blockify) {
+        is_block = 1;
+        st.blockify = 0;
+        st.margin_top = 0;
+        st.margin_bottom = 0;
+    }
+
+    /* An absolutely positioned inline element is an overlay: the magnifier
+       in a search field, a badge, a full-card link.  It does not take part
+       in the flow, and stacking it anyway would push the page apart. */
+    if (st.abs) {
+        /* An icon inside the field we just drew is painted there; anything
+           else absolutely positioned is laid out as if it flowed, which is
+           closer to the truth than dropping a whole column of the page. */
+        if (field_icon(&st) || !is_block)
+            st.hidden = 1;
+    }
 
     if (str_eq(name, "a") && has_href && href[0])
         add_link(&st, href);
@@ -1751,15 +2085,21 @@ static void handle_open(const char *name, const char *at, int an)
     }
 
     int block_id = 0;
-    if (is_block && !suppress_break) {
-        flush_word();
-        finish_line();
-        if (st.margin_top > pending_gap)
-            pending_gap = st.margin_top;
-        int has_box = st.has_bg || st.has_border || st.pad_l || st.pad_r;
-        if (has_box) {
-            ensure_gap();
-            block_id = block_new(&st);
+    int boff = 0;
+    int bw = W_REF;
+    if (is_block) {
+        block_metrics(&st, &boff, &bw);
+        if (!suppress_break) {
+            flush_word();
+            finish_line();
+            if (st.margin_top > pending_gap)
+                pending_gap = st.margin_top;
+            int has_box = st.has_bg || st.has_border || st.pad_l ||
+                          st.pad_r || st.w || st.h || st.bg_img;
+            if (has_box) {
+                ensure_gap();
+                block_id = block_new(&st, boff, bw);
+            }
         }
     }
 
@@ -1768,6 +2108,17 @@ static void handle_open(const char *name, const char *at, int an)
 
     push_tag(name, &st, is_block, cls, id);
     if (is_block) {
+        /* Children lay out inside this box, and inside its padding. */
+        int coff = boff, cw = bw;
+        if (block_id) {
+            HtmlBlock *bb = &html_page.blocks[block_id - 1];
+            coff += bb->pad_l;
+            cw -= bb->pad_l + bb->pad_r;
+            if (cw < 32)
+                cw = 32;
+        }
+        stack[sp - 1].st.shift = (u16)(stack[sp - 1].st.shift + coff);
+        W_REF = cw;
         if (block_id)
             stack[sp - 1].block_id = (u16)block_id;
         if (block_id)
@@ -1827,14 +2178,11 @@ static void html_reset(void)
     css_src_len = 0;
 
     /* Linked stylesheets come before the document's own <style> blocks, so
-       the page's rules still win where both match. */
-    if (ext_css && ext_css_len > 0) {
-        int n = ext_css_len < CSS_SRC_MAX - 1 ? ext_css_len : CSS_SRC_MAX - 1;
-        memcpy(css_src, ext_css, (size_t)n);
-        css_src_len = n;
-        css_src[n] = 0;
-        css_parse(css_src, n);
-    }
+       the page's rules still win where both match.  The sheet is parsed
+       where it already sits: it is larger than any copy worth keeping. */
+    if (ext_css && ext_css_len > 0)
+        css_parse(ext_css, ext_css_len);
+
 
     Style base;
     style_base(&base);
