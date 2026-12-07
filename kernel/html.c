@@ -1250,11 +1250,15 @@ static int block_new(const Style *st, int off, int w)
     return html_page.block_count;   /* 1-based */
 }
 
+static void form_pop(void);
+
 static void pop_tag(void)
 {
     if (sp <= 1)
         return;
     TagEnt *e = &stack[sp - 1];
+    if (str_eq(e->name, "form"))
+        form_pop();
     if (e->st.hidden && hidden_depth > 0)
         hidden_depth--;
     if (e->is_block) {
@@ -1693,7 +1697,83 @@ static void open_script_tag(void)
    for, as a block, so it gets a background and a border like any other. */
 static int field_block;          /* 1-based block of the last text field */
 
-static void input_field(const Style *st)
+/* The form a field belongs to, so that Enter can submit it.  Forms do not
+   nest in valid markup, but a stray close tag must not clear the wrong one,
+   hence a small stack. */
+static struct {
+    char action[HTML_URL_MAX];
+} form_stack[4];
+static int form_sp;
+
+static void form_push(const char *at, int an)
+{
+    if (form_sp >= 4)
+        return;
+    char v[HTML_URL_MAX];
+    v[0] = 0;
+    attr_get(at, an, "action", v, sizeof(v));
+    char dec[HTML_URL_MAX];
+    dec[0] = 0;
+    if (v[0])
+        attr_decode(v, (int)strlen(v), dec, sizeof(dec));
+    int k = 0;
+    while (dec[k] && k < HTML_URL_MAX - 1) {
+        form_stack[form_sp].action[k] = dec[k];
+        k++;
+    }
+    form_stack[form_sp].action[k] = 0;
+    form_sp++;
+}
+
+static void form_pop(void)
+{
+    if (form_sp > 0)
+        form_sp--;
+}
+
+/* Remember a text field so a click can put the caret in it. */
+static void field_register(const Style *st, const char *at, int an,
+                           int x, int y, int w, int h)
+{
+    if (html_page.field_count >= HTML_FIELDS_MAX)
+        return;
+    char name[64], value[96], type[24];
+    name[0] = value[0] = type[0] = 0;
+    attr_get(at, an, "name", name, sizeof(name));
+    attr_get(at, an, "value", value, sizeof(value));
+    attr_get(at, an, "type", type, sizeof(type));
+    HtmlField *f = &html_page.fields[html_page.field_count++];
+    memset(f, 0, sizeof(*f));
+    f->x = (u16)x;
+    f->y = y;
+    f->w = (u16)w;
+    f->h = (u16)h;
+    f->password = ci_has(type, (int)strlen(type), "password");
+    int k = 0;
+    char dec[96];
+    if (name[0]) {
+        attr_decode(name, (int)strlen(name), dec, sizeof(dec));
+        for (k = 0; dec[k] && k < (int)sizeof(f->name) - 1; k++)
+            f->name[k] = dec[k];
+        f->name[k] = 0;
+    }
+    if (value[0]) {
+        attr_decode(value, (int)strlen(value), dec, sizeof(dec));
+        for (k = 0; dec[k] && k < (int)sizeof(f->value) - 1; k++)
+            f->value[k] = dec[k];
+        f->value[k] = 0;
+        f->len = (u8)k;
+    }
+    if (form_sp > 0) {
+        for (k = 0; form_stack[form_sp - 1].action[k] && k < HTML_URL_MAX - 1;
+             k++)
+            f->action[k] = form_stack[form_sp - 1].action[k];
+        f->action[k] = 0;
+    }
+    (void)st;
+}
+
+static void input_field(const Style *st, const char *at, int an)
 {
     flush_word();
     finish_line();
@@ -1729,6 +1809,7 @@ static void input_field(const Style *st)
         bb->h = h;
         cur_y = bb->y + h;
         field_block = b;
+        field_register(st, at, an, bb->x, bb->y, bb->w, h);
     } else {
         cur_y += h;
         field_block = 0;
@@ -1806,14 +1887,24 @@ static void input_label(Style *st, const char *at, int an)
         else if (attr_get(at, an, "aria-label", v, sizeof(v)) && v[0])
             src = v;
     }
+    /* A text-like field is a box with an editable value that the browser
+       draws; checkboxes, radios and file pickers stay plain labels. */
+    int is_text = !type[0] || ci_eqn(type, tl, "text") ||
+                  ci_eqn(type, tl, "search") || ci_eqn(type, tl, "email") ||
+                  ci_eqn(type, tl, "url") || ci_eqn(type, tl, "tel") ||
+                  ci_eqn(type, tl, "number") || ci_eqn(type, tl, "password");
+    if (!is_button && is_text) {
+        input_field(st, at, an);
+        return;
+    }
 
     /* An icon-only submit button is a picture in CSS: the field alone reads
        correctly without a stray box beside it. */
     if (is_button && !src)
         return;
 
-    if (!is_button && !src) {
-        input_field(st);
+    if (!is_button) {
+        input_field(st, at, an);
         return;
     }
 
@@ -2017,6 +2108,8 @@ static void handle_open(const char *name, const char *at, int an)
         }
         return;
     }
+    if (str_eq(name, "form"))
+        form_push(at, an);
     if (str_eq(name, "input")) {
         flush_word();
         input_label(&st, at, an);
@@ -2359,6 +2452,17 @@ int html_layout(const char *src, int len, int width)
 /* ------------------------------------------------------------------------- */
 /*  Hit testing                                                               */
 /* ------------------------------------------------------------------------- */
+int html_field_at(int px, int py)
+{
+    for (int i = html_page.field_count - 1; i >= 0; i--) {
+        HtmlField *f = &html_page.fields[i];
+        if (px >= (int)f->x && px < (int)f->x + (int)f->w &&
+            py >= f->y && py < f->y + (int)f->h)
+            return i;
+    }
+    return -1;
+}
+
 const char *html_link_url(int index)
 {
     if (index < 0 || index >= html_page.link_count)

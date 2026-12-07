@@ -19,6 +19,7 @@
 #define HTML_BLOCKS_MAX   192
 #define HTML_LINKS_MAX     96
 #define HTML_IMAGES_MAX    24
+#define HTML_FIELDS_MAX     8
 #define HTML_URL_MAX      192
 
 enum {
@@ -78,6 +79,18 @@ typedef struct {
     u16 img;       /* index into the resource image table */
 } HtmlImage;
 
+/* A text field of a form, kept so that a click can focus it and typing can
+   change what it holds.  The box itself is an ordinary block. */
+typedef struct {
+    i32 y;
+    u16 x, w, h;
+    u8  len;                 /* bytes of value */
+    u8  password;
+    char name[32];
+    char value[72];
+    char action[HTML_URL_MAX];   /* the form's action, as written */
+} HtmlField;
+
 typedef struct {
     char text[HTML_TEXT_MAX];
     int  text_len;
@@ -92,6 +105,8 @@ typedef struct {
     HtmlBlock blocks[HTML_BLOCKS_MAX];
     HtmlImage images[HTML_IMAGES_MAX];
     int  image_count;
+    HtmlField fields[HTML_FIELDS_MAX];
+    int  field_count;
     char links[HTML_LINKS_MAX][HTML_URL_MAX];
 } HtmlPage;
 
@@ -116,5 +131,7 @@ int  html_font_height(int id);
 /* Hit testing: coordinates are relative to the top-left of the page. */
 int  html_hit_link(int px, int py);
 const char *html_link_url(int index);
+/* 0-based index of the text field under a point, or -1. */
+int  html_field_at(int px, int py);
 
 #endif

@@ -893,6 +893,10 @@ toolbar has back, forward and home buttons plus an editable address bar.
 - Click the address bar (or press `Ctrl+L`), type an `http://` URL, press Enter
 - `Esc` leaves the address bar; `PageUp`/`PageDown` and the arrow keys scroll
 - `Home`/`End` jump to the top/bottom; number keys `1`-`8` follow a listed link
+- click a page's text field (or press `Tab` from the address bar) and type
+  into it; the field takes the keystrokes with a caret, `Backspace` edits it,
+  `Tab` moves to the next field on the page, `Esc` leaves it, and `Enter`
+  submits its form as a GET query (`?name=value`) to the form's action
 - `about:home`, `about:net`, `about:wifi` and `about:display` are built-in
   pages; `about:display` reports the active mode, the framebuffer size in MB
   and how an external monitor is driven

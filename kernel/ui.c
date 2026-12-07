@@ -703,6 +703,8 @@ static int browser_hist_pos;
 
 static int browser_focus_url;
 static int browser_url_select;   /* next typed character replaces the URL */
+static int browser_field = -1;   /* text field of the page that has the caret */
+static char browser_base[URL_MAX];  /* absolute URL of the page on screen */
 static int browser_wrap_w;
 static int browser_visible_lines = 12;
 
@@ -1063,6 +1065,7 @@ static void browser_navigate(const char *url, int w, int record)
     }
     browser_url[i] = 0;
     browser_url_select = 0;
+    browser_field = -1;
     browser_scroll = 0;
     browser_img = 0;
     browser_img_pic = 0;
@@ -1079,6 +1082,14 @@ static void browser_navigate(const char *url, int w, int record)
 
     if (starts_with_ci(browser_url, "about:")) {
         browser_html = 0;
+        {
+            int k = 0;
+            while (browser_url[k] && k < (int)sizeof(browser_base) - 1) {
+                browser_base[k] = browser_url[k];
+                k++;
+            }
+            browser_base[k] = 0;
+        }
         browser_about(browser_url);
         int n = 0;
         const char *s = "Local page";
@@ -1253,6 +1264,14 @@ static void browser_navigate(const char *url, int w, int record)
                 base[k] = 0;
             }
 
+            {
+                int k = 0;
+                while (base[k] && k < (int)sizeof(browser_base) - 1) {
+                    browser_base[k] = base[k];
+                    k++;
+                }
+                browser_base[k] = 0;
+            }
             res_reset();
             res_scan(browser_body, r, base);
             res_load(0);
@@ -1491,6 +1510,38 @@ void app_browser_body(int x, int y, int w, int h)
             }
         }
 
+        /* What the page's text fields hold, and the caret in the one that
+           has it.  Drawn after the boxes so the text sits on the white. */
+        for (int i = 0; i < html_page.field_count; i++) {
+            HtmlField *f = &html_page.fields[i];
+            int fy = oy + f->y;
+            if (fy > content_y + content_h || fy + (int)f->h < content_y)
+                continue;
+            char shown[sizeof(f->value)];
+            int n = (int)f->len;
+            for (int k = 0; k < n; k++)
+                shown[k] = f->password ? '*' : f->value[k];
+            shown[n] = 0;
+            const FontDef *ff = html_font(HTML_FONT_BODY);
+            int bx = ox + (int)f->x + S(2);
+            int by = fy + ((int)f->h - (int)ff->line_height) / 2
+                     + (int)ff->ascent;
+            int cx = ox + (int)f->x, cy2 = fy;
+            int cw = (int)f->w, ch2 = (int)f->h;
+            if (cy2 < content_y) { ch2 -= content_y - cy2; cy2 = content_y; }
+            if (cy2 + ch2 > content_y + content_h)
+                ch2 = content_y + content_h - cy2;
+            if (cw > 0 && ch2 > 0)
+                gfx_set_clip(cx, cy2, cw, ch2);
+            text_at(ff, bx, by, shown, 0x24304Au, 240);
+            if (i == browser_field) {
+                int cxp = bx + tw(ff, shown);
+                gfx_fill_rect(cxp, by - (int)ff->ascent, 1,
+                              (int)ff->line_height, 0x24304A);
+            }
+            gfx_set_clip(x, content_y, w, content_h);
+        }
+
         for (int i = 0; i < html_page.image_count; i++) {
             HtmlImage *im = &html_page.images[i];
             int iy = oy + im->y;
@@ -1676,6 +1727,75 @@ static void browser_scroll_step(int delta)
         browser_scroll = 0;
 }
 
+static void browser_resolve(const char *href, char *out, int max);
+
+/* Form data: a byte that means nothing special in a query string, as
+   written. */
+static int url_safe(int c)
+{
+    if (c >= 'a' && c <= 'z') return 1;
+    if (c >= 'A' && c <= 'Z') return 1;
+    if (c >= '0' && c <= '9') return 1;
+    return c == '-' || c == '_' || c == '.' || c == '~';
+}
+
+/* Enter in a page's text field: submit its form.  A form without a method
+   is a GET form, which is what a search box is; a POST form is sent as the
+   same query string, the one difference this browser makes. */
+static void browser_submit_field(int index)
+{
+    if (index < 0 || index >= html_page.field_count)
+        return;
+    HtmlField *f = &html_page.fields[index];
+    char action[URL_MAX], url[URL_MAX];
+    browser_resolve(f->action[0] ? f->action
+                                 : (browser_base[0] ? browser_base : browser_url),
+                    action, sizeof(action));
+    int n = 0;
+    int cut = -1;
+    for (int i = 0; action[i] && n < (int)sizeof(url) - 1; i++) {
+        if (action[i] == '#')
+            break;
+        if (action[i] == '?')
+            cut = n;
+        url[n++] = action[i];
+    }
+    if (cut >= 0)
+        n = cut;
+    url[n] = 0;
+    if (n < (int)sizeof(url) - 1)
+        url[n++] = '?';
+    for (int i = 0; f->name[i] && n < (int)sizeof(url) - 3; i++) {
+        int c = (u8)f->name[i];
+        if (url_safe(c)) {
+            url[n++] = (char)c;
+        } else {
+            const char *hex = "0123456789ABCDEF";
+            url[n++] = '%';
+            url[n++] = hex[(c >> 4) & 15];
+            url[n++] = hex[c & 15];
+        }
+    }
+    if (n < (int)sizeof(url) - 1)
+        url[n++] = '=';
+    for (int i = 0; i < (int)f->len && n < (int)sizeof(url) - 4; i++) {
+        int c = (u8)f->value[i];
+        if (c == ' ') {
+            url[n++] = '+';
+        } else if (url_safe(c)) {
+            url[n++] = (char)c;
+        } else {
+            const char *hex = "0123456789ABCDEF";
+            url[n++] = '%';
+            url[n++] = hex[(c >> 4) & 15];
+            url[n++] = hex[c & 15];
+        }
+    }
+    url[n] = 0;
+    browser_field = -1;
+    browser_navigate(url, wins[APP_BROWSER].w - S(28), 1);
+}
+
 /* Resolve an href from the current page into an absolute URL. */
 static void browser_resolve(const char *href, char *out, int max)
 {
@@ -1686,13 +1806,14 @@ static void browser_resolve(const char *href, char *out, int max)
         out[n] = 0;
         return;
     }
+    const char *base = browser_base[0] ? browser_base : browser_url;
+
     if (!href[0] || href[0] == '#') {
-        while (browser_url[n] && n < max - 1) { out[n] = browser_url[n]; n++; }
+        while (base[n] && n < max - 1) { out[n] = base[n]; n++; }
         out[n] = 0;
         return;
     }
 
-    const char *base = browser_url;
     int auth = 0;
     for (int i = 0; base[i]; i++) {
         if (base[i] == ':' && base[i + 1] == '/' && base[i + 2] == '/') {
@@ -1797,6 +1918,7 @@ static int app_browser_click(int x, int y, int w, int h, int mx, int my)
     if (mx >= ubx && mx < ubx + ubw && my >= y + S(4) && my < y + S(30)) {
         browser_focus_url = 1;
         browser_url_select = 1;
+        browser_field = -1;
         return 1;
     }
     if (mx >= x + w - S(2) - dlb_w && mx < x + w - S(2) &&
@@ -1827,8 +1949,16 @@ static int app_browser_click(int x, int y, int w, int h, int mx, int my)
         int cy = y + S(56);
         int ch = h - S(56) - S(6);
         if (my >= cy && my < cy + ch) {
-            int li = html_hit_link(mx - (x + S(4)), my - cy + browser_scroll);
+            int px = mx - (x + S(4));
+            int py = my - cy + browser_scroll;
+            int fi = html_field_at(px, py);
             browser_focus_url = 0;
+            if (fi >= 0) {
+                browser_field = fi;
+                return 1;
+            }
+            browser_field = -1;
+            int li = html_hit_link(px, py);
             if (li >= 0) {
                 char url[URL_MAX];
                 browser_resolve(html_link_url(li), url, sizeof(url));
@@ -4895,6 +5025,32 @@ static int ui_keyboard(void)
             continue;
         }
 
+        if (window_visible(APP_BROWSER) && zorder[0] == APP_BROWSER &&
+            browser_field >= 0 && browser_html &&
+            browser_field < html_page.field_count) {
+            HtmlField *f = &html_page.fields[browser_field];
+            int lim = (int)sizeof(f->value) - 1;
+            if (c == '\n') {
+                browser_submit_field(browser_field);
+            } else if (c == '\b') {
+                if (f->len > 0)
+                    f->value[--f->len] = 0;
+            } else if (c == KEY_ESC) {
+                browser_field = -1;
+            } else if (c == KEY_TAB) {
+                /* the next field of the page, wrapping round */
+                int n = html_page.field_count;
+                if (n > 0)
+                    browser_field = (browser_field + 1) % n;
+            } else if (c >= 0x20 && c < 0x7F) {
+                if ((int)f->len < lim) {
+                    f->value[f->len++] = (char)c;
+                    f->value[f->len] = 0;
+                }
+            }
+            continue;
+        }
+
         if (window_visible(APP_SETTINGS) && zorder[0] == APP_SETTINGS &&
             wifi_focus) {
             int n = (int)strlen(wifi_pass);
@@ -4933,6 +5089,12 @@ static int ui_keyboard(void)
             break;
         case KEY_ESC:
             browser_focus_url = 0;
+            browser_field = -1;
+            break;
+        case KEY_TAB:
+            /* put the caret in the page's first field, for a keyboard-only
+               way in and for a page whose field was not clicked */
+            browser_field = (browser_html && html_page.field_count > 0) ? 0 : -1;
             break;
         default:
             if (c >= '1' && c <= '8')
