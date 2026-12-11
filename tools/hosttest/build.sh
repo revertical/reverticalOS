@@ -14,3 +14,20 @@ $CC -O2 -std=gnu11 -Wall -Wextra -Wno-unused-parameter \
 $CC -O1 -std=gnu11 -Ikernel -o build/js_test \
     tools/hosttest/js_test.c kernel/js.c
 ./build/js_test
+
+# The .rvpkg reader is pure apart from the extract step, which the host test
+# compiles out; the packer is exercised by a round trip.
+$CC -O1 -std=gnu11 -Wall -Wextra -Wno-unused-parameter -DRVPKG_NO_INSTALL \
+    -Ikernel -o build/rvpkg_test \
+    tools/hosttest/rvpkg_test.c kernel/rvpkg.c
+./build/rvpkg_test
+
+tmp=$(mktemp -d)
+mkdir -p "$tmp/root/System/Apps"
+printf 'hello' > "$tmp/root/System/Apps/hello.txt"
+python3 tools/rvpkg.py create "$tmp/root" -o "$tmp/demo.rvpkg" \
+    --name "Host test" --version 1.0 >/dev/null
+python3 tools/rvpkg.py verify "$tmp/demo.rvpkg"
+python3 tools/rvpkg.py extract "$tmp/demo.rvpkg" -o "$tmp/out" >/dev/null
+cmp "$tmp/root/System/Apps/hello.txt" "$tmp/out/System/Apps/hello.txt"
+rm -rf "$tmp"

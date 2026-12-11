@@ -34,6 +34,7 @@
 #include "accounts.h"
 #include "js.h"
 #include "power.h"
+#include "rvpkg.h"
 
 #define APP_COUNT 8
 #define DOCK_APPS 4
@@ -2381,6 +2382,86 @@ static void files_up(void)
     files_refresh();
 }
 
+static void pkg_add(char *buf, int *n, int max, const char *s)
+{
+    while (*s && *n < max - 1)
+        buf[(*n)++] = *s++;
+    buf[*n] = 0;
+}
+
+static void pkg_add_num(char *buf, int *n, int max, u32 v)
+{
+    char digits[12];
+    int k = 0;
+    if (v == 0)
+        digits[k++] = '0';
+    while (v) {
+        digits[k++] = (char)('0' + v % 10);
+        v /= 10;
+    }
+    while (k > 0 && *n < max - 1)
+        buf[(*n)++] = digits[--k];
+    buf[*n] = 0;
+}
+
+static void pkg_describe(const char *path, char *out, int max)
+{
+    RvpkgInfo info;
+    int n = 0;
+    out[0] = 0;
+
+    int rc = rvpkg_info(path, &info);
+    if (rc) {
+        pkg_add(out, &n, max, "This is not a valid package.\n\n");
+        pkg_add(out, &n, max, rvpkg_strerror(rc));
+        return;
+    }
+
+    pkg_add(out, &n, max, "Package: ");
+    pkg_add(out, &n, max, info.name);
+    pkg_add(out, &n, max, "\nVersion: ");
+    pkg_add(out, &n, max, info.version);
+    if (info.author[0]) {
+        pkg_add(out, &n, max, "\nAuthor: ");
+        pkg_add(out, &n, max, info.author);
+    }
+    pkg_add(out, &n, max, "\n");
+    pkg_add_num(out, &n, max, info.count);
+    pkg_add(out, &n, max, " entries, ");
+    char sz[12];
+    fmt_size(sz, info.total_bytes);
+    pkg_add(out, &n, max, sz);
+    pkg_add(out, &n, max, "\n\nThe files install to the paths in the\n"
+            "package, with folders created as needed.\n\n"
+            "Double-click (or press Install) to sideload.");
+}
+
+static void pkg_install(const char *path, const char *name)
+{
+    if (!rvfs_mounted()) {
+        notif_push("A volume is needed to install packages", C_RED);
+        return;
+    }
+
+    RvpkgResult res;
+    int rc = rvpkg_install(path, &res);
+
+    char note[76];
+    int n = 0;
+    if (rc == RVPKG_OK) {
+        pkg_add(note, &n, sizeof(note), "Installed ");
+        pkg_add(note, &n, sizeof(note), res.name[0] ? res.name : name);
+        pkg_add(note, &n, sizeof(note), " (");
+        pkg_add_num(note, &n, sizeof(note), res.files);
+        pkg_add(note, &n, sizeof(note), " files)");
+        files_refresh();
+    } else {
+        pkg_add(note, &n, sizeof(note), "Package failed - ");
+        pkg_add(note, &n, sizeof(note), rvpkg_strerror(rc));
+    }
+    notif_push(note, rc == RVPKG_OK ? C_GREEN : C_RED);
+}
+
 static void files_preview(int index)
 {
     fs_selected = index;
@@ -2393,6 +2474,16 @@ static void files_preview(int index)
         return;
 
     path_copy(fs_preview_name, e->name, sizeof(fs_preview_name));
+
+    char path[192];
+    path_join(path, fs_path, e->name);
+
+    if (has_ext(e->name, "rvpkg")) {
+        fs_preview_kind = 3;
+        pkg_describe(path, fs_preview, sizeof(fs_preview));
+        fs_preview_len = (int)strlen(fs_preview);
+        return;
+    }
 
     if (has_ext(e->name, "rvx") || has_ext(e->name, "lib")) {
         int exe = has_ext(e->name, "rvx");
@@ -2419,8 +2510,6 @@ static void files_preview(int index)
     }
 
     fs_preview_kind = 0;
-    char path[192];
-    path_join(path, fs_path, e->name);
     int n = rvfs_read(path, 0, fs_preview, sizeof(fs_preview) - 1);
     if (n < 0)
         n = 0;
@@ -2438,6 +2527,14 @@ static void files_launch(int index)
 
     char path[192];
     path_join(path, fs_path, e->name);
+
+    if (has_ext(e->name, "rvpkg")) {
+        serial_write("ui: installing ");
+        serial_write(path);
+        serial_write("\r\n");
+        pkg_install(path, e->name);
+        return;
+    }
 
     serial_write("ui: launching ");
     serial_write(path);
@@ -2503,7 +2600,8 @@ static int app_files_click(int x, int y, int w, int h, int mx, int my)
             if (fs_entries[i].type == 2) {
                 fs_last_click_index = -1;
                 files_enter(fs_entries[i].name);
-            } else if (has_ext(fs_entries[i].name, "rvx")) {
+            } else if (has_ext(fs_entries[i].name, "rvx") ||
+                       has_ext(fs_entries[i].name, "rvpkg")) {
                 u64 now = timer_ms();
                 if (fs_last_click_index == i && now - fs_last_click < 600) {
                     fs_last_click_index = -1;
@@ -2612,15 +2710,17 @@ static void app_files_body(int x, int y, int w, int h)
             text_at(&g_font_ui13, pvx + S(12), y + S(112), sub, C_MUTED, 210);
         } else if (fs_preview_len > 0) {
             if (fs_preview_kind) {
-                const char *tag = fs_preview_kind == 1 ? "RVEX" : "RVLB";
+                const char *tag = fs_preview_kind == 1 ? "RVEX" :
+                                  fs_preview_kind == 2 ? "RVLB" : "RVPKG";
+                u32 tagbg = fs_preview_kind == 1 ? 0xE7F0FF :
+                            fs_preview_kind == 2 ? 0xE6FAF9 : 0xEFE8FF;
+                u32 tagfg = fs_preview_kind == 1 ? C_ACCENT :
+                            fs_preview_kind == 2 ? 0x0E9C9E : 0x6B3FD4;
                 int tagw = tw(&g_font_ui13, tag) + S(16);
                 gfx_panel(pvx + S(12), y + S(104), tagw, S(20), S(5),
-                          fs_preview_kind == 1 ? 0xE7F0FF : 0xE6FAF9,
-                          255, fs_preview_kind == 1 ? C_ACCENT : C_TEAL, 200);
+                          tagbg, 255, tagfg, 200);
                 text_center(&g_font_ui13, pvx + S(12) + tagw / 2,
-                            y + S(118), tag,
-                            fs_preview_kind == 1 ? C_ACCENT : 0x0E9C9E,
-                            245);
+                            y + S(118), tag, tagfg, 245);
             }
             draw_wrapped(&g_font_ui13, pvx + S(12), y + S(140), pvw - S(24),
                          fs_preview, 0x4A5670, 230, S(17),
@@ -2669,6 +2769,8 @@ static int dl_image_ok;
 static int dl_image_fail;   /* an image, but too big for the preview buffer */
 static u8 dl_filebuf[DL_FILE_MAX];
 static u32 dl_image_px[DL_IMG_PX];
+static u64 dl_last_click;
+static int dl_last_click_index = -1;
 
 static void dl_refresh(void)
 {
@@ -2682,6 +2784,7 @@ static void dl_refresh(void)
     dl_preview_len = 0;
     dl_image_ok = 0;
     dl_image_fail = 0;
+    dl_last_click_index = -1;
 }
 
 static int dl_is_image(const char *name)
@@ -2692,21 +2795,41 @@ static int dl_is_image(const char *name)
            has_ext(name, "svg");
 }
 
+static void dl_path(int index, char *path, int max)
+{
+    int n = 0;
+    const char *dir = DL_DIR "/";
+    while (dir[n] && n < max - 1) { path[n] = dir[n]; n++; }
+    for (int i = 0; dl_entries[index].name[i] && n < max - 1; i++)
+        path[n++] = dl_entries[index].name[i];
+    path[n] = 0;
+}
+
+static void dl_install(int index)
+{
+    if (index < 0 || index >= dl_count)
+        return;
+    char path[192];
+    dl_path(index, path, sizeof(path));
+    pkg_install(path, dl_entries[index].name);
+}
+
 static void dl_open(int index)
 {
     if (index < 0 || index >= dl_count)
         return;
     char path[192];
-    int n = 0;
-    const char *dir = DL_DIR "/";
-    while (dir[n]) { path[n] = dir[n]; n++; }
-    for (int i = 0; dl_entries[index].name[i] && n < 180; i++)
-        path[n++] = dl_entries[index].name[i];
-    path[n] = 0;
+    dl_path(index, path, sizeof(path));
 
     dl_preview_len = 0;
     dl_image_ok = 0;
     dl_image_fail = 0;
+
+    if (has_ext(dl_entries[index].name, "rvpkg")) {
+        pkg_describe(path, dl_preview, sizeof(dl_preview));
+        dl_preview_len = (int)strlen(dl_preview);
+        return;
+    }
 
     if (has_ext(dl_entries[index].name, "rvx")) {
         if (ui_busy)
@@ -2766,6 +2889,20 @@ static int app_downloads_click(int x, int y, int w, int h, int mx, int my)
     for (int i = 0; i < dl_count && i < maxrows; i++) {
         int yy = ry + i * rh;
         if (mx >= x && mx < x + listw && my >= yy && my < yy + rh) {
+            if (has_ext(dl_entries[i].name, "rvpkg")) {
+                u64 now = timer_ms();
+                if (dl_last_click_index == i && now - dl_last_click < 600) {
+                    dl_last_click_index = -1;
+                    dl_install(i);
+                } else {
+                    dl_last_click_index = i;
+                    dl_last_click = now;
+                    dl_selected = i;
+                    dl_open(i);
+                }
+                return 1;
+            }
+            dl_last_click_index = -1;
             dl_selected = i;
             dl_open(i);
             return 1;
@@ -2779,7 +2916,10 @@ static int app_downloads_click(int x, int y, int w, int h, int mx, int my)
     if (dl_selected >= 0 && dl_selected < dl_count &&
         mx >= pvx + S(12) && mx < pvx + pvw - S(12)) {
         if (my >= by && my < by + S(24)) {
-            dl_open(dl_selected);
+            if (has_ext(dl_entries[dl_selected].name, "rvpkg"))
+                dl_install(dl_selected);
+            else
+                dl_open(dl_selected);
             return 1;
         }
         if (my >= by + S(30) && my < by + S(54)) {
@@ -2915,7 +3055,9 @@ static void app_downloads_body(int x, int y, int w, int h)
 
         int by = y + h - S(96);
         int bw = pvw - S(24);
-        dl_button(pvx + S(12), by, bw, "Open", 0xFFFFFF, C_ACCENT);
+        const char *open_label = has_ext(e->name, "rvpkg") ? "Install"
+                                                             : "Open";
+        dl_button(pvx + S(12), by, bw, open_label, 0xFFFFFF, C_ACCENT);
         dl_button(pvx + S(12), by + S(30), bw, "Copy to /", C_INK, 0xE8F0FE);
         dl_button(pvx + S(12), by + S(60), bw, "Delete", 0xFFFFFF, C_RED);
     } else {

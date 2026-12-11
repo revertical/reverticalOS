@@ -189,6 +189,8 @@ is preferred, and the UI scales with the display height.
   partition table in stage 1
 - RVFS: 4 KiB blocks, 64-byte inodes, 12 direct + 1 indirect block, bitmaps
 - Files app browses the mounted RVFS volume and previews text files
+- Sideloading `.rvpkg` packages: double-click one in Files or Downloads to
+  verify it and extract its files into the volume, creating folders as needed
 - Custom 64-bit module format: `.rvx` executables and `.lib` libraries with
   named imports/exports, RELA-based relocations, private stacks and a kernel API
 - Kernel heap with boundary tags and per-process accounting; cooperative
@@ -1098,6 +1100,37 @@ The **Downloads** app (in the start menu) lists what is there, previews text
 and images, and offers Open, Copy to / and Delete. Files survive a reboot on
 an installed system because they are written to RVFS.
 
+### Package files (`.rvpkg`)
+
+A `.rvpkg` is a single-file sideloading package. Double-click one in the
+Files app, or in Downloads, and the kernel verifies the whole package first
+and then extracts it into the mounted RVFS volume. Paths inside the package
+are relative to the volume root, so a package containing
+`System/Apps/hello.rvx` installs it at `/System/Apps/hello.rvx`; folders are
+created as needed and existing files are replaced.
+
+The container is deliberately simple: a 256-byte header with the package
+name, version and author, a table of entries (path, type, offset, size,
+crc32), then the file data. `kernel/rvpkg.c` checks the header and every path
+before touching the volume, verifies all the checksums, and only then writes
+the files, so a truncated or edited package is refused instead of being
+half-installed. Absolute paths, `..` components and oversized path components
+are rejected.
+
+`tools/rvpkg.py` is the writer and checker:
+
+```sh
+python3 tools/rvpkg.py create build/package -o demo.rvpkg \
+    --name "Demo pack" --version 1.0 --author "you"
+python3 tools/rvpkg.py list demo.rvpkg
+python3 tools/rvpkg.py verify demo.rvpkg
+python3 tools/rvpkg.py extract demo.rvpkg -o /tmp/unpacked
+```
+
+The header, entry table and error behaviour are documented in
+`kernel/rvpkg.h`; `tools/hosttest/rvpkg_test.c` runs the parser over damaged
+headers and paths without booting the OS.
+
 ## Revertical AI
 
 The Revertical AI app is intentionally a designed shell: window, welcome state,
@@ -1173,7 +1206,8 @@ kernel/rvgui.c     module display list, events, scaled window painting
 kernel/js.c        JavaScript engine and DOM-lite bindings
 kernel/ws.c        WebSocket client over TCP and TLS
 kernel/html.c      HTML and CSS parser and layout engine
-kernel/img.c       PNG/GIF/BMP/JPEG decoders
+kernel/img.c       PNG/GIF/BMP/JPEG/WebP/SVG decoders
+kernel/rvpkg.c     .rvpkg package parser, verifier and installer
 kernel/sha256.c    SHA-256, HMAC, HKDF, TLS PRF
 kernel/aes.c       AES-128 and AES-GCM
 kernel/x25519.c    X25519 key exchange
@@ -1183,6 +1217,7 @@ kernel/kbd.c       polled PS/2 keyboard
 apps/*.c           demo modules (rvstd library, hello, systeminfo, testsuite,
                    taskmanager); libs/c and libs/cpp build c.lib and cpp.lib
 tools/rvlink.py    ELF64 -> RVLB/RVEX linker and inspector
+tools/rvpkg.py     .rvpkg package writer, lister, checker and extractor
 tools/genblob.py   embeds the boot chain, loader and modules in the kernel
 tools/mkesp.py     FAT16 EFI System Partition builder
 tools/mkiso.py     ISO 9660 + dual El Torito + hybrid MBR writer
