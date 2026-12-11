@@ -180,7 +180,7 @@ def disk_usable(path):
 def create_live_disk(image):
     image = Path(image)
     if not image.exists():
-        raise SystemExit(f"image not found: {image} (run make first)")
+        raise SystemExit(f"image not found: {image} (run xmake first)")
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     if LIVE_DISK.exists():
         LIVE_DISK.unlink()
@@ -268,7 +268,7 @@ def attach_image(image, keep=False, boot="live"):
 def run_iso(iso, vm_type="gui", fresh_target=False):
     iso = Path(iso)
     if not iso.exists():
-        raise SystemExit(f"ISO not found: {iso} (run make iso first)")
+        raise SystemExit(f"ISO not found: {iso} (run xmake build iso first)")
     ensure_vm()
     ensure_x64_efi()
     detach_media()

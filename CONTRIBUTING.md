@@ -10,16 +10,17 @@ the boot path, and contributions should keep it that way.
 Debian/Ubuntu:
 
 ```sh
-sudo apt install build-essential binutils nasm clang make python3 python3-pil
-make
-make check-iso
+sudo apt install build-essential binutils nasm clang python3 python3-pil
+# xmake: curl -fsSL https://xmake.io/shget.text | bash
+xmake
+xmake build check-iso
 ```
 
-`make` builds the BIOS hard-disk image, the hybrid live ISO and the UEFI
+`xmake` builds the BIOS hard-disk image, the hybrid live ISO and the UEFI
 loader. `python3-pil` (Pillow) is only needed by the asset generator.
 
 Other distributions need the same tools: `nasm`, an x86-64-capable `gcc`,
-GNU `ld` with PE support (`i386pep`), `objcopy`, `clang`, `make` and Python 3
+GNU `ld` with PE support (`i386pep`), `objcopy`, `clang`, `xmake` and Python 3
 with Pillow.
 
 ## Testing
@@ -27,7 +28,7 @@ with Pillow.
 Static image checks:
 
 ```sh
-make check-iso
+xmake build check-iso
 ```
 
 Quick QEMU smoke test (BIOS):
@@ -63,7 +64,7 @@ Real hardware: the ISO is hybrid. `dd` it to a USB stick, disable Secure Boot
 
 - C11, freestanding: no libc, libgcc, SSE or red zone. Keep the kernel inside
   the linker script's limits (the flat binary must stay below 1.5 MiB).
-- 4-space indentation for C and assembly. Tabs in the `Makefile`.
+- 4-space indentation for C and assembly, and for `xmake.lua`.
 - Prefer small, hardware-focused functions and comments that explain the
   register or protocol behaviour, not just the syntax.
 - Python tools should stay close to the standard library; Pillow is the only
@@ -74,7 +75,7 @@ Real hardware: the ISO is hybrid. `dd` it to a USB stick, disable Secure Boot
 ## Pull requests
 
 - Keep a change focused and explain what hardware, firmware or VM you tested.
-- Run `make` and `make check-iso` before opening a PR.
+- Run `xmake` and `xmake build check-iso` before opening a PR.
 - Update the README when behaviour or the build changes.
 - Do not add third-party boot code, and do not copy code with an incompatible
   license.

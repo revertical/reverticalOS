@@ -13,7 +13,7 @@ keyboards, mice and touchscreens, an e1000 network stack and a browser.
 
 ## Run it
 
-`make` produces three bootable artifacts:
+`xmake` produces three bootable artifacts:
 
 - `build/revertical.img` - a raw 32 MiB BIOS hard-disk image
 - `build/revertical.iso` - a live CD with **both** a BIOS El Torito entry and a
@@ -27,7 +27,7 @@ installed disk can be booted by BIOS or UEFI; the installer writes both paths.
 **Live CD (VirtualBox, live hard disk disconnected)**
 
 ```sh
-make
+xmake
 tools/vm.py run-iso --fresh-target
 ```
 
@@ -191,6 +191,15 @@ is preferred, and the UI scales with the display height.
 - Files app browses the mounted RVFS volume and previews text files
 - Custom 64-bit module format: `.rvx` executables and `.lib` libraries with
   named imports/exports, RELA-based relocations, private stacks and a kernel API
+- Kernel heap with boundary tags and per-process accounting; cooperative
+  processes with stacks, sleep, kill and a `ps` table
+- Module GUI: a retained display list, click/key events and a scaled window,
+  used by **taskmanager.rvx** to spawn and kill worker processes
+- `c.lib` (strings, numbers, `qsort`, `printf`, `malloc`) and `cpp.lib`
+  (`new`/`delete`, `rv::String`) so modules can be ordinary C or C++
+- Browser JavaScript: inline `<script>` with functions, closures, arrays,
+  objects, string and array methods, `Math`, `JSON`, timers and DOM-lite field
+  access, plus a `WebSocket` client over `ws://` and `wss://`
 - Intel PRO/1000 (e1000) polling driver for real laptop parts (I218-LM,
   I219-V and ~170 other IDs), ARP, IPv4, ICMP, UDP, DHCP, DNS, TCP and an
   HTTP/1.1 client with GET/POST/PUT/HEAD and chunked decoding, plus a TLS 1.2
@@ -200,8 +209,9 @@ is preferred, and the UI scales with the display height.
   none), plus a simulated station for scan, WPA2-PSK association, PBKDF2/HMAC
   key derivation and a four-way handshake
 - Browser app with an address bar, history, an HTML + CSS layout engine,
-  clickable links, inline PNG/JPEG/GIF/BMP images, downloaded web fonts and a
-  Downloads app for everything the browser saves
+  clickable links, inline PNG/JPEG/GIF/BMP/WebP/SVG images (WebP lossless and
+  lossy key frames, SVG paths, shapes, transforms, strokes and arcs),
+  downloaded web fonts and a Downloads app for everything the browser saves
 - GUI installer in the live environment: create an account, pick a disk, erase,
   write MBR, stage 2, kernel, modules, a FAT16 ESP and a fresh RVFS volume,
   verify, then restart through the power screen
@@ -259,7 +269,7 @@ next             FAT16 ESP (the UEFI El Torito image)
 last             /EFI/BOOT/BOOTX64.EFI and /KERNEL.BIN file data
 ```
 
-The exact LBAs move with the kernel size; `make iso` prints the final map.
+The exact LBAs move with the kernel size; `xmake build iso` prints the final map.
 
 The volume descriptor set is contiguous (16, 17, 18) as ISO 9660 requires; the
 boot catalog follows the terminator. The ISO carries a second El Torito entry
@@ -291,8 +301,8 @@ reach `/Testsuite/panic.rvx`.
 
 The live CD solves this the way a Linux live CD does, with an initramfs:
 `tools/mklive.py` builds a real 256 KiB RVFS volume on the build machine from
-`mkimage.sample_files()`, the Makefile embeds it in `kernel.bin` with
-`objcopy`, and `kernel/livefs.c` registers it as a RAM block device when no
+`mkimage.sample_files()`, the build embeds it in `kernel.bin` with `objcopy`,
+and `kernel/livefs.c` registers it as a RAM block device when no
 on-disk RVFS partition was found. The ordinary RVFS driver mounts it, so the
 Files app, the module loader and the installer all see a normal volume:
 
@@ -381,7 +391,7 @@ completely: the live system is on the CD, and the hard disk is only the
 install target.
 
 ```sh
-make
+xmake
 tools/vm.py run-iso --fresh-target
 ```
 
@@ -498,11 +508,24 @@ Kernel API symbols exported to modules (`kernel/rvapi.c`):
 | `rv_net_ip` | current IPv4 address as text |
 | `rv_wifi_connected` | 1 when the station is associated |
 | `rv_panic` | stop the system with the full-screen panic page |
+| `rv_malloc` / `rv_free` | allocate from the kernel heap; the block is charged to the calling process and released when it exits |
+| `rv_mem_used` | bytes in use in the kernel heap |
+| `rv_proc_spawn` / `rv_proc_exit` | start a cooperative process from a function and an argument, or finish the current one |
+| `rv_proc_yield` / `rv_proc_sleep` | give up the CPU until the next pass, or for a number of milliseconds |
+| `rv_proc_self` / `rv_proc_count` / `rv_proc_info` | the current process id, and a table of live processes |
+| `rv_proc_kill` / `rv_proc_ps` | terminate a process by id, or format the whole table as text |
+| `rv_gui_open` / `rv_gui_close` | open the module window (title, width, height) and close it |
+| `rv_gui_active` / `rv_gui_closed` | whether the window is up, and whether the user pressed its close box |
+| `rv_gui_clear` / `rv_gui_rect` / `rv_gui_frame` / `rv_gui_round` / `rv_gui_line` | the retained display list: background, boxes, frames, pills and rules |
+| `rv_gui_text` / `rv_gui_text_big` | a label in module pixels, small or heading size |
+| `rv_gui_present` / `rv_gui_event` | send the list to the screen, and take the next click/key event |
+| `rv_gui_client` | translate a desktop click into module coordinates |
+| `rv_wait_ms` | sleep while the desktop keeps drawing, so the window stays alive |
 
 Build and inspect modules with:
 
 ```sh
-make apps
+xmake build apps
 python3 tools/rvlink.py inspect build/apps/hello.rvx
 ```
 
@@ -519,6 +542,55 @@ and `rvstd_gcd`; `hello.rvx` imports both the kernel API and that library, so it
 exercises relocation, import resolution and library lookup end to end.
 `systeminfo.rvx` reports uptime, network state, IP address, Wi-Fi state and heap
 allocations.
+
+### Heap and processes
+
+`kernel/mem.c` is a first-fit heap with boundary tags over the memory the
+loader reserves above the kernel image. `kmalloc`, `kzalloc`, `krealloc` and
+`kfree` are the kernel-side interface, and `mem_stats` reports used, free,
+largest free block and fragmentation. Every allocation made through
+`rv_malloc` records the process id, so exiting a process returns everything it
+held even if it forgot to free.
+
+`kernel/proc.c` adds cooperative processes: a process has a name, a stack
+(64 KiB by default), its own heap charges and one of five states (`ready`,
+`running`, `sleep`, `zombie`, `dead`). There is no timer interrupt, so the
+scheduler runs from the desktop loop: `proc_poll()` resumes ready processes one
+at a time, each until it yields (`rv_proc_yield`), sleeps (`rv_proc_sleep`) or
+returns. `proc_kill` frees the stack and every allocation the process owns.
+
+### Module windows
+
+`kernel/rvgui.c` gives a module a real window without letting it touch the
+compositor. A module builds a display list (`rv_gui_rect`, `rv_gui_text`, …),
+calls `rv_gui_present` and loops with `rv_wait_ms`; the desktop keeps handling
+the mouse, the other windows and process scheduling. Coordinates are module
+pixels, scaled to whatever size the window has, and `rv_gui_event` returns
+clicks and key presses already translated into that space. **taskmanager.rvx**
+is built on this: a process table, the heap gauge, and buttons that spawn and
+kill workers from the task manager's own still-loaded image.
+
+### C and C++ libraries
+
+`libs/c/c.c` is a freestanding C library for modules — `memcpy`/`memset`,
+`strlen`/`strcmp`/`strstr`, `atoi`/`strtol`, `qsort`/`bsearch`,
+`malloc`/`free`, `printf`/`snprintf` with `%d %u %x %s %c %p` and width and
+precision. `libs/cpp/cpp.cpp` builds on it with `new`/`delete` (including the
+array and sized forms), and `rv::String` (append, assign, `c_str`, `len`,
+`clear`, copy). Both are ordinary `.lib` modules linked with
+`tools/rvlink.py`; the C library is also allowed to import kernel symbols, so
+its `malloc` calls `rv_malloc` and `printf` can reach the module log:
+
+```sh
+cc  -m64 -ffreestanding -fno-pic -mno-red-zone -c hello.c
+c++ -m64 -ffreestanding -fno-pic -mno-red-zone -fno-exceptions -fno-rtti \
+    -fno-threadsafe-statics -c hello_cpp.cpp
+python3 tools/rvlink.py link hello.o -l build/apps/c.lib -o hello.rvx
+python3 tools/rvlink.py lib  cpp.lib -o build/apps/cpp.lib --allow-imports
+```
+
+`hello_cpp.rvx` exercises the pair: a `rv::String` on the stack, one on the
+heap with `new`, an `int` array with `new[]`, and `printf` output.
 
 ## Input: PS/2, touchpads and USB HID
 
@@ -951,8 +1023,60 @@ flattened to text:
 
 Every table is capped (48 KiB of visible text, 8,192 runs, 2,048 lines, 192
 block boxes, 24 images and 144 CSS rules of up to 768 bytes of declarations),
-so a hostile page cannot exhaust memory. There is no JavaScript; `about:` pages keep the simple text renderer.
-`https://` addresses use the TLS 1.2 client described above.
+so a hostile page cannot exhaust memory. `about:` pages keep the simple text
+renderer. `https://` addresses use the TLS 1.2 client described above.
+
+### JavaScript and WebSocket
+
+Inline `<script>` elements are collected during parsing and executed once the
+page is laid out, so the script already sees the document. The engine in
+`kernel/js.c` is a hand-written lexer, recursive-descent parser and
+tree-walking evaluator with a page-lifetime arena instead of a collector; a
+navigation frees the whole page's objects, environments and closures at once.
+
+- values: numbers are 64-bit integers (there is no floating point in the
+  kernel, so `7/2` is `3`), strings, booleans, `null`, `undefined`, arrays,
+  objects and functions
+- statements: `var`/`let`/`const`, `function` declarations and expressions,
+  `if`/`else`, `for`, `while`, `do`, `return`, `break`, `continue`, blocks,
+  the conditional operator and the usual assignment and update forms
+- expressions: arithmetic, comparison (`==` and `===`), `&&`/`||`,
+  bitwise operators, string concatenation, `typeof`, member and index access,
+  calls, `new`, arrays and object literals
+- built-ins: `String` methods (`length`, `charAt`, `indexOf`, `substring`,
+  `slice`, `split`, `trim`, `toUpperCase`, `toLowerCase`, `replace`,
+  `includes`, `startsWith`, `endsWith`, `repeat`), array methods (`push`,
+  `pop`, `shift`, `unshift`, `join`, `indexOf`, `slice`, `reverse`,
+  `forEach`, `map`), `Math` (`abs`, `floor`, `ceil`, `round`, `sqrt`, `pow`,
+  `min`, `max`, `random`), `JSON.stringify`, `parseInt`, `isNaN`,
+  `setTimeout`, `setInterval`, `clearTimeout`/`clearInterval` and `console`
+- DOM-lite: `document.getElementById` (by id or name), `querySelector('#id')`,
+  `createElement`, and on an element `value`, `textContent`, `innerHTML`,
+  `id`, `name`, `style` and `addEventListener`. A text field's `value` reads
+  and writes the box the browser paints, and `click`, `input` and `submit`
+  listeners fire when the user types in it, presses Enter or tabs into it.
+
+Timers and sockets are pumped from the desktop loop (`js_pump`), never from an
+interrupt, so a script cannot stall the pointer. Loops are capped at a million
+iterations, calls at 64 levels and the arena at 3 MiB; a script that trips any
+of these reports the reason on the serial log and stops, leaving the page up.
+
+`kernel/ws.c` adds `new WebSocket(url)`: `ws://` over plain TCP and `wss://`
+over the same TLS client as HTTPS, an RFC 6455 handshake (masked client
+frames, accept-key check), automatic pong replies, and `onopen`, `onmessage`,
+`onclose` and `onerror`. One socket at a time, which matches the single TLS
+session:
+
+```js
+var ws = new WebSocket("wss://example.com/feed");
+ws.onopen = function () { ws.send("hello"); };
+ws.onmessage = function (e) { console.log(e.data); };
+```
+
+`tools/hosttest/build.sh` compiles the engine against stubs and runs a set of
+scripts (arithmetic, closures, strings, objects, DOM reads and writes, timers,
+JSON, a syntax error and a runaway loop), so a parser regression fails on the
+build host without booting the OS.
 
 Images are decoded in `kernel/img.c`: PNG at every bit depth and filter, GIF
 (including interlaced frames and transparency), BMP 8/24/32-bit and baseline
@@ -982,23 +1106,31 @@ wired up yet. That comes in the next build.
 
 ## Build
 
+The build system is [xmake](https://xmake.io). `xmake` builds everything;
+individual artifacts are separate targets:
+
 ```sh
-make          # rebuild assets + kernel + image + ISO + ESP
-make image    # BIOS hard-disk image only
-make iso      # BIOS + UEFI live CD / USB image only
-make check-iso # validate El Torito, hybrid MBR, FAT image and ISO tree,
-               # and that both loaders and the kernel agree on the display limit
-make check-limits # just the framebuffer-limit check
-make esp      # stand-alone FAT16 ESP image
-make apps     # rebuild .rvx/.lib modules (also done by make)
-make assets   # regenerate visual assets (needs Python 3 + Pillow)
+xmake                   # rebuild assets + kernel + image + ISO + ESP
+xmake build image       # BIOS hard-disk image only
+xmake build iso         # BIOS + UEFI live CD / USB image only
+xmake build check-iso   # validate El Torito, hybrid MBR, FAT image and ISO tree,
+                        # and that both loaders and the kernel agree on the
+                        # display limit
+xmake build check-limits # just the framebuffer-limit check
+xmake build esp         # stand-alone FAT16 ESP image
+xmake build apps        # rebuild .rvx/.lib modules (also done by xmake)
+xmake build assets      # regenerate visual assets (needs Python 3 + Pillow)
+xmake build run         # boot the disk image in QEMU
+xmake build screenshot  # boot the image and grab a screenshot
 ```
 
 Requires `nasm`, an x86-64-capable `gcc`, `ld`, `objcopy`, `clang` (for the
-UEFI PE32+ loader) and Python 3 with Pillow. On Debian/Ubuntu:
+UEFI PE32+ loader), `xmake` and Python 3 with Pillow. On Debian/Ubuntu install
+the compilers from apt and xmake from its install script:
 
 ```sh
-sudo apt install build-essential binutils nasm clang make python3 python3-pil
+sudo apt install build-essential binutils nasm clang python3 python3-pil
+curl -fsSL https://xmake.io/shget.text | bash
 ```
 
 The kernel is freestanding `-m64`/`-mcmodel=small`; no libc, no libgcc. The
@@ -1007,6 +1139,7 @@ freestanding 64-bit division helpers live in `kernel/div64.c`.
 ## Layout
 
 ```
+xmake.lua          the build: boot sectors, loader, assets, modules, images
 boot/stage1.asm    MBR + partition table, loads disk stage 2
 boot/stage2.asm    A20, VBE probe, identity page tables, long-mode entry
                    (-DCDBOOT builds the 2048-byte-sector CD variant)
@@ -1032,15 +1165,23 @@ kernel/rvapi.c     kernel API exported to modules
 kernel/usb.c       polled xHCI, HID descriptors, keyboard/mouse/touch
 kernel/mouse.c     PS/2 mouse, Synaptics/Elan detect, pointer injection
 kernel/e1000.c     Intel PRO/1000 polling driver
-kernel/net.c       ARP/IPv4/ICMP/UDP/DHCP/DNS/TCP/HTTP stack
+kernel/net.c       ARP/IPv4/ICMP/UDP/DHCP/DNS/TCP/HTTP stack, byte streams
 kernel/tls.c       TLS 1.2 client (records, handshake, key schedule)
+kernel/mem.c       boundary-tagged first-fit kernel heap
+kernel/proc.c      cooperative processes, stacks, per-process heap charges
+kernel/rvgui.c     module display list, events, scaled window painting
+kernel/js.c        JavaScript engine and DOM-lite bindings
+kernel/ws.c        WebSocket client over TCP and TLS
+kernel/html.c      HTML and CSS parser and layout engine
+kernel/img.c       PNG/GIF/BMP/JPEG decoders
 kernel/sha256.c    SHA-256, HMAC, HKDF, TLS PRF
 kernel/aes.c       AES-128 and AES-GCM
 kernel/x25519.c    X25519 key exchange
 kernel/wifi.c      PCI radio discovery, demo AP table, WPA2-PSK supplicant
 kernel/sha1.c      SHA-1, HMAC-SHA-1, PBKDF2
 kernel/kbd.c       polled PS/2 keyboard
-apps/*.c           demo modules (rvstd library, hello, systeminfo, testsuite)
+apps/*.c           demo modules (rvstd library, hello, systeminfo, testsuite,
+                   taskmanager); libs/c and libs/cpp build c.lib and cpp.lib
 tools/rvlink.py    ELF64 -> RVLB/RVEX linker and inspector
 tools/genblob.py   embeds the boot chain, loader and modules in the kernel
 tools/mkesp.py     FAT16 EFI System Partition builder
@@ -1048,7 +1189,7 @@ tools/mkiso.py     ISO 9660 + dual El Torito + hybrid MBR writer
 tools/mklive.py    builds the RVFS volume embedded in the kernel
 tools/             asset generator, image builder, RVFS host tool, VM helper
 reverticalos_ui.jpeg  desktop UI design reference (asset build input)
-.github/workflows/build.yml  CI: build the images and run make check-iso
+.github/workflows/build.yml  CI: build the images and run the ISO checks
 ```
 
 ## License
@@ -1058,5 +1199,6 @@ MIT - see `LICENSE`. The Poppins fonts are under the SIL Open Font License 1.1
 
 ## Contributing
 
-See `CONTRIBUTING.md`. In short: build with `make`, run `make check-iso`, keep
+See `CONTRIBUTING.md`. In short: build with `xmake`, run
+`xmake build check-iso`, keep
 both the BIOS and UEFI paths working, and keep the boot stack from scratch.

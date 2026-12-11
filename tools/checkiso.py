@@ -10,7 +10,8 @@ Checks the things a UEFI/BIOS machine looks at before it can boot:
   * the same two files exist in the ISO 9660 tree with identical contents,
   * the hybrid MBR describes the ESP, so USB firmware offers a boot entry.
 
-It does not boot anything; run it after `make iso` to catch builder bugs.
+It does not boot anything; run it after `xmake build iso` to catch builder
+bugs.
 """
 import struct
 import sys
@@ -175,7 +176,7 @@ def main() -> int:
     iso_path = Path(sys.argv[1] if len(sys.argv) > 1
                     else "build/revertical.iso")
     if not iso_path.exists():
-        print(f"{iso_path}: not found (run make iso)")
+        print(f"{iso_path}: not found (run xmake build iso)")
         return 1
     img = iso_path.read_bytes()
     c = Check()

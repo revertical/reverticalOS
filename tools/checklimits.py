@@ -7,8 +7,8 @@ for, which is exactly how a VBox UEFI or OVMF machine (both default to
 1920x1080) used to stop at boot: the UEFI loader accepted 1920x1200 and the
 kernel only had buffers for 1600x1200.
 
-Run by `make check-iso`, so a change to one of the three limits cannot land
-without the other two.
+Run by `xmake build check-iso`, so a change to one of the three limits cannot
+land without the other two.
 """
 import re
 import sys

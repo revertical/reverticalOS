@@ -7,8 +7,8 @@ is no mass-storage driver, only HID).  Without a volume the Files app is empty,
 so /Testsuite/panic.rvx cannot be reached from a live session.
 
 The answer is the one a live CD normally uses: an initramfs.  This script
-builds a real RVFS image here on the build machine, the Makefile embeds it in
-the kernel, and kmain.c registers it as a RAM block device when no on-disk
+builds a real RVFS image here on the build machine, the build embeds it in the
+kernel, and kmain.c registers it as a RAM block device when no on-disk
 RVFS partition was found.  Nothing is simulated: the same filesystem code
 reads it, and writes go to RAM until the next reboot.
 """
