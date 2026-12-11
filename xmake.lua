@@ -397,23 +397,34 @@ target("kernel")
         gen_live(os)
         gen_bootblob(os)
     end)
-    after_build(function (target)
-        local elf = target:targetfile()
+-- The flat kernel binary and the __bss_end check live in their own target.
+-- xmake considers a target "done" once it is linked, which lets dependents
+-- start before an after_build hook has run; a phony target's on_build is
+-- fully ordered before its dependents, so the images always see kernel.bin.
+
+target("kernelbin")
+    set_kind("phony")
+    add_deps("kernel")
+    on_build(function ()
+        local elf = B .. "/kernel"
+        local bin = B .. "/kernel.bin"
         local syms = os.iorunv("nm", { elf })
         local bss = syms:match("(%x+)%s+B%s+__bss_end")
         if bss and tonumber(bss, 16) > 0x4000000 then
             raise("kernel BSS ends at 0x" .. bss ..
                   ", above the UEFI loader reservation (0x4000000)")
         end
-        run(os, "objcopy", { "-O", "binary", elf, B .. "/kernel.bin" })
-        print("kernel.bin: %d bytes", os.filesize(B .. "/kernel.bin"))
+        if stale(bin, { elf }) then
+            run(os, "objcopy", { "-O", "binary", elf, bin })
+        end
+        print("kernel.bin: %d bytes", os.filesize(bin))
     end)
 
 -- Bootable images --------------------------------------------------------
 
 target("image")
     set_kind("phony")
-    add_deps("kernel", "apps")
+    add_deps("kernelbin", "apps")
     on_build(function ()
         py(os, { "tools/mkimage.py",
                  "--stage1", B .. "/stage1.bin", "--stage2", B .. "/stage2.bin",
@@ -424,7 +435,7 @@ target("image")
 -- FAT16 EFI System Partition: /EFI/BOOT/BOOTX64.EFI plus /KERNEL.BIN.
 target("esp")
     set_kind("phony")
-    add_deps("kernel", "loader")
+    add_deps("kernelbin", "loader")
     on_build(function ()
         py(os, { "tools/mkesp.py", "--loader", B .. "/bootx64.efi",
                  "--kernel", B .. "/kernel.bin", "--output", B .. "/esp.img" })
@@ -432,7 +443,7 @@ target("esp")
 
 target("iso")
     set_kind("phony")
-    add_deps("kernel", "esp", "loader")
+    add_deps("kernelbin", "esp", "loader")
     on_build(function ()
         py(os, { "tools/mkiso.py",
                  "--cdstage1", B .. "/cdstage1.bin",
