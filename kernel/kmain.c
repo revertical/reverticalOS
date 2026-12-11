@@ -23,6 +23,8 @@
 #include "idt.h"
 #include "panic.h"
 #include "usb.h"
+#include "mem.h"
+#include "proc.h"
 
 extern u8 __bss_start[];
 extern u8 __bss_end[];
@@ -49,6 +51,24 @@ void kmain(BootInfo *bi)
 
     if (!bi || bi->magic != BOOTINFO_MAGIC)
         panic("bootloader passed invalid BootInfo");
+
+    /* Heap: the RAM the loader found for us, or a conservative fallback just
+       above the kernel's reserved span on the BIOS path, where there is no
+       memory map to consult. */
+    {
+        uintptr_t base;
+        u32 size;
+        if (bi->mem_base >= 0x100000ull && bi->mem_size >= (8ull << 20) &&
+            bi->mem_base + bi->mem_size > (u64)(uintptr_t)__bss_end) {
+            base = (uintptr_t)bi->mem_base;
+            size = (u32)bi->mem_size;
+        } else {
+            base = 0x4000000u;
+            size = 32u * 1024u * 1024u;
+        }
+        mem_init(base, size);
+        proc_init();
+    }
 
     serial_write("Framebuffer: ");
     serial_dec(bi->fb_phys);

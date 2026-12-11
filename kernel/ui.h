@@ -13,4 +13,9 @@ void ui_display_changed(void);
    module).  Safe to call in a loop; re-entrant calls return at once. */
 void ui_pump(void);
 
+/* Module window (see rvgui.h): open and focus a program window of the asked
+   size, and repaint after the frame list changes. */
+void ui_module_window(const char *title, int w, int h);
+void ui_module_refresh(void);
+
 #endif

@@ -238,6 +238,49 @@ static int load_module(const char *path, int want_lib)
         if (!namebuf[0])
             continue;
 
+        /* A symbol with patches is an import.  An executable imports what
+           it calls; a library may import kernel API symbols or symbols from
+           a library loaded before it, so both are resolved here. */
+        if (sym.patch_count) {
+            uintptr_t resolved = find_symbol(namebuf);
+            if (!resolved) {
+                set_error("Unresolved import: ");
+                int e = (int)strlen(error);
+                for (int k = 0; namebuf[k] && e < (int)sizeof(error) - 1; k++)
+                    error[e++] = namebuf[k];
+                error[e] = 0;
+                return -2;
+            }
+
+            for (u32 p = 0; p < sym.patch_count; p++) {
+                RvModulePatch patch;
+                if (read_exact(path, sym.patch_off + p * (u32)sizeof(patch),
+                               &patch, sizeof(patch)) != 0) {
+                    set_error("Cannot read import patch table");
+                    return -1;
+                }
+                u8 size = patch.size == 8 ? 8 : 4;
+                if (patch.offset + size > hdr.image_size) {
+                    set_error("Import patch out of range");
+                    return -1;
+                }
+                u8 *slot = img + patch.offset;
+                if (patch.type == 1) {
+                    rebase_field(slot, size, resolved);
+                } else if (patch.type == 2) {
+                    /* PC-relative call/jump: displacement to the target. */
+                    wr_u32(slot, rd_u32(slot) +
+                            (u32)(resolved - (uintptr_t)slot));
+                } else {
+                    set_error("Unknown import patch type");
+                    return -1;
+                }
+            }
+
+            if (hdr.magic == RVMOD_MAGIC_LIB)
+                continue;               /* an import is not an export */
+        }
+
         if (hdr.magic == RVMOD_MAGIC_LIB) {
             if (sym.value >= hdr.image_size) {
                 set_error("Export out of range");
@@ -245,41 +288,6 @@ static int load_module(const char *path, int want_lib)
             }
             add_symbol(namebuf, base + sym.value);
             continue;
-        }
-
-        uintptr_t resolved = find_symbol(namebuf);
-        if (!resolved) {
-            set_error("Unresolved import: ");
-            int e = (int)strlen(error);
-            for (int k = 0; namebuf[k] && e < (int)sizeof(error) - 1; k++)
-                error[e++] = namebuf[k];
-            error[e] = 0;
-            return -2;
-        }
-
-        for (u32 p = 0; p < sym.patch_count; p++) {
-            RvModulePatch patch;
-            if (read_exact(path, sym.patch_off + p * (u32)sizeof(patch),
-                           &patch, sizeof(patch)) != 0) {
-                set_error("Cannot read import patch table");
-                return -1;
-            }
-            u8 size = patch.size == 8 ? 8 : 4;
-            if (patch.offset + size > hdr.image_size) {
-                set_error("Import patch out of range");
-                return -1;
-            }
-            u8 *slot = img + patch.offset;
-            if (patch.type == 1) {
-                rebase_field(slot, size, resolved);
-            } else if (patch.type == 2) {
-                /* PC-relative call/jump: displacement to the target. */
-                wr_u32(slot, rd_u32(slot) +
-                        (u32)(resolved - (uintptr_t)slot));
-            } else {
-                set_error("Unknown import patch type");
-                return -1;
-            }
         }
     }
 

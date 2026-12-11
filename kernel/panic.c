@@ -249,29 +249,29 @@ static void gfx_screen(const char *reason, u32 vector, u32 error,
             ty += step;
             p = line;
             p = append(p, end, "EAX ");
-            p = append_hex(p, end, f->eax, 8);
+            p = append_hex(p, end, f->rax, 8);
             p = append(p, end, "  EBX ");
-            p = append_hex(p, end, f->ebx, 8);
+            p = append_hex(p, end, f->rbx, 8);
             p = append(p, end, "  ECX ");
-            p = append_hex(p, end, f->ecx, 8);
+            p = append_hex(p, end, f->rcx, 8);
             draw_text(tx, ty, 2, ink, line);
             ty += step;
             p = line;
             p = append(p, end, "EDX ");
-            p = append_hex(p, end, f->edx, 8);
+            p = append_hex(p, end, f->rdx, 8);
             p = append(p, end, "  ESI ");
-            p = append_hex(p, end, f->esi, 8);
+            p = append_hex(p, end, f->rsi, 8);
             p = append(p, end, "  EDI ");
-            p = append_hex(p, end, f->edi, 8);
+            p = append_hex(p, end, f->rdi, 8);
             draw_text(tx, ty, 2, ink, line);
             ty += step;
             p = line;
             p = append(p, end, "EBP ");
-            p = append_hex(p, end, f->ebp, 8);
+            p = append_hex(p, end, f->rbp, 8);
             p = append(p, end, "  ESP ");
-            p = append_hex(p, end, f->esp, 8);
+            p = append_hex(p, end, f->rsp, 8);
             p = append(p, end, "  DS ");
-            p = append_hex(p, end, f->ds, 4);
+            p = append_hex(p, end, f->cs, 4);
             draw_text(tx, ty, 2, ink, line);
         }
     }
@@ -361,11 +361,11 @@ void panic(const char *reason)
 
 void panic_exception(const ExceptionFrame *f)
 {
-    u32 vector = f ? f->vector : 0xFFFFFFFFu;
-    u32 error = f ? f->error : 0;
-    u32 eip = f ? f->eip : 0;
-    u32 cs = f ? f->cs : 0;
-    u32 eflags = f ? f->eflags : 0;
+    u32 vector = f ? (u32)f->vector : 0xFFFFFFFFu;
+    u32 error = f ? (u32)f->error : 0;
+    u32 eip = f ? f->rip : 0;
+    u32 cs = f ? (u32)f->cs : 0;
+    u32 eflags = f ? (u32)f->rflags : 0;
 
     char reason[96];
     char *p = reason;

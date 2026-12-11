@@ -86,6 +86,7 @@ typedef struct {
     u16 x, w, h;
     u8  len;                 /* bytes of value */
     u8  password;
+    char id[24];
     char name[32];
     char value[72];
     char action[HTML_URL_MAX];   /* the form's action, as written */
@@ -111,6 +112,12 @@ typedef struct {
 } HtmlPage;
 
 extern HtmlPage html_page;
+
+/* JavaScript source collected from <script> elements of the current page.
+   The browser evaluates it after layout, once the document is on screen. */
+const char *html_scripts(void);
+int  html_script_len(void);
+void html_script_reset(void);
 
 /* Parse and lay out ``len`` bytes of HTML at ``width`` pixels.  Returns the
    number of lines produced. */

@@ -148,7 +148,7 @@ RELOC_KINDS = {
 
 
 def link(objects: list[Object], exports: list[str], kind: int,
-         name: str, stack: int) -> bytes:
+         name: str, stack: int, allow_imports: bool = False) -> bytes:
     # 1. Lay out allocated sections.
     sections = []
     for obj in objects:
@@ -249,7 +249,7 @@ def link(objects: list[Object], exports: list[str], kind: int,
         if not found:
             raise ElfError(f"export {wanted!r} is not defined")
 
-    if kind == KIND_LIB and imports:
+    if kind == KIND_LIB and imports and not allow_imports:
         raise ElfError("libraries must be self-contained; unresolved: " +
                        ", ".join(sorted(imports)))
     if kind == KIND_EXE:
@@ -280,14 +280,19 @@ def link(objects: list[Object], exports: list[str], kind: int,
         str_offsets[text] = off
         return off
 
+    # Both containers carry imports: an executable imports the functions it
+    # calls, and a library may import kernel API symbols or symbols from a
+    # library loaded before it (c.lib before cpp.lib, for instance).  A symbol
+    # with patches is an import; a library's exports have none.
     sym_entries = []
+    import_entries = []
     if kind == KIND_LIB:
         for sname, value in export_values:
             sym_entries.append((string_off(sname), value, 0, 0))
-    else:
-        for sname, patches in imports.items():
-            string_off(sname)
-            sym_entries.append([string_off(sname), 0, len(patches), 0])
+    for sname, patches in imports.items():
+        syment = [string_off(sname), 0, len(patches), 0]
+        sym_entries.append(syment)
+        import_entries.append((syment, patches))
 
     reloc_off = HDR.size
     sym_off = reloc_off + PATCH.size * len(relocs)
@@ -295,14 +300,11 @@ def link(objects: list[Object], exports: list[str], kind: int,
     patch_off = str_off + len(strings)
 
     patch_blob = bytearray()
-    if kind == KIND_EXE:
-        for se, (sname, patches) in zip(sym_entries, imports.items()):
-            se[3] = patch_off + len(patch_blob)
-            for pos, ptype, width in patches:
-                patch_blob.extend(PATCH.pack(pos, ptype, width, 0))
-        cursor = patch_off + len(patch_blob)
-    else:
-        cursor = patch_off
+    for se, patches in import_entries:
+        se[3] = patch_off + len(patch_blob)
+        for pos, ptype, width in patches:
+            patch_blob.extend(PATCH.pack(pos, ptype, width, 0))
+    cursor = patch_off + len(patch_blob)
 
     image_off = (cursor + 15) & ~15
     checksum = sum(image) & 0xFFFFFFFF
@@ -379,6 +381,10 @@ def main() -> int:
     build = sub.add_parser("lib", help="link an RVLB library")
     build.add_argument("--object", action="append", required=True)
     build.add_argument("--export", action="append", default=[])
+    build.add_argument("--export-all", action="store_true",
+                       help="export every global symbol the object defines")
+    build.add_argument("--allow-imports", action="store_true",
+                       help="let the library call kernel exports")
     build.add_argument("--name", required=True)
     build.add_argument("--output", required=True)
 
@@ -399,7 +405,17 @@ def main() -> int:
     try:
         objects = [Object(Path(p)) for p in args.object]
         if args.cmd == "lib":
-            data = link(objects, args.export, KIND_LIB, args.name, 0)
+            exports = list(args.export)
+            if args.export_all:
+                for obj in objects:
+                    for sym in obj.symbols:
+                        if (sym.name and sym.shndx not in (SHN_UNDEF,
+                                                           SHN_COMMON)
+                                and sym.bind in (1, 2)
+                                and sym.name not in exports):
+                            exports.append(sym.name)
+            data = link(objects, exports, KIND_LIB, args.name, 0,
+                        allow_imports=args.allow_imports)
         else:
             data = link(objects, [], KIND_EXE, args.name, args.stack)
     except ElfError as exc:

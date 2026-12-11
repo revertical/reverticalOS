@@ -32,6 +32,15 @@ typedef struct __attribute__((packed)) BootInfo {
     u64 gop_ptr;        /* EFI_GRAPHICS_OUTPUT_PROTOCOL *, UEFI only */
     u32 mode_w[64];
     u32 mode_h[64];
+
+    /* A stretch of ordinary RAM the kernel may use for its heap.  The UEFI
+       loader picks it from the firmware memory map just before leaving boot
+       services; the BIOS stage 2 fills it in from the E820 map when one is
+       available.  Zero means "use the built-in fallback". */
+    u64 mem_base;
+    u64 mem_size;
+    u32 mem_flags;
+    u32 reserved2;
 } BootInfo;
 
 #define BOOTINFO_BYTES 640u   /* zeroed by both loaders before filling */

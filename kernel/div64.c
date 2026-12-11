@@ -40,3 +40,29 @@ u64 __udivmoddi4(u64 num, u64 den, u64 *rem)
 {
     return udivmod64(num, den, rem);
 }
+
+/* Signed forms too: the JavaScript engine and user modules divide 64-bit
+   signed values, and gcc emits these names for that. */
+long long __divdi3(long long a, long long b)
+{
+    int neg = 0;
+    unsigned long long ua, ub;
+    if (a < 0) { ua = (unsigned long long)(-(a + 1)) + 1u; neg ^= 1; }
+    else ua = (unsigned long long)a;
+    if (b < 0) { ub = (unsigned long long)(-(b + 1)) + 1u; neg ^= 1; }
+    else ub = (unsigned long long)b;
+    unsigned long long q = udivmod64(ua, ub, 0);
+    return neg ? -(long long)q : (long long)q;
+}
+
+long long __moddi3(long long a, long long b)
+{
+    int neg = a < 0;
+    unsigned long long ua = neg ? (unsigned long long)(-(a + 1)) + 1u
+                                : (unsigned long long)a;
+    unsigned long long ub = b < 0 ? (unsigned long long)(-(b + 1)) + 1u
+                                  : (unsigned long long)b;
+    unsigned long long r;
+    udivmod64(ua, ub, &r);
+    return neg ? -(long long)r : (long long)r;
+}

@@ -2010,6 +2010,150 @@ static int url_join(const char *base, const char *loc, char *out, int max)
     return 0;
 }
 
+/* ------------------------------------------------------------------------- */
+/*  Byte streams (WebSocket)                                                  */
+/* ------------------------------------------------------------------------- */
+static struct {
+    TcpConn *conn;
+    int secure;
+} nstream;
+static const char *stream_err = "";
+
+const char *net_stream_error(void) { return stream_err; }
+
+int net_stream_open(const char *host, u16 port, int secure, int timeout_ms)
+{
+    net_stream_close();
+    stream_err = "no network link";
+    if (!host || !host[0])
+        return -1;
+
+    NetIf *ifp = net_wired();
+    if (!ifp || !ifp->up)
+        ifp = net_wifi();
+    if (!ifp || !ifp->up)
+        return -1;
+    if (!ifp->ip) {
+        stream_err = "waiting for a DHCP lease";
+        return -1;
+    }
+
+    stream_err = "host not found";
+    u32 ip = net_resolve(ifp, host, timeout_ms);
+    if (!ip)
+        return -1;
+
+    stream_err = "connection failed";
+    TcpConn *c = tcp_connect(ifp, ip, port, timeout_ms);
+    if (!c)
+        return -1;
+
+    nstream.conn = c;
+    nstream.secure = 0;
+
+    if (secure) {
+        tls_rx.conn = c;
+        tls_rx.pump = timer_ms();
+        tls_rx.deadline = timer_ms() + (u64)timeout_ms;
+        tls_rx.idle = 8000;
+        TlsTransport tr;
+        tr.send = tls_tr_send;
+        tr.recv = tls_tr_recv;
+        tr.now_ms = 0;
+        tr.ctx = 0;
+        if (tls_connect(&tls_session, &tr, host) != 0) {
+            stream_err = "TLS handshake failed";
+            tcp_close(c);
+            nstream.conn = 0;
+            return -1;
+        }
+        nstream.secure = 1;
+    }
+
+    stream_err = "";
+    return 0;
+}
+
+int net_stream_send(const void *data, int len)
+{
+    if (!nstream.conn || len < 0)
+        return -1;
+    if (nstream.secure)
+        return tls_write(&tls_session, data, (u32)len) < 0 ? -1 : 0;
+    tcp_send_data(nstream.conn, data, (u32)len);
+    return 0;
+}
+
+int net_stream_read(void *dst, int max)
+{
+    if (!nstream.conn || max <= 0)
+        return -1;
+
+    TcpConn *c = nstream.conn;
+
+    if (nstream.secure) {
+        TlsConn *t = &tls_session;
+        if (t->app_off < t->app_len) {
+            int n = (int)(t->app_len - t->app_off);
+            if (n > max)
+                n = max;
+            memcpy(dst, t->app + t->app_off, (size_t)n);
+            t->app_off += (u32)n;
+            return n;
+        }
+        if (c->state == TS_CLOSED || c->got_fin || c->got_rst)
+            return -1;
+        if (c->rxlen - c->rxpos <= 0)
+            return 0;
+        /* A complete record is on the wire, so this decrypts at least one
+           frame without waiting for the next packet. */
+        tls_rx.deadline = timer_ms() + 600;
+        int n = tls_read(t, dst, (u32)max);
+        return n < 0 ? -1 : n;
+    }
+
+    tcp_service(c);
+    int n = tcp_read(c, dst, (u32)max);
+    if (n > 0)
+        return n;
+    if (c->state == TS_CLOSED || c->got_fin || c->got_rst)
+        return -1;
+    return 0;
+}
+
+int net_stream_pending(void)
+{
+    if (!nstream.conn)
+        return 0;
+    int n = nstream.conn->rxlen - nstream.conn->rxpos;
+    if (n < 0)
+        n = 0;
+    if (nstream.secure)
+        n += (int)(tls_session.app_len - tls_session.app_off);
+    return n;
+}
+
+int net_stream_alive(void)
+{
+    if (!nstream.conn)
+        return 0;
+    TcpConn *c = nstream.conn;
+    return !(c->state == TS_CLOSED || c->got_rst);
+}
+
+void net_stream_close(void)
+{
+    if (!nstream.conn)
+        return;
+    if (nstream.secure) {
+        tls_rx.conn = nstream.conn;
+        tls_close(&tls_session);
+    }
+    tcp_close(nstream.conn);
+    nstream.conn = 0;
+    nstream.secure = 0;
+}
+
 int net_http_url(const char *url, char *out, int max, char *err, int errlen,
                  int timeout_ms)
 {

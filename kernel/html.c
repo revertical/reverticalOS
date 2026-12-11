@@ -1681,6 +1681,14 @@ static void open_style_tag(void)
     }
 }
 
+#define JS_SRC_MAX 24576
+static char js_src[JS_SRC_MAX];
+static int js_src_len;
+
+const char *html_scripts(void) { return js_src; }
+int html_script_len(void) { return js_src_len; }
+void html_script_reset(void) { js_src_len = 0; if (JS_SRC_MAX) js_src[0] = 0; }
+
 static void open_script_tag(void)
 {
     int start = g_skip_to;
@@ -1690,6 +1698,23 @@ static void open_script_tag(void)
     } else {
         int gt = find_tag_end(g_src, close + 8, g_len);
         g_skip_to = gt + 1;
+    }
+
+    /* Keep the body for the interpreter.  External scripts are skipped:
+       fetching them needs another round trip through the network stack and
+       the pages this browser opens put their code inline. */
+    if (close > start) {
+        int room = JS_SRC_MAX - 1 - js_src_len;
+        int n = close - start;
+        if (n > room)
+            n = room;
+        for (int i = 0; i < n; i++) {
+            char c = g_src[start + i];
+            js_src[js_src_len++] = c;
+        }
+        if (js_src_len < JS_SRC_MAX - 1)
+            js_src[js_src_len++] = '\n';
+        js_src[js_src_len] = 0;
     }
 }
 
@@ -1737,13 +1762,22 @@ static void field_register(const Style *st, const char *at, int an,
 {
     if (html_page.field_count >= HTML_FIELDS_MAX)
         return;
-    char name[64], value[96], type[24];
-    name[0] = value[0] = type[0] = 0;
+    char name[64], value[96], type[24], id[32];
+    name[0] = value[0] = type[0] = id[0] = 0;
     attr_get(at, an, "name", name, sizeof(name));
+    attr_get(at, an, "id", id, sizeof(id));
     attr_get(at, an, "value", value, sizeof(value));
     attr_get(at, an, "type", type, sizeof(type));
     HtmlField *f = &html_page.fields[html_page.field_count++];
     memset(f, 0, sizeof(*f));
+    {
+        int q = 0;
+        while (id[q] && q < (int)sizeof(f->id) - 1) {
+            f->id[q] = id[q];
+            q++;
+        }
+        f->id[q] = 0;
+    }
     f->x = (u16)x;
     f->y = y;
     f->w = (u16)w;
@@ -2285,6 +2319,7 @@ static void html_reset(void)
 int html_layout(const char *src, int len, int width)
 {
     html_reset();
+    html_script_reset();
     W_REF = width;
     html_page.width = width;
     if (!src || len <= 0)

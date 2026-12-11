@@ -80,6 +80,17 @@ int    net_http_post(const char *url, const char *content_type,
                      const char *body, char *out, int max,
                      char *err, int errlen, int timeout_ms);
 
+/* A raw byte stream over TCP or TLS, used by the WebSocket client.  One
+   stream at a time: the TLS session and the receive buffers are static.
+   Reads never block: 0 means "nothing yet", -1 means closed or failed. */
+int  net_stream_open(const char *host, u16 port, int secure, int timeout_ms);
+int  net_stream_send(const void *data, int len);
+int  net_stream_read(void *dst, int max);
+int  net_stream_pending(void);
+int  net_stream_alive(void);
+void net_stream_close(void);
+const char *net_stream_error(void);
+
 const char *net_ip_text(u32 ip);
 const char *net_link_text(void);
 int    net_service(void);

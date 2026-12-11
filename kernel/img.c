@@ -7,6 +7,8 @@
 
 #include "img.h"
 #include "inflate.h"
+#include "svg.h"
+#include "webp.h"
 #include "string.h"
 
 /* Compressed input and the unfiltered PNG rows.  One decode runs at a time,
@@ -48,6 +50,10 @@ int img_format(const u8 *d, int n)
         return IMG_FORMAT_BMP;
     if (n >= 3 && d[0] == 0xFF && d[1] == 0xD8 && d[2] == 0xFF)
         return IMG_FORMAT_JPEG;
+    if (n >= 12 && memcmp(d, "RIFF", 4) == 0 && memcmp(d + 8, "WEBP", 4) == 0)
+        return IMG_FORMAT_WEBP;
+    if (svg_detect(d, n))
+        return IMG_FORMAT_SVG;
     return IMG_FORMAT_NONE;
 }
 
@@ -964,6 +970,10 @@ int img_decode(const u8 *data, int len, u32 *scratch, int scratch_px, Img *out)
         return bmp_decode(data, len, scratch, scratch_px, out);
     case IMG_FORMAT_JPEG:
         return jpg_decode(data, len, scratch, scratch_px, out);
+    case IMG_FORMAT_SVG:
+        return svg_decode(data, len, scratch, scratch_px, out);
+    case IMG_FORMAT_WEBP:
+        return webp_decode(data, len, scratch, scratch_px, out);
     default:
         return 0;
     }

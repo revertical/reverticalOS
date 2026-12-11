@@ -29,7 +29,10 @@
 #include "dl.h"
 #include "wifi.h"
 #include "rvmod.h"
+#include "rvgui.h"
+#include "proc.h"
 #include "accounts.h"
+#include "js.h"
 #include "power.h"
 
 #define APP_COUNT 8
@@ -61,6 +64,7 @@ typedef struct {
     int x, y, w, h;
     int open;
     int minimized;
+    char title[48];
     u64 open_time;
 } Window;
 
@@ -624,6 +628,7 @@ static void toggle_app(int app)
         window_defaults(app);
         w->open = 1;
         w->open_time = ui_now;
+        path_copy(w->title, app_names[app], sizeof(w->title));
     } else if (w->minimized) {
         w->minimized = 0;
         w->open_time = ui_now;
@@ -1285,6 +1290,10 @@ static void browser_navigate(const char *url, int w, int record)
             html_layout(browser_body, r, browser_html_w);
             browser_html = 1;
             browser_scroll = 0;
+            /* The document is laid out, so the page's inline script can run
+               and see its fields.  Timers and sockets keep running from the
+               desktop loop. */
+            js_load(html_scripts(), html_script_len(), browser_url);
             n = 0;
             const char *s = "Loaded ";
             while (s[n]) { browser_status[n] = s[n]; n++; }
@@ -1293,12 +1302,14 @@ static void browser_navigate(const char *url, int w, int record)
             browser_status[n] = 0;
         } else if (r == 0) {
             browser_html = 0;
+            js_reset();
             page_reset();
             page_add_line("Empty page");
             page_add_line("");
             page_add_line("The server answered, but sent no page body.");
         } else if (r <= -300) {
             browser_html = 0;
+            js_reset();
             page_reset();
             page_add_line("HTTP error");
             page_add_number("Status ", (u32)(-r));
@@ -1308,6 +1319,7 @@ static void browser_navigate(const char *url, int w, int record)
             page_add_line("Check the address, or try again later.");
         } else {
             browser_html = 0;
+            js_reset();
             page_reset();
             page_add_line("Could not load the page");
             page_add_line("======================");
@@ -1955,6 +1967,7 @@ static int app_browser_click(int x, int y, int w, int h, int mx, int my)
             browser_focus_url = 0;
             if (fi >= 0) {
                 browser_field = fi;
+                js_dom_click(fi);
                 return 1;
             }
             browser_field = -1;
@@ -1988,9 +2001,48 @@ static int app_browser_click(int x, int y, int w, int h, int mx, int my)
 /* ------------------------------------------------------------------------- */
 static char console_title[64] = "Program Output";
 static int console_source = -1;
+static int module_mode;
+
+void ui_module_window(const char *title, int w, int h)
+{
+    Window *win = &wins[APP_CONSOLE];
+    if (!win->open) {
+        window_defaults(APP_CONSOLE);
+        win->open = 1;
+        win->open_time = ui_now;
+    }
+    win->minimized = 0;
+    module_mode = 1;
+    console_source = -1;
+    path_copy(win->title, title && title[0] ? title : "Program",
+              sizeof(win->title));
+    path_copy(console_title, win->title, sizeof(console_title));
+    int ww = S(w) + S(28);
+    int wh = S(h) + S(72);
+    if (ww < S(240)) ww = S(240);
+    if (wh < S(180)) wh = S(180);
+    if (ww > screen_w - S(40)) ww = screen_w - S(40);
+    if (wh > screen_h - S(80)) wh = screen_h - S(80);
+    win->w = ww;
+    win->h = wh;
+    win->x = (screen_w - ww) / 2;
+    win->y = (screen_h - wh) / 2;
+    focus_app(APP_CONSOLE);
+    panels_hidden = 0;
+    notif_open = 0;
+}
+
+void ui_module_refresh(void)
+{
+    ui_pump();
+}
 
 void app_console_body(int x, int y, int w, int h)
 {
+    if (module_mode && rv_gui_active()) {
+        rv_gui_paint(x, y, w, h);
+        return;
+    }
     text_at(&g_font_ui15sb, x + S(2), y + S(18), console_title, C_INK, 245);
 
     if (console_source < 0) {
@@ -2394,7 +2446,13 @@ static void files_launch(int index)
     /* Show the output window before the program runs.  The loader's work and
        the program's own output then appear as they happen, instead of the
        desktop sitting still until _start() returns. */
+    if (module_mode) {
+        rv_gui_close();
+        module_mode = 0;
+    }
     path_copy(console_title, e->name, sizeof(console_title));
+    path_copy(wins[APP_CONSOLE].title, e->name,
+              sizeof(wins[APP_CONSOLE].title));
     console_source = 1;
     if (wins[APP_CONSOLE].open) {
         wins[APP_CONSOLE].minimized = 0;
@@ -2406,6 +2464,13 @@ static void files_launch(int index)
     ui_pump();
 
     int rc = rvmod_run(path);
+    if (module_mode) {
+        /* A program that opened a window has returned: the window goes with
+           it, since its frame list is static and now stale. */
+        rv_gui_close();
+        module_mode = 0;
+        wins[APP_CONSOLE].open = 0;
+    }
     console_source = (rc == 0) ? 1 : 0;
 
     char note[80];
@@ -2623,7 +2688,8 @@ static int dl_is_image(const char *name)
 {
     return has_ext(name, "png") || has_ext(name, "jpg") ||
            has_ext(name, "jpeg") || has_ext(name, "gif") ||
-           has_ext(name, "bmp");
+           has_ext(name, "bmp") || has_ext(name, "webp") ||
+           has_ext(name, "svg");
 }
 
 static void dl_open(int index)
@@ -3760,8 +3826,8 @@ static void draw_window(int app)
         0x3C74FFu
     };
     draw_badge(x + S(24), y + S(26), tints[app], S(6));
-    text_at(&g_font_ui15sb, x + S(40), y + S(31), app_names[app],
-            C_INK, 250);
+    text_at(&g_font_ui15sb, x + S(40), y + S(31),
+            w->title[0] ? w->title : app_names[app], C_INK, 250);
 
     draw_min_button(x + w->w - S(60), y + S(24), min_hover == app);
     draw_close_button(x + w->w - S(30), y + S(24), close_hover == app);
@@ -4844,6 +4910,12 @@ static void handle_click(void)
                 focus_app(app);
                 return;
             }
+            if (app == APP_CONSOLE && module_mode) {
+                module_mode = 0;
+                rv_gui_notify_close();
+                rv_gui_close();
+                console_source = -1;
+            }
             w->open = 0;
             w->minimized = 0;
             drag_app = -1;
@@ -4868,6 +4940,12 @@ static void handle_click(void)
                 focus_app(app);
                 return;
             }
+        }
+        if (app == APP_CONSOLE && module_mode) {
+            focus_app(app);
+            rv_gui_push_event(RV_EV_CLICK,
+                              mx - (w->x + S(14)), my - (w->y + S(58)), 0);
+            return;
         }
         if (app == APP_FILES) {
             int bx = w->x + S(14), by = w->y + S(58);
@@ -5000,6 +5078,11 @@ static int ui_keyboard(void)
             }
             continue;
         }
+        if (module_mode && window_visible(APP_CONSOLE) &&
+            zorder[0] == APP_CONSOLE) {
+            rv_gui_push_event(RV_EV_KEY, 0, 0, c);
+            continue;
+        }
         if (window_visible(APP_INSTALLER) && zorder[0] == APP_INSTALLER &&
             inst_stage == 0) {
             inst_account_key(c);
@@ -5031,21 +5114,27 @@ static int ui_keyboard(void)
             HtmlField *f = &html_page.fields[browser_field];
             int lim = (int)sizeof(f->value) - 1;
             if (c == '\n') {
+                js_dom_submit(browser_field);
                 browser_submit_field(browser_field);
             } else if (c == '\b') {
-                if (f->len > 0)
+                if (f->len > 0) {
                     f->value[--f->len] = 0;
+                    js_dom_input(browser_field, f->value);
+                }
             } else if (c == KEY_ESC) {
                 browser_field = -1;
             } else if (c == KEY_TAB) {
                 /* the next field of the page, wrapping round */
                 int n = html_page.field_count;
-                if (n > 0)
+                if (n > 0) {
                     browser_field = (browser_field + 1) % n;
+                    js_dom_click(browser_field);
+                }
             } else if (c >= 0x20 && c < 0x7F) {
                 if ((int)f->len < lim) {
                     f->value[f->len++] = (char)c;
                     f->value[f->len] = 0;
+                    js_dom_input(browser_field, f->value);
                 }
             }
             continue;
@@ -5390,6 +5479,11 @@ void ui_pump(void)
     ui_now = timer_ms();
     (void)ui_update();
 
+    /* Let background processes run while a module or a page keeps the
+       desktop busy.  proc_poll() refuses to recurse. */
+    proc_poll();
+    js_pump();
+
     ui_render();
     gfx_present();
     scene_pending = 0;
@@ -5414,6 +5508,14 @@ void ui_run(void)
             net_next_ms = ui_now + 8;
             net_service();
         }
+
+        /* Resume cooperative processes: one pass, each runnable process
+           until it yields or sleeps.  No timer interrupt is involved. */
+        proc_poll();
+
+        /* Page timers and WebSocket traffic.  The socket is polled, so this
+           never blocks the pointer. */
+        js_pump();
 
         int dirty = ui_update();
 

@@ -230,7 +230,7 @@ static const EFI_GUID guid_acpi10 =
    the firmware still owns.  keep it in sync with kernel/linker.ld (make
    checks __bss_end against this value). */
 #ifndef KERNEL_RESERVE_END
-#define KERNEL_RESERVE_END 0x2800000ull
+#define KERNEL_RESERVE_END 0x4000000ull
 #endif
 #define BOOTINFO_ADDR 0x7000ull
 #define PAGE_SIZE     4096ull
@@ -260,6 +260,10 @@ typedef struct __attribute__((packed)) {
     u64 gop_ptr;
     u32 mode_w[64];
     u32 mode_h[64];
+    u64 mem_base;
+    u64 mem_size;
+    u32 mem_flags;
+    u32 reserved2;
 } BootInfo;
 
 #define BOOTINFO_MAGIC 0x4F425652u
@@ -715,11 +719,13 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
     }
 
     EFI_STATUS status = 1;
+    UINTN map_len = 0;
     for (int attempt = 0; attempt < 4; attempt++) {
         UINTN size = map_size;
         if (BS->get_memory_map(&size, map, &key, &desc_size,
                                &desc_ver) != EFI_SUCCESS)
             continue;
+        map_len = size;
         status = BS->exit_boot_services(image, key);
         if (status == EFI_SUCCESS)
             break;
@@ -728,6 +734,60 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
         puts8("loader: ExitBootServices failed");
         serial_str("RVEFI: ExitBootServices failed\r\n");
         return 1;
+    }
+
+    /* Pick the largest conventional memory range as the kernel heap.  It is
+       ordinary RAM, it is free of firmware data, and the kernel's identity
+       map covers it.  The loaded image and its BSS are avoided explicitly. */
+    {
+        typedef struct {
+            u32 type;
+            u32 pad;
+            u64 phys;
+            u64 virt;
+            u64 pages;
+            u64 attr;
+        } EfiMemDesc;
+
+        u64 best_base = 0, best_size = 0;
+        u8 *p = (u8 *)map;
+        u8 *end = (u8 *)map + map_len;
+        (void)desc_ver;
+        for (; p + desc_size <= end && desc_size >= sizeof(EfiMemDesc);
+             p += desc_size) {
+            EfiMemDesc *d = (EfiMemDesc *)p;
+            if (d->type != 7)                  /* EfiConventionalMemory */
+                continue;
+            u64 base = d->phys;
+            u64 size = d->pages * 4096ull;
+            if (base + size < base)
+                continue;
+            if (base + size <= 0x2000000ull)   /* keep low memory alone */
+                continue;
+            /* Never hand the kernel memory it is already using. */
+            if (base < 0x4000000ull) {
+                u64 cut = 0x4000000ull - base;
+                if (cut >= size)
+                    continue;
+                base += cut;
+                size -= cut;
+            }
+            if (base >= 0x100000000ull)
+                continue;
+            if (base + size > 0x100000000ull)
+                size = 0x100000000ull - base;
+            if (size > 96ull * 1024 * 1024)
+                size = 96ull * 1024 * 1024;
+            if (size > best_size) {
+                best_base = base;
+                best_size = size;
+            }
+        }
+        if (best_size >= 8ull * 1024 * 1024) {
+            bi->mem_base = best_base;
+            bi->mem_size = best_size;
+            bi->mem_flags = 1;
+        }
     }
 
     serial_str("RVEFI: entering kernel\r\n");
