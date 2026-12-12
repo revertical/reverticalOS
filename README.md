@@ -20,19 +20,30 @@ keyboards, mice and touchscreens, an e1000 network stack and a browser.
   UEFI El Torito entry (own loaders, no GRUB)
 - `build/bootx64.efi` - the UEFI loader, also embedded in the installer
 
-The live CD is the easiest way to test the installer against a second disk:
-boot from the CD, install onto the target disk, then boot that disk alone. The
-installed disk can be booted by BIOS or UEFI; the installer writes both paths.
+There is one hard drive. `run` boots the live system from it; `run-iso` boots
+the CD and treats the same disk as the installer target; `boot-installed` boots
+the disk the installer wrote. The installed disk can be booted by BIOS or UEFI
+because the installer writes both paths.
 
-**Live CD (VirtualBox, live hard disk disconnected)**
+**Hard disk (VirtualBox, one 64 MiB disk)**
 
 ```sh
 xmake
-tools/vm.py run-iso --fresh-target
+tools/vm.py run
 ```
 
-`run-iso` attaches only the 64 MiB target disk on IDE 0 plus the ISO, and sets
-the boot order to DVD first. See [Live CD test](#live-cd-test) below.
+`run` fills `~/.local/share/revertical/revertical.vdi` from
+`build/revertical.img` and boots it on IDE 0.
+
+**Live CD (VirtualBox, the same disk as the install target)**
+
+```sh
+xmake
+tools/vm.py run-iso --fresh-disk
+```
+
+`run-iso` attaches the single disk on IDE 0 plus the ISO, and sets the boot
+order to DVD first. See [Live CD test](#live-cd-test) below.
 
 **Hard disk (VirtualBox, the configuration used for testing)**
 
@@ -356,65 +367,72 @@ screen on the next boot. Volumes without `/System/users` (such as older installs
 skip the login and go straight to the desktop. Installing is destructive -
 everything on the selected disk is replaced.
 
-### Two-disk test
+### Single-disk test
 
-The dev harness attaches two drives automatically:
+The dev harness attaches exactly one hard drive:
 
-| IDE port | Disk | Purpose |
+| IDE | Medium | Purpose |
 |---|---|---|
-| 0 | `revertical-test.vdi` (32 MiB, from the image) | live system, boots first |
-| 1 | `revertical-target.vdi` (64 MiB, blank) | installer target |
+| 0 | `revertical.vdi` (64 MiB) | the system, or the installer target |
+| 1 | `build/revertical.iso` (only with `run-iso`) | live CD |
 
 ```sh
-tools/vm.py run --keep
+tools/vm.py run            # fill the disk from the image and boot it
+tools/vm.py run --keep     # boot whatever is on the disk
 ```
 
-Open the Installer: two disks are listed, the 32 MB one tagged `RUNNING`, and
-the 64 MB blank one. Select the **64 MB** disk and install onto it. Nothing on
-the live disk changes, so the shortcut stays visible and the completion screen
-says *Installed to VBOX HARDDISK* with a note that it is not the boot disk.
+`run` rebuilds the disk from `build/revertical.img` unless `--keep` is given,
+so a plain `run` always starts from the known-good image; `--keep` preserves
+installs and file writes across reboots.
 
-`Restart now` (shown as *Restart live system* when installing to another disk)
-reboots the VM, and the BIOS still boots IDE 0 - the live disk. A guest cannot
-reorder the VM's disks, so boot the disk the installer wrote from the host:
+To exercise the installer, boot the CD and use the same disk as the target:
+
+```sh
+tools/vm.py run-iso --fresh-disk
+```
+
+Open the Installer, choose the username and password, then select the 64 MB
+disk (there is only one) and click *Erase and install* twice. The completion
+screen says *Installed. Eject the CD and boot this disk on its own.* Stop the
+VM and boot the disk alone:
 
 ```sh
 tools/vm.py stop
-tools/vm.py boot-installed   # target alone on IDE 0; live disk/CD detached
+tools/vm.py boot-installed
 ```
 
-The login screen should come up for the account created during installation
-(and the Install ReverticalOS card is gone because the `/System/installed`
-marker exists). Sign in, then Files should show the installed tree.
-`tools/vm.py reset-target` blanks the second disk again, and
-`tools/vm.py repair` rebuilds both disks from `build/revertical.img`.
+The login screen comes up for the account created during installation, the
+Install ReverticalOS card is gone because `/System/installed` exists, and Files
+shows the installed tree. `tools/vm.py reset-disk` blanks the disk again, and
+`tools/vm.py repair` deletes the VM and its media and recreates them from
+`build/revertical.img`.
 
 ### Live CD test
 
-This is the flow that avoids the BIOS "first hard disk always boots" rule
-completely: the live system is on the CD, and the hard disk is only the
-install target.
+This flow keeps the running system off the disk entirely: the live system is on
+the CD and the hard disk is only the install target, which avoids the BIOS
+"first hard disk always boots" rule.
 
 ```sh
 xmake
-tools/vm.py run-iso --fresh-target
+tools/vm.py run-iso --fresh-disk
 ```
 
-`run-iso` attaches **only** the 64 MiB `revertical-target.vdi` on IDE 0 plus
-`build/revertical.iso` on IDE 1, then boots DVD before disk. The 32 MiB live
-disk is not attached at all.
+`run-iso` attaches **only** the 64 MiB `revertical.vdi` on IDE 0 plus
+`build/revertical.iso` on IDE 1, then boots DVD before disk. Without
+`--fresh-disk` it reuses the existing disk, so the installer can reinstall over
+the previous volume.
 
 1. The desktop comes up from the CD with the **Install ReverticalOS** card.
    Files shows no volume, because a CD has no RVFS volume.
 2. Open the Installer. The first page asks for the account you will sign in
-   with; fill in a username, password and confirmation, then continue. The only
-   listed disk is the 64 MB target and nothing is tagged `RUNNING` - the CD is
-   the running system, not a disk.
-3. Select it, click *Erase and install* twice, and wait for *Installation
+   with; fill in a username, password and confirmation, then continue.
+3. The only listed disk is the 64 MB disk and nothing is tagged `RUNNING` -
+   the CD is the running system, not a disk.
+4. Select it, click *Erase and install* twice, and wait for *Installation
    complete*. The completion screen says *Installed. Eject the CD and boot
    this disk on its own.*
-4. Stop the VM, then boot the freshly installed disk with no live disk and no
-   CD attached:
+5. Stop the VM and boot the freshly installed disk with the CD detached:
 
 ```sh
 tools/vm.py stop
@@ -424,19 +442,7 @@ tools/vm.py boot-installed
 The installed system starts at the login screen for the account created in the
 installer. After signing in there is no Install card, and Files shows the
 installer tree (`/Documents`, `/Pictures`, `/System/installed`,
-`/System/users`, `/Users/<your-name>`). This is the same disk the old two-disk
-flow could never reach, because VirtualBox always booted the live disk on IDE 0
-first.
-
-To try again with a blank target:
-
-```sh
-tools/vm.py stop
-tools/vm.py run-iso --fresh-target
-```
-
-`--fresh-target` blanks the 64 MiB disk; without it, the installer can reinstall
-over the previous volume.
+`/System/users`, `/Users/<your-name>`).
 
 ## Accounts, lock, notifications and power
 

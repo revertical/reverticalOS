@@ -48,7 +48,7 @@ qemu-system-x86_64 -m 512 -bios /usr/share/ovmf/OVMF.fd \
 VirtualBox harness:
 
 ```sh
-tools/vm.py run-iso      # live CD + target disk
+tools/vm.py run-iso      # live CD + the single disk
 tools/vm.py boot-installed
 ```
 

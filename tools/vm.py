@@ -2,19 +2,21 @@
 """VirtualBox harness for running ReverticalOS during development.
 
 Usage:
-    tools/vm.py run --keep          # live system on the 32 MiB disk
-    tools/vm.py run-iso             # live CD, no live disk attached
-    tools/vm.py boot-installed      # boot the disk written by the installer
-    tools/vm.py reset-target        # blank the 64 MiB target disk
-    tools/vm.py repair              # rebuild both disks from the image
+    tools/vm.py run                # live system on the single 64 MiB disk
+    tools/vm.py run --keep         # keep whatever is on that disk
+    tools/vm.py run-iso            # live CD, same disk as the install target
+    tools/vm.py boot-installed     # boot the disk the installer wrote
+    tools/vm.py reset-disk         # blank the disk
+    tools/vm.py repair             # rebuild the VM and its disk from the image
     tools/vm.py stop
 
-Disk mode attaches the live system on IDE port 0 and a blank 64 MiB disk on
-port 1. `run-iso` instead attaches only the target disk plus the El Torito
-ISO, so the live hard disk is genuinely disconnected: boot from CD, install
-onto the second disk, then use `boot-installed` to boot that disk alone.
+There is exactly one hard drive: ~/.local/share/revertical/revertical.vdi on
+IDE port 0.  `run` fills it from build/revertical.img, `run-iso` attaches it
+behind the live CD so the installer can write it, and `boot-installed` boots
+it alone.  No second disk and no second storage controller are ever created;
+`repair` removes both if an older harness left them behind.
 
-The disks and the serial log live under ~/.local/share/revertical, so a reboot
+The disk and the serial log live under ~/.local/share/revertical, so a reboot
 that clears /tmp does not leave the VM pointing at a missing file.
 """
 import argparse
@@ -25,14 +27,16 @@ from pathlib import Path
 
 VM_NAME = "ReverticalOS Dev"
 STATE_DIR = Path.home() / ".local/share/revertical"
-LIVE_DISK = STATE_DIR / "revertical-test.vdi"
-TARGET_DISK = STATE_DIR / "revertical-target.vdi"
+DISK = STATE_DIR / "revertical.vdi"
 SERIAL_LOG = STATE_DIR / "revertical-serial.log"
-LIVE_UUID = "5a3c9d61-7f42-4c8e-9b57-000000000001"
-TARGET_MB = 64
+DISK_UUID = "5a3c9d61-7f42-4c8e-9b57-000000000001"
+DISK_MB = 64
 
-# Older builds kept this in /tmp; clean up the registry entry if present.
-LEGACY_VDI = Path("/tmp/opencode/revertical-test.vdi")
+# Older harnesses attached two disks, and even older ones kept the live disk
+# in /tmp.  Their media are closed and deleted by repair().
+OLD_DISKS = (STATE_DIR / "revertical-test.vdi",
+             STATE_DIR / "revertical-target.vdi",
+             Path("/tmp/opencode/revertical-test.vdi"))
 
 
 def run(cmd, check=True, quiet=True):
@@ -64,11 +68,6 @@ def vm_readable():
     return vbm("showvminfo", VM_NAME, check=False).returncode == 0
 
 
-def has_ide_controller():
-    p = vbm("showvminfo", VM_NAME, check=False)
-    return p.returncode == 0 and "'IDE'" in p.stdout
-
-
 def vm_info():
     """Per-VM settings from `showvminfo --machinereadable`, as a dict."""
     p = vbm("showvminfo", VM_NAME, "--machinereadable", check=False)
@@ -78,6 +77,15 @@ def vm_info():
             key, value = line.split("=", 1)
             info[key] = value.strip('"')
     return info
+
+
+def storage_controllers():
+    info = vm_info()
+    names = []
+    for key, value in info.items():
+        if key.startswith("storagecontrollername"):
+            names.append(value)
+    return names
 
 
 def firmware():
@@ -132,6 +140,30 @@ def create_vm():
         "--rtcuseutc", "on")
 
 
+def ensure_ide_controller():
+    if "IDE" not in storage_controllers():
+        vbm("storagectl", VM_NAME, "--name", "IDE", "--add", "ide",
+            "--controller", "PIIX4")
+
+
+def remove_extra_controllers():
+    """Drop SATA/AHCI/NVMe controllers: one disk needs one IDE controller."""
+    for name in storage_controllers():
+        if name == "IDE":
+            continue
+        p = vbm("storagectl", VM_NAME, "--name", name, "--remove", check=False)
+        if p.returncode == 0:
+            continue
+        # A controller with media attached refuses to go; empty it first.
+        for port in (0, 1):
+            for device in (0, 1):
+                for kind in ("hdd", "dvddrive"):
+                    vbm("storageattach", VM_NAME, "--storagectl", name,
+                        "--port", str(port), "--device", str(device),
+                        "--type", kind, "--medium", "none", check=False)
+        vbm("storagectl", VM_NAME, "--name", name, "--remove", check=False)
+
+
 def ensure_vm():
     stop_vm()
     STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -146,9 +178,8 @@ def ensure_vm():
     # Settings that must stay current (the serial log moved out of /tmp).
     vbm("modifyvm", VM_NAME, "--uart1", "0x3F8", "4",
         "--uartmode1", "file", str(SERIAL_LOG), check=False)
-    if not has_ide_controller():
-        vbm("storagectl", VM_NAME, "--name", "IDE", "--add", "ide",
-            "--controller", "PIIX4")
+    remove_extra_controllers()
+    ensure_ide_controller()
     vbm("storagectl", VM_NAME, "--name", "Floppy", "--add", "floppy",
         "--remove", check=False)
 
@@ -169,43 +200,58 @@ def detach_media():
                 vbm("storageattach", VM_NAME, "--storagectl", "IDE",
                     "--port", str(port), "--device", str(device),
                     "--type", kind, "--medium", "none", check=False)
-    for target in (str(LIVE_DISK), str(TARGET_DISK), LIVE_UUID, str(LEGACY_VDI)):
+    stale = (str(DISK), str(DISK_UUID)) + tuple(str(d) for d in OLD_DISKS)
+    for target in stale:
         vbm("closemedium", "disk", target, check=False)
 
 
-def disk_usable(path):
+def forget_disk(path):
+    """Close and delete a VDI, file included, ignoring a missing one."""
+    vbm("closemedium", "disk", str(path), "--delete", check=False)
+    if Path(path).exists():
+        Path(path).unlink()
+
+
+def disk_usable(path=DISK):
     return path.exists() and path.stat().st_size >= 1024 * 1024
 
 
-def create_live_disk(image):
+def create_disk(image):
+    """Fill the single disk with build/revertical.img, padded to DISK_MB."""
     image = Path(image)
     if not image.exists():
         raise SystemExit(f"image not found: {image} (run xmake first)")
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    if LIVE_DISK.exists():
-        LIVE_DISK.unlink()
-    print(f"creating live disk {LIVE_DISK} from {image}")
-    run(["VBoxManage", "convertfromraw", str(image), str(LIVE_DISK),
-         "--format", "VDI"])
+    forget_disk(DISK)
+    raw = STATE_DIR / "revertical-disk.raw"
+    print(f"creating {DISK_MB} MiB disk {DISK} from {image}")
+    try:
+        with open(image, "rb") as src, open(raw, "wb") as out:
+            shutil.copyfileobj(src, out)
+            out.truncate(DISK_MB * 1024 * 1024)
+        run(["VBoxManage", "convertfromraw", str(raw), str(DISK),
+             "--format", "VDI"])
+    finally:
+        if raw.exists():
+            raw.unlink()
     # Stable identity so the VM media registry keeps working across rebuilds.
-    vbm("internalcommands", "sethduuid", str(LIVE_DISK), LIVE_UUID)
+    vbm("internalcommands", "sethduuid", str(DISK), DISK_UUID)
 
 
-def create_target_disk():
+def create_blank_disk():
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    if TARGET_DISK.exists():
-        TARGET_DISK.unlink()
-    print(f"creating blank {TARGET_MB} MiB target disk {TARGET_DISK}")
+    forget_disk(DISK)
+    print(f"creating blank {DISK_MB} MiB disk {DISK}")
     # createmedium registers the medium already, so leave its UUID alone:
     # changing it afterwards would leave an inaccessible registry entry.
-    vbm("createmedium", "disk", "--filename", str(TARGET_DISK),
-        "--size", str(TARGET_MB), "--format", "VDI")
+    vbm("createmedium", "disk", "--filename", str(DISK),
+        "--size", str(DISK_MB), "--format", "VDI")
 
 
-def attach_disk(path, port=0, device=0):
+def attach_disk(port=0, device=0):
     vbm("storageattach", VM_NAME, "--storagectl", "IDE",
         "--port", str(port), "--device", str(device), "--type", "hdd",
-        "--medium", str(path))
+        "--medium", str(DISK))
 
 
 def attach_dvd(iso):
@@ -214,85 +260,57 @@ def attach_dvd(iso):
         "--medium", str(iso))
 
 
-def reset_target(image):
+def reset_disk():
     ensure_vm()
     detach_media()
-    create_target_disk()
-    if not disk_usable(LIVE_DISK):
-        create_live_disk(image)
-    attach_disk(LIVE_DISK, 0)
-    attach_disk(TARGET_DISK, 1)
+    create_blank_disk()
+    attach_disk()
     set_boot_order(False)
-    print(f"target disk reset: {TARGET_DISK} is blank")
+    print(f"disk reset: {DISK} is blank")
 
 
-def attach_media(boot="live"):
-    disks = [(TARGET_DISK, 0), (LIVE_DISK, 1)]
-    if boot != "target":
-        disks = [(LIVE_DISK, 0), (TARGET_DISK, 1)]
-    for path, port in disks:
-        if path.exists():
-            attach_disk(path, port)
-
-
-def attach_image(image, keep=False, boot="live"):
+def live(image, keep=False, vm_type="gui"):
     ensure_vm()
     detach_media()
+    if keep and disk_usable():
+        print(f"reusing disk {DISK}")
+    else:
+        create_disk(image)
+    attach_disk()
     set_boot_order(False)
-
-    if boot == "target":
-        if not disk_usable(TARGET_DISK):
-            raise SystemExit("no installed target disk; install to the second "
-                             "disk first (run, then use the Installer)")
-        # Booting the target is pointless if the live disk gets rebuilt.
-        keep = True
-
-    if keep and disk_usable(LIVE_DISK):
-        print(f"reusing live disk {LIVE_DISK}")
-    else:
-        if keep:
-            print(f"live disk missing or unusable, rebuilding from {image}")
-        create_live_disk(image)
-
-    # The target keeps whatever the installer wrote until an explicit reset.
-    if not disk_usable(TARGET_DISK):
-        create_target_disk()
-
-    if boot == "target":
-        print("boot: installed target disk (IDE 0)")
-    else:
-        print("boot: live disk (IDE 0)")
-    attach_media(boot)
+    print(f"boot: live disk {DISK} (IDE 0, the only drive)")
+    start(vm_type)
 
 
-def run_iso(iso, vm_type="gui", fresh_target=False):
+def run_iso(iso, vm_type="gui", fresh_disk=False):
     iso = Path(iso)
     if not iso.exists():
         raise SystemExit(f"ISO not found: {iso} (run xmake build iso first)")
     ensure_vm()
     ensure_x64_efi()
     detach_media()
-    if fresh_target or not disk_usable(TARGET_DISK):
-        create_target_disk()
+    if fresh_disk or not disk_usable():
+        create_blank_disk()
+    else:
+        print(f"reusing disk {DISK} as the install target")
 
-    # The live hard disk is deliberately not attached at all.
-    attach_disk(TARGET_DISK, 0)
+    attach_disk()
     attach_dvd(iso)
     set_boot_order(True)
     print(f"boot: live CD {iso}")
-    print(f"disk: {TARGET_DISK} on IDE 0 (installer target)")
+    print(f"disk: {DISK} on IDE 0 (installer target, the only drive)")
     start(vm_type)
 
 
 def boot_installed(vm_type="gui"):
     ensure_vm()
     detach_media()
-    if not disk_usable(TARGET_DISK):
-        raise SystemExit("no installed target disk; install onto the 64 MiB "
-                         "target first (run-iso, then use the Installer)")
-    attach_disk(TARGET_DISK, 0)
+    if not disk_usable():
+        raise SystemExit("no disk to boot; run the installer first "
+                         "(run-iso, then use the Installer)")
+    attach_disk()
     set_boot_order(False)
-    print(f"boot: installed disk {TARGET_DISK} (IDE 0, no live disk, no CD)")
+    print(f"boot: installed disk {DISK} (IDE 0, no CD)")
     start(vm_type)
 
 
@@ -311,7 +329,11 @@ def stop():
 
 
 def screenshot(image, out, delay):
-    attach_image(image)
+    ensure_vm()
+    detach_media()
+    create_disk(image)
+    attach_disk()
+    set_boot_order(False)
     start()
     print(f"waiting {delay:.1f}s ...")
     time.sleep(delay)
@@ -328,14 +350,20 @@ def screenshot(image, out, delay):
 
 
 def repair(image):
+    """Rebuild the VM itself, then put the image on its single disk."""
+    stop_vm()
+    if vm_exists():
+        print(f"removing VM '{VM_NAME}'")
+        vbm("unregistervm", VM_NAME, "--delete", check=False)
+    for old in OLD_DISKS:
+        forget_disk(old)
+    forget_disk(DISK)
     ensure_vm()
-    detach_media()
-    create_live_disk(image)
-    create_target_disk()
-    attach_disk(LIVE_DISK, 0)
-    attach_disk(TARGET_DISK, 1)
+    create_disk(image)
+    attach_disk()
     set_boot_order(False)
-    print(f"VM '{VM_NAME}' repaired: live disk from {image}, target blank")
+    print(f"VM '{VM_NAME}' repaired: one {DISK_MB} MiB disk on IDE 0, "
+          f"built from {image}")
 
 
 def main():
@@ -351,17 +379,15 @@ def main():
     rp.add_argument("--image", default="build/revertical.img")
     rp.add_argument("--type", default="gui")
     rp.add_argument("--keep", action="store_true",
-                    help="reuse the live disk so installs and file writes persist")
-    rp.add_argument("--boot", choices=("live", "target"), default="live",
-                    help="boot the live system or the system installed on the "
-                         "second disk")
+                    help="reuse the disk so installs and file writes persist")
 
     ip = sub.add_parser("run-iso",
-                        help="boot the live CD with only the target disk attached")
+                        help="boot the live CD with the single disk attached")
     ip.add_argument("--image", default="build/revertical.iso")
     ip.add_argument("--type", default="gui")
-    ip.add_argument("--fresh-target", action="store_true",
-                    help="blank the 64 MiB target disk before starting")
+    ip.add_argument("--fresh-disk", "--fresh-target", dest="fresh_disk",
+                    action="store_true",
+                    help="blank the disk before starting")
 
     bp = sub.add_parser("boot-installed",
                         help="boot the disk written by the installer")
@@ -370,8 +396,7 @@ def main():
     pp = sub.add_parser("repair")
     pp.add_argument("--image", default="build/revertical.img")
 
-    tp = sub.add_parser("reset-target")
-    tp.add_argument("--image", default="build/revertical.img")
+    dp = sub.add_parser("reset-disk", aliases=["reset-target"])
     sub.add_parser("stop")
 
     args = ap.parse_args()
@@ -379,16 +404,15 @@ def main():
     if args.cmd == "screenshot":
         screenshot(args.image, args.out, args.delay)
     elif args.cmd == "run":
-        attach_image(args.image, keep=args.keep, boot=args.boot)
-        start(args.type)
+        live(args.image, keep=args.keep, vm_type=args.type)
     elif args.cmd == "run-iso":
-        run_iso(args.image, args.type, fresh_target=args.fresh_target)
+        run_iso(args.image, args.type, fresh_disk=args.fresh_disk)
     elif args.cmd == "boot-installed":
         boot_installed(args.type)
     elif args.cmd == "repair":
         repair(args.image)
-    elif args.cmd == "reset-target":
-        reset_target(args.image)
+    elif args.cmd in ("reset-disk", "reset-target"):
+        reset_disk()
     elif args.cmd == "stop":
         stop()
 
