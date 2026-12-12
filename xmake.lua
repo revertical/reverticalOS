@@ -397,6 +397,23 @@ target("kernel")
         gen_apps(os)
         gen_live(os)
         gen_bootblob(os)
+
+        -- The blob objects reach the link through add_ldflags, so xmake does
+        -- not watch them: a regenerated volume or boot blob would leave the
+        -- old kernel linked.  Drop the ELF when a blob is newer and xmake
+        -- relinks it (and, through it, kernel.bin and the images).
+        local elf = B .. "/kernel"
+        if os.isfile(elf) then
+            local built = os.mtime(elf)
+            for _, blob in ipairs({
+                B .. "/assets_blob.o", B .. "/liveblob.o", B .. "/bootblob.o",
+            }) do
+                if (os.mtime(blob) or 0) > built then
+                    os.rm(elf)
+                    break
+                end
+            end
+        end
     end)
 -- The flat kernel binary and the __bss_end check live in their own target.
 -- xmake considers a target "done" once it is linked, which lets dependents
