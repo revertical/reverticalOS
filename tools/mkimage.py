@@ -17,6 +17,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import rvpkg  # noqa: E402
 import rvfs  # noqa: E402
 
 KERNEL_MAGIC = 0x314B5652  # "RVK1"
@@ -73,12 +74,23 @@ creates the same tree on a freshly installed disk.
 MODULES = """ReverticalOS modules
 ===================
 
-.rvx  RVEX executable: image, entry point, stack size, named imports
-.lib  RVLB library: image and named exports
+.rvx   RVEX executable: image, entry point, stack size, named imports
+.lib   RVLB library: image and named exports
+.rvpkg sideloading package: files and folders to install
 
 Double-click a .rvx in Files to load it. The kernel resolves imports against
 its own API and against every .lib in /System/Libs, rebases the image,
 switches to a private stack and calls _start().
+
+Double-click a .rvpkg in Files (or press Install in Downloads) to verify it
+and extract its files into the volume.
+"""
+
+SIDELOAD_NOTE = """Sideloaded by /Testsuite/sideload-demo.rvpkg.
+
+This file did not exist before the package was installed. The package also
+added /System/Apps/sideload-ok.rvx (a copy of systeminfo.rvx, which runs from
+Files) and the empty folder /System/Apps/Sideloaded.
 """
 
 
@@ -104,6 +116,18 @@ def sample_files(apps_dir: str) -> dict[str, bytes]:
             for path in sorted(test_dir.glob("*")):
                 if path.is_file():
                     files["/Testsuite/" + path.name] = path.read_bytes()
+
+    entries: list[tuple[str, int, bytes | None]] = [
+        ("System/Docs/sideload-note.txt", rvpkg.TYPE_FILE,
+         SIDELOAD_NOTE.encode()),
+        ("System/Apps/Sideloaded", rvpkg.TYPE_DIR, None),
+    ]
+    app = (files.get("/System/Apps/systeminfo.rvx") or
+           files.get("/System/Apps/hello.rvx"))
+    if app is not None:
+        entries.append(("System/Apps/sideload-ok.rvx", rvpkg.TYPE_FILE, app))
+    files["/Testsuite/sideload-demo.rvpkg"] = rvpkg.pack(
+        entries, "Sideload demo", "1.0", "ReverticalOS")
     return files
 
 

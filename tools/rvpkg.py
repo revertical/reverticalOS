@@ -89,13 +89,13 @@ def collect(root: Path) -> list[tuple[str, int, Path | None]]:
     return found
 
 
-def build(root: Path, name: str, version: str, author: str,
-          skip: Path | None = None) -> bytes:
-    entries = collect(root)
-    if skip is not None:
-        skip = skip.resolve()
-        entries = [e for e in entries
-                   if e[2] is None or e[2].resolve() != skip]
+def pack(entries: list[tuple[str, int, bytes | None]], name: str,
+         version: str, author: str) -> bytes:
+    """Build a package from (path, type, payload) entries."""
+    if not entries:
+        raise PkgError("the package is empty")
+    if len(entries) > MAX_FILES:
+        raise PkgError(f"more than {MAX_FILES} entries")
 
     name_b = name.encode("utf-8")
     version_b = version.encode("utf-8")
@@ -109,19 +109,23 @@ def build(root: Path, name: str, version: str, author: str,
     table = bytearray()
     data = bytearray()
     total = 0
-    for rel, kind, disk in entries:
+    for rel, kind, payload in entries:
         raw = rel.encode("utf-8")
+        safe_relative(rel)
         if kind == TYPE_FILE:
-            payload = disk.read_bytes()          # type: ignore[union-attr]
+            if payload is None:
+                raise PkgError(f"file entry without data: {rel}")
             offset = len(data)
             crc = zlib.crc32(payload) & 0xFFFFFFFF
             data += payload
             total += len(payload)
             size = len(payload)
-        else:
+        elif kind == TYPE_DIR:
             offset = len(data)
             crc = 0
             size = 0
+        else:
+            raise PkgError(f"unknown entry type {kind}: {rel}")
         table += struct.pack("<HBBI", len(raw), kind, 0, offset)
         table += struct.pack("<II", size, crc)
         table += raw
@@ -145,6 +149,23 @@ def build(root: Path, name: str, version: str, author: str,
     out += b"\x00" * (data_off - len(out))
     out += data
     return bytes(out)
+
+
+def build(root: Path, name: str, version: str, author: str,
+          skip: Path | None = None) -> bytes:
+    entries = collect(root)
+    if skip is not None:
+        skip = skip.resolve()
+        entries = [e for e in entries
+                   if e[2] is None or e[2].resolve() != skip]
+    payloads = []
+    for rel, kind, disk in entries:
+        if kind == TYPE_FILE:
+            assert disk is not None
+            payloads.append((rel, kind, disk.read_bytes()))
+        else:
+            payloads.append((rel, kind, None))
+    return pack(payloads, name, version, author)
 
 
 def parse(raw: bytes) -> tuple[dict, list[dict]]:

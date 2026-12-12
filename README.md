@@ -225,6 +225,9 @@ is preferred, and the UI scales with the display height.
   and switchable at runtime on UEFI through the Display app
 - `/Testsuite/panic.rvx`: a module that deliberately faults, so the panic
   screen, register dump and serial log can be checked on demand
+- `/Testsuite/sideload-demo.rvpkg`: a ready-made package that installs a
+  runnable copy of systeminfo, a note and an empty folder, so sideloading can
+  be tried without building anything
 
 ## Disk layout
 
@@ -1126,6 +1129,12 @@ python3 tools/rvpkg.py list demo.rvpkg
 python3 tools/rvpkg.py verify demo.rvpkg
 python3 tools/rvpkg.py extract demo.rvpkg -o /tmp/unpacked
 ```
+
+The live volume and the build's disk image both carry
+`/Testsuite/sideload-demo.rvpkg`. Installing it puts a copy of systeminfo at
+`/System/Apps/sideload-ok.rvx`, a note at `/System/Docs/sideload-note.txt`
+and an empty `/System/Apps/Sideloaded/` folder on the volume, so sideloading
+can be tried without building a package first.
 
 The header, entry table and error behaviour are documented in
 `kernel/rvpkg.h`; `tools/hosttest/rvpkg_test.c` runs the parser over damaged

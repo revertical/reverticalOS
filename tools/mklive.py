@@ -4,7 +4,8 @@
 Booting the ISO or the USB stick gives no disk to mount: the El Torito path
 has no partition table to scan, and the kernel cannot read a USB stick (there
 is no mass-storage driver, only HID).  Without a volume the Files app is empty,
-so /Testsuite/panic.rvx cannot be reached from a live session.
+so /Testsuite/panic.rvx and the sideload demo package cannot be reached
+from a live session.
 
 The answer is the one a live CD normally uses: an initramfs.  This script
 builds a real RVFS image here on the build machine, the build embeds it in the

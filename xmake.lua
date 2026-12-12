@@ -270,7 +270,8 @@ end
 local function gen_live(env)
     local rvfs = B .. "/live.rvfs"
     mkdir(env, B)
-    if stale(rvfs, { "tools/mklive.py", "tools/mkimage.py", "tools/rvfs.py" }) then
+    if stale(rvfs, { "tools/mklive.py", "tools/mkimage.py", "tools/rvfs.py",
+                     "tools/rvpkg.py" }) then
         py(env, { "tools/mklive.py", "--apps-dir", B .. "/apps",
                   "--output", rvfs })
     end
