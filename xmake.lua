@@ -43,7 +43,7 @@ local KCXXFLAGS = {
     "-mno-sse2", "-mno-mmx", "-mno-80387", "-msoft-float",
 }
 
-local KINCS = { "kernel", B, "libs/c", "libs/cpp" }
+local KINCS = { "libs/c", "libs/cpp", "kernel", B }
 
 -- xmake sandboxes the top-level chunk, where the process helpers are missing.
 -- Everything below that talks to a tool is a function of the scope the
@@ -188,8 +188,34 @@ local function gen_apps(env)
     mkdir(env, B .. "/libs/cpp")
     mkdir(env, B .. "/modules")
 
-    local function cc(src, obj, cxx)
-        if stale(obj, { src }) then
+    -- Header lists double as build dependencies: editing a header rebuilds
+    -- the units that include it.
+    local c_headers = {
+        "libs/c/stddef.h", "libs/c/stdint.h", "libs/c/stdarg.h",
+        "libs/c/string.h", "libs/c/stdlib.h", "libs/c/ctype.h",
+        "libs/c/stdio.h",
+    }
+    local cpp_headers = {
+        "libs/cpp/new", "libs/cpp/string", "libs/cpp/iostream",
+        "libs/cpp/cstddef", "libs/cpp/cstring", "libs/cpp/cstdio",
+        "libs/cpp/cstdlib",
+    }
+    local cxx_deps = {}
+    for _, f in ipairs(c_headers) do
+        table.insert(cxx_deps, f)
+    end
+    for _, f in ipairs(cpp_headers) do
+        table.insert(cxx_deps, f)
+    end
+
+    local function cc(src, obj, cxx, deps)
+        local inputs = { src }
+        if deps then
+            for _, f in ipairs(deps) do
+                table.insert(inputs, f)
+            end
+        end
+        if stale(obj, inputs) then
             local args = {}
             for _, f in ipairs(cxx and cxxflags or cflags) do
                 table.insert(args, f)
@@ -224,29 +250,60 @@ local function gen_apps(env)
     end
     rvlink(B .. "/apps/rvstd.lib", { rvstd_o, "tools/rvlink.py" }, rvstd_args)
 
-    -- c.lib and cpp.lib: the runtime libraries module code imports
-    local c_o = B .. "/libs/c/c.o"
-    cc("libs/c/c.c", c_o, false)
-    rvlink(B .. "/apps/c.lib", { c_o, "tools/rvlink.py" },
-           { "lib", "--name", "c", "--allow-imports", "--export-all",
-             "--object", c_o })
+    -- c.lib and cpp.lib mirror the standard headers: one object per header,
+    -- named after it (stdio.c backs <stdio.h>, string.cpp backs <string>).
+    local c_units = {
+        { "libs/c/string.c", "string" },
+        { "libs/c/stdlib.c", "stdlib" },
+        { "libs/c/ctype.c", "ctype" },
+        { "libs/c/stdio.c", "stdio" },
+    }
+    local c_objs = {}
+    local c_inputs = { "tools/rvlink.py" }
+    for _, u in ipairs(c_units) do
+        local o = B .. "/libs/c/" .. u[2] .. ".o"
+        cc(u[1], o, false, c_headers)
+        table.insert(c_objs, o)
+        table.insert(c_inputs, o)
+    end
+    local c_args = { "lib", "--name", "c", "--allow-imports", "--export-all" }
+    for _, o in ipairs(c_objs) do
+        table.insert(c_args, "--object")
+        table.insert(c_args, o)
+    end
+    rvlink(B .. "/apps/c.lib", c_inputs, c_args)
 
-    local cpp_o = B .. "/libs/cpp/cpp.o"
-    cc("libs/cpp/cpp.cpp", cpp_o, true)
-    rvlink(B .. "/apps/cpp.lib", { cpp_o, "tools/rvlink.py" },
-           { "lib", "--name", "cpp", "--allow-imports", "--export-all",
-             "--object", cpp_o })
+    local cpp_units = {
+        { "libs/cpp/new.cpp", "new" },
+        { "libs/cpp/string.cpp", "string" },
+        { "libs/cpp/iostream.cpp", "iostream" },
+    }
+    local cpp_objs = {}
+    local cpp_inputs = { "tools/rvlink.py" }
+    for _, u in ipairs(cpp_units) do
+        local o = B .. "/libs/cpp/" .. u[2] .. ".o"
+        cc(u[1], o, true, cxx_deps)
+        table.insert(cpp_objs, o)
+        table.insert(cpp_inputs, o)
+    end
+    local cpp_args = { "lib", "--name", "cpp", "--allow-imports",
+                       "--export-all" }
+    for _, o in ipairs(cpp_objs) do
+        table.insert(cpp_args, "--object")
+        table.insert(cpp_args, o)
+    end
+    rvlink(B .. "/apps/cpp.lib", cpp_inputs, cpp_args)
 
     -- Executables
     local exes = {
-        { "hello", "apps/hello.c", false },
-        { "systeminfo", "apps/systeminfo.c", false },
-        { "taskmanager", "apps/taskmanager.c", false },
-        { "hello_cpp", "apps/hello_cpp.cpp", true },
+        { "hello", "apps/hello.c", false, c_headers },
+        { "systeminfo", "apps/systeminfo.c", false, nil },
+        { "taskmanager", "apps/taskmanager.c", false, nil },
+        { "hello_cpp", "apps/hello_cpp.cpp", true, cxx_deps },
     }
     for _, e in ipairs(exes) do
         local o = B .. "/apps/" .. e[1] .. ".o"
-        cc(e[2], o, e[3])
+        cc(e[2], o, e[3], e[4])
         rvlink(B .. "/apps/" .. e[1] .. ".rvx", { o, "tools/rvlink.py" },
                { "exe", "--name", e[1], "--object", o })
     end
@@ -270,8 +327,18 @@ end
 local function gen_live(env)
     local rvfs = B .. "/live.rvfs"
     mkdir(env, B)
-    if stale(rvfs, { "tools/mklive.py", "tools/mkimage.py", "tools/rvfs.py",
-                     "tools/rvpkg.py" }) then
+    -- The volume carries the modules, so a rebuilt .rvx or .lib must refresh
+    -- it as well.  Watching the tools alone left the live CD with the module
+    -- set from the previous build.
+    local inputs = { "tools/mklive.py", "tools/mkimage.py", "tools/rvfs.py",
+                     "tools/rvpkg.py" }
+    for _, pattern in ipairs({ B .. "/apps/*.rvx", B .. "/apps/*.lib",
+                               B .. "/apps/Testsuite/*" }) do
+        for _, f in ipairs(os.files(pattern)) do
+            table.insert(inputs, f)
+        end
+    end
+    if stale(rvfs, inputs) then
         py(env, { "tools/mklive.py", "--apps-dir", B .. "/apps",
                   "--output", rvfs })
     end

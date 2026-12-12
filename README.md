@@ -209,7 +209,8 @@ is preferred, and the UI scales with the display height.
 - Module GUI: a retained display list, click/key events and a scaled window,
   used by **taskmanager.rvx** to spawn and kill worker processes
 - `c.lib` (strings, numbers, `qsort`, `printf`, `malloc`) and `cpp.lib`
-  (`new`/`delete`, `rv::String`) so modules can be ordinary C or C++
+  (`new`/`delete`, `std::string`, `std::cout`) so modules can be ordinary C
+  or C++
 - Browser JavaScript: inline `<script>` with functions, closures, arrays,
   objects, string and array methods, `Math`, `JSON`, timers and DOM-lite field
   access, plus a `WebSocket` client over `ws://` and `wss://`
@@ -583,25 +584,35 @@ kill workers from the task manager's own still-loaded image.
 
 ### C and C++ libraries
 
-`libs/c/c.c` is a freestanding C library for modules — `memcpy`/`memset`,
+`libs/c` is a freestanding C library laid out like the standard headers, so a
+module includes `<stdio.h>`, `<stdlib.h>`, `<string.h>`, `<ctype.h>`,
+`<stddef.h>`, `<stdint.h>` and `<stdarg.h>` and gets the functions it expects.
+Each header has a matching `.c` file (`stdio.c`, `stdlib.c`, `string.c`,
+`ctype.c`); together they build `c.lib` with `memcpy`/`memset`,
 `strlen`/`strcmp`/`strstr`, `atoi`/`strtol`, `qsort`/`bsearch`,
-`malloc`/`free`, `printf`/`snprintf` with `%d %u %x %s %c %p` and width and
-precision. `libs/cpp/cpp.cpp` builds on it with `new`/`delete` (including the
-array and sized forms), and `rv::String` (append, assign, `c_str`, `len`,
-`clear`, copy). Both are ordinary `.lib` modules linked with
-`tools/rvlink.py`; the C library is also allowed to import kernel symbols, so
-its `malloc` calls `rv_malloc` and `printf` can reach the module log:
+`malloc`/`free`, and `printf`/`snprintf`/`sprintf` with `%d %u %x %s %c %p`
+plus width and precision.
+
+`libs/cpp` is the C++ side, with extensionless headers as C++ names them:
+`<new>` (`new`/`delete`, including the array and sized forms), `<string>`
+(`std::string`: append, assign, `c_str`, `size`, `clear`, copy) and
+`<iostream>` (`std::cout`, `std::endl`). The C compatibility headers
+`<cstddef>`, `<cstring>`, `<cstdio>` and `<cstdlib>` put the C names in
+`std::`. Both are ordinary `.lib` modules linked with `tools/rvlink.py`; the
+C library is also allowed to import kernel symbols, so its `malloc` calls
+`rv_malloc` and `printf` can reach the module log:
 
 ```sh
-cc  -m64 -ffreestanding -fno-pic -mno-red-zone -c hello.c
+cc  -m64 -ffreestanding -fno-pic -mno-red-zone -Ilibs/c -c hello.c
 c++ -m64 -ffreestanding -fno-pic -mno-red-zone -fno-exceptions -fno-rtti \
-    -fno-threadsafe-statics -c hello_cpp.cpp
-python3 tools/rvlink.py link hello.o -l build/apps/c.lib -o hello.rvx
-python3 tools/rvlink.py lib  cpp.lib -o build/apps/cpp.lib --allow-imports
+    -fno-threadsafe-statics -Ilibs/c -Ilibs/cpp -c hello_cpp.cpp
+python3 tools/rvlink.py exe --name hello --object hello.o \
+    --output hello.rvx
 ```
 
-`hello_cpp.rvx` exercises the pair: a `rv::String` on the stack, one on the
-heap with `new`, an `int` array with `new[]`, and `printf` output.
+`hello.rvx` prints through `<stdio.h>`; `hello_cpp.rvx` exercises the pair: a
+`std::string` on the stack, one on the heap with `new`, an `int` array with
+`new[]`, and `std::cout` output.
 
 ## Input: PS/2, touchpads and USB HID
 
@@ -1233,7 +1244,8 @@ kernel/wifi.c      PCI radio discovery, demo AP table, WPA2-PSK supplicant
 kernel/sha1.c      SHA-1, HMAC-SHA-1, PBKDF2
 kernel/kbd.c       polled PS/2 keyboard
 apps/*.c           demo modules (rvstd library, hello, systeminfo, testsuite,
-                   taskmanager); libs/c and libs/cpp build c.lib and cpp.lib
+                   taskmanager); libs/c (header.c + header.h) and libs/cpp
+                   (header.cpp + extensionless header) build c.lib and cpp.lib
 tools/rvlink.py    ELF64 -> RVLB/RVEX linker and inspector
 tools/rvpkg.py     .rvpkg package writer, lister, checker and extractor
 tools/genblob.py   embeds the boot chain, loader and modules in the kernel

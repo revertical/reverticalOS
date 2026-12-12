@@ -44,4 +44,25 @@ $CC -O1 -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Ikernel \
     kernel/rvfs.c kernel/rvpkg.c
 ./build/rvfs_install_test "$tmp/install.rvpkg"
 
+# A library is linked from several objects (c.lib has one per header).  A
+# call from one object to another must bind inside the library: if rvlink
+# leaves it as an import, the loader looks for that symbol in another
+# library instead of this one.
+cat > "$tmp/a.c" <<'EOF'
+int callee(int v) { return v + 1; }
+EOF
+cat > "$tmp/b.c" <<'EOF'
+int callee(int v);
+int caller(int v) { return callee(v); }
+EOF
+$CC -O1 -std=gnu11 -ffreestanding -fno-builtin -c "$tmp/a.c" -o "$tmp/a.o"
+$CC -O1 -std=gnu11 -ffreestanding -fno-builtin -c "$tmp/b.c" -o "$tmp/b.o"
+python3 tools/rvlink.py lib --name multi --allow-imports --export-all \
+    --object "$tmp/a.o" --object "$tmp/b.o" \
+    --output "$tmp/multi.lib" >/dev/null
+if python3 tools/rvlink.py inspect "$tmp/multi.lib" | grep -q "import 'callee'"; then
+    echo "multi-object library left a self-import" >&2
+    exit 1
+fi
+
 rm -rf "$tmp"

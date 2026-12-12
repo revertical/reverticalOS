@@ -1,0 +1,27 @@
+#ifndef RVOS_CPP_CSTDLIB
+#define RVOS_CPP_CSTDLIB
+
+/* <cstdlib>: the general utilities, with the standard names in std::. */
+
+#include <stdlib.h>
+
+namespace std {
+using ::atoi;
+using ::atol;
+using ::strtol;
+using ::strtoul;
+using ::itoa;
+using ::utoa;
+using ::abs;
+using ::labs;
+using ::qsort;
+using ::bsearch;
+using ::malloc;
+using ::calloc;
+using ::realloc;
+using ::free;
+using ::srand;
+using ::rand;
+}
+
+#endif

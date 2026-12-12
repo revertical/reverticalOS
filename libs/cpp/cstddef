@@ -1,0 +1,13 @@
+#ifndef RVOS_CPP_CSTDDEF
+#define RVOS_CPP_CSTDDEF
+
+/* <cstddef>: the C definitions, with the standard names in std::. */
+
+#include <stddef.h>
+
+namespace std {
+using ::size_t;
+using ::ptrdiff_t;
+}
+
+#endif

@@ -1,0 +1,20 @@
+#ifndef RVOS_CPP_CSTDIO
+#define RVOS_CPP_CSTDIO
+
+/* <cstdio>: the formatted-output functions, with the standard names in
+ * std::. */
+
+#include <stdio.h>
+
+namespace std {
+using ::vsnprintf;
+using ::snprintf;
+using ::vsprintf;
+using ::sprintf;
+using ::printf;
+using ::vprintf;
+using ::puts;
+using ::putchar;
+}
+
+#endif

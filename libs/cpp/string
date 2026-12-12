@@ -1,0 +1,42 @@
+#ifndef RVOS_CPP_STRING
+#define RVOS_CPP_STRING
+
+/* <string>: a small owning string for ReverticalOS modules.
+ *
+ * This is deliberately a subset of std::string: construction, assignment,
+ * append, c_str(), size() and clear().  It is enough for labels, titles and
+ * formatted lines without the rest of the C++ standard library. */
+
+#include <cstddef>
+
+namespace std {
+
+class string {
+public:
+    string();
+    string(const char *s);
+    string(const string &other);
+    ~string();
+
+    string &operator=(const string &other);
+    string &operator=(const char *s);
+
+    const char *c_str() const;
+    size_t size() const;
+    size_t length() const;
+    bool empty() const;
+    void clear();
+    void append(const char *s);
+    void append(char c);
+    void reserve(size_t n);
+
+private:
+    char  *buf_;
+    size_t len_;
+    size_t cap_;
+    void copy_from(const char *s, size_t n);
+};
+
+} /* namespace std */
+
+#endif

@@ -1,37 +1,37 @@
-/* hello_cpp.rvx - demonstrates the C++ support library.
+/* hello_cpp.rvx - demonstrates the C++ standard library headers.
  *
- * Built as an RVEX module linked against cpp.lib (RvString, new/delete) and
- * c.lib (printf, strlen).  There are no static constructors: RvString is
- * created and destroyed explicitly in _start().
+ * Built as an RVEX module linked against cpp.lib (std::string, std::cout,
+ * new/delete) and c.lib (snprintf and the string routines behind them).
+ * There are no static constructors: the strings are created and destroyed
+ * explicitly in _start().
  */
 
-#include "rvc.h"
-#include "rvcpp.h"
-
-extern "C" void rv_print(const char *s);
+#include <iostream>
+#include <new>
+#include <string>
 
 extern "C" int _start(void)
 {
-    rv::String greeting("ReverticalOS");
+    std::string greeting("ReverticalOS");
     greeting.append(" C++ module");
     greeting.append('!');
 
-    printf("hello from %s\n", greeting.c_str());
-    printf("length=%u heap ok\n", (unsigned int)greeting.len());
+    std::cout << "hello from " << greeting.c_str() << std::endl;
+    std::cout << "length=" << (unsigned int)greeting.size()
+              << " heap ok" << std::endl;
 
-    rv::String *heap = new rv::String("allocated with operator new");
+    std::string *heap = new std::string("allocated with operator new");
     if (heap) {
-        rv_print(heap->c_str());
-        rv_print("\n");
+        std::cout << heap->c_str() << std::endl;
         delete heap;
     }
 
-    int *numbers = new int[8];
+    int *squares = new int[8];
     for (int i = 0; i < 8; i++)
-        numbers[i] = i * i;
-    printf("squares: %d %d %d %d\n", numbers[0], numbers[1], numbers[2],
-           numbers[3]);
-    delete[] numbers;
+        squares[i] = i * i;
+    std::cout << "squares: " << squares[0] << " " << squares[1] << " "
+              << squares[2] << " " << squares[3] << std::endl;
+    delete[] squares;
 
     return 0;
 }

@@ -1,0 +1,34 @@
+#ifndef RVOS_CPP_IOSTREAM
+#define RVOS_CPP_IOSTREAM
+
+/* <iostream>: console output for ReverticalOS modules.
+ *
+ * std::cout writes through the module log (the Program Output window and the
+ * serial log).  The supported inserters cover the types a module normally
+ * prints: strings, characters and the integer widths. */
+
+namespace std {
+
+class ostream {
+public:
+    ostream &operator<<(const char *s);
+    ostream &operator<<(char c);
+    ostream &operator<<(int v);
+    ostream &operator<<(unsigned int v);
+    ostream &operator<<(long v);
+    ostream &operator<<(unsigned long v);
+};
+
+extern ostream cout;
+
+ostream &endl(ostream &os);
+
+/* So `std::cout << std::endl` applies the manipulator. */
+inline ostream &operator<<(ostream &os, ostream &(*f)(ostream &))
+{
+    return f(os);
+}
+
+} /* namespace std */
+
+#endif

@@ -187,6 +187,20 @@ def link(objects: list[Object], exports: list[str], kind: int,
                 # is not usable at run time.
                 sym.address = 0 if sec is None else sec.image_off + sym.value
 
+    # A library is built from several objects.  A symbol undefined in one
+    # object may still be defined by another object in the same link, which
+    # is how stdlib.c's call to memset() binds to string.c.  Collect those
+    # definitions so step 3 can resolve them locally instead of emitting an
+    # import the loader would have to find in another library.
+    definitions: dict[str, Symbol] = {}
+    for obj in objects:
+        for sym in obj.symbols:
+            if sym.shndx == SHN_ABS:
+                definitions.setdefault(sym.name, sym)
+            elif sym.shndx not in (SHN_UNDEF, SHN_COMMON):
+                if sec_map.get((id(obj), sym.shndx)) is not None:
+                    definitions.setdefault(sym.name, sym)
+
     # 3. Apply relocations.
     relocs: list[tuple[int, int]] = []
     imports: dict[str, list[tuple[int, int, int]]] = {}
@@ -218,6 +232,17 @@ def link(objects: list[Object], exports: list[str], kind: int,
                     raise ElfError(f"{obj}: relocation outside the image")
 
                 if sym.shndx in (SHN_UNDEF, SHN_COMMON):
+                    local = definitions.get(sym.name)
+                    if local is not None:
+                        if absolute:
+                            value = local.address + addend
+                            _put(image, pos, value, width)
+                            if local.shndx != SHN_ABS:
+                                relocs.append((pos, width))
+                        else:
+                            value = local.address + addend - pos
+                            _put(image, pos, value, width)
+                        continue
                     # Store the addend now; the loader folds in the address.
                     _put(image, pos, addend, width)
                     ptype = 1 if absolute else 2
