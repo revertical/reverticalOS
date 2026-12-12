@@ -1143,8 +1143,11 @@ and an empty `/System/Apps/Sideloaded/` folder on the volume, so sideloading
 can be tried without building a package first.
 
 The header, entry table and error behaviour are documented in
-`kernel/rvpkg.h`; `tools/hosttest/rvpkg_test.c` runs the parser over damaged
-headers and paths without booting the OS.
+`kernel/rvpkg.h`. `tools/hosttest/rvpkg_test.c` runs the parser over damaged
+headers and paths without booting the OS. `tools/hosttest/rvfs_install_test.c`
+formats a RAM-backed RVFS volume with `kernel/rvfs.c`, puts a package on it,
+installs it and reads the files back, so the extract path is covered on the
+host as well.
 
 ## Revertical AI
 

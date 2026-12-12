@@ -326,14 +326,21 @@ static int ensure_parents(char *dest)
             continue;
         *p = 0;
         int r = rvfs_mkdir(dest);
-        *p = '/';
+        int bad = 0;
         if (r < 0) {
-            if (r != RVFS_EEXIST)
-                return map_fs(r);
-            RvfsStat st;
-            if (rvfs_stat(dest, &st) != RVFS_OK || st.type != 2)
-                return RVPKG_EFS;
+            if (r != RVFS_EEXIST) {
+                bad = map_fs(r);
+            } else {
+                /* dest still ends at this slash: check the parent itself,
+                   not the full destination. */
+                RvfsStat st;
+                if (rvfs_stat(dest, &st) != RVFS_OK || st.type != 2)
+                    bad = RVPKG_EFS;
+            }
         }
+        *p = '/';
+        if (bad)
+            return bad;
     }
     return RVPKG_OK;
 }

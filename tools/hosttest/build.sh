@@ -30,4 +30,18 @@ python3 tools/rvpkg.py create "$tmp/root" -o "$tmp/demo.rvpkg" \
 python3 tools/rvpkg.py verify "$tmp/demo.rvpkg"
 python3 tools/rvpkg.py extract "$tmp/demo.rvpkg" -o "$tmp/out" >/dev/null
 cmp "$tmp/root/System/Apps/hello.txt" "$tmp/out/System/Apps/hello.txt"
+
+# Installing a package needs a mounted volume.  rvfs.c runs on the host over
+# a RAM-backed DiskPart, so the test formats one, puts the package on it and
+# checks the installed tree.
+mkdir -p "$tmp/install/System/Apps" "$tmp/install/System/Docs/Sub"
+printf 'hello' > "$tmp/install/System/Apps/hello.txt"
+printf 'sideload note\n' > "$tmp/install/System/Docs/note.txt"
+python3 tools/rvpkg.py create "$tmp/install" -o "$tmp/install.rvpkg" \
+    --name "Host install" --version 1.0 >/dev/null
+$CC -O1 -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Ikernel \
+    -o build/rvfs_install_test tools/hosttest/rvfs_install_test.c \
+    kernel/rvfs.c kernel/rvpkg.c
+./build/rvfs_install_test "$tmp/install.rvpkg"
+
 rm -rf "$tmp"
