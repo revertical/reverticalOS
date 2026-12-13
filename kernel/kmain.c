@@ -4,6 +4,7 @@
 #include "io.h"
 #include "string.h"
 #include "gfx.h"
+#include "gui.h"
 #include "assets.h"
 #include "timer.h"
 #include "rtc.h"
@@ -135,12 +136,15 @@ void kmain(BootInfo *bi)
     rvmod_init();
     if (gfx_lib_load() != 0)
         panic("gfx.lib is missing from /System/Libs");
+    if (gui_lib_load() != 0)
+        panic("gui.lib is missing from /System/Libs");
 
     gfx_init(bi);
     assets_init();
     gfx_load_backgrounds();
     gfx_fonts_init(&g_font_ui13, &g_font_ui15, &g_font_ui15sb,
                    &g_font_title19);
+    gui_fonts(&g_font_ui13, &g_font_ui15, &g_font_ui15sb, &g_font_title19);
 
     mouse_init((int)gfx.width / 2, (int)gfx.height / 2,
                (int)gfx.width - 1, (int)gfx.height - 1);

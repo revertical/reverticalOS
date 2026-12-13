@@ -8,6 +8,7 @@
 
 #include "ui.h"
 #include "gfx.h"
+#include "gui.h"
 #include "assets.h"
 #include "assets_ids.h"
 #include "mouse.h"
@@ -52,7 +53,9 @@ enum {
 #define C_INK       0x16213Bu
 #define C_INK_SOFT  0x5A6685u
 #define C_MUTED     0x8792ACu
-#define C_ACCENT    0x3C74FFu
+/* The accent is runtime state now: the colour picker in Display rewrites
+   the toolkit theme and every control follows it in the same frame. */
+#define C_ACCENT    (gui_theme()->accent)
 #define C_TEAL      0x16C6C8u
 #define C_PURPLE    0x8A5CFFu
 #define C_PINK      0xE8469Fu
@@ -229,65 +232,48 @@ static int S(int v)
 static int iclamp(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 static int imax(int a, int b) { return a > b ? a : b; }
 
-static u32 mixc(u32 a, u32 b, int k)
+/* ------------------------------------------------------------------------- */
+/*  Text and lines: the drawing is in gui.lib                                */
+/* ------------------------------------------------------------------------- */
+/* The shell still names faces by pointer, so the app bodies read the same as
+   they always have.  Everything else is the toolkit's. */
+static int face_of(const FontDef *f)
 {
-    int inv = 255 - k;
-    int r = (((int)((a >> 16) & 0xFF) * inv) + (int)((b >> 16) & 0xFF) * k) / 255;
-    int g = (((int)((a >> 8) & 0xFF) * inv) + (int)((b >> 8) & 0xFF) * k) / 255;
-    int bl = (((int)(a & 0xFF) * inv) + (int)(b & 0xFF) * k) / 255;
-    return ((u32)r << 16) | ((u32)g << 8) | (u32)bl;
+    if (f == &g_font_ui15)
+        return GUI_FONT_UI15;
+    if (f == &g_font_ui15sb)
+        return GUI_FONT_UI15SB;
+    if (f == &g_font_title19)
+        return GUI_FONT_TITLE19;
+    return GUI_FONT_UI13;
 }
 
-/* ------------------------------------------------------------------------- */
-/*  Text                                                                      */
-/* ------------------------------------------------------------------------- */
 static int tw(const FontDef *f, const char *s)
 {
-    return gfx_text_width(f, s, 0);
+    return gui_text_width(face_of(f), s);
 }
 
 static void text_at(const FontDef *f, int x, int baseline, const char *s,
                     u32 color, u8 alpha)
 {
-    gfx_text(f, x, baseline, s, color, alpha, 0);
+    gui_text(face_of(f), x, baseline, s, color, alpha);
 }
 
 static void text_tracked(const FontDef *f, int x, int baseline, const char *s,
                          u32 color, u8 alpha, int tracking)
 {
-    gfx_text(f, x, baseline, s, color, alpha, tracking);
+    gui_text_tracked(face_of(f), x, baseline, s, color, alpha, tracking);
 }
 
 static void text_center(const FontDef *f, int cx, int baseline, const char *s,
                         u32 color, u8 alpha)
 {
-    gfx_text(f, cx - tw(f, s) / 2, baseline, s, color, alpha, 0);
+    gui_text_center(face_of(f), cx, baseline, s, color, alpha);
 }
 
 static void line(int x0, int y0, int x1, int y1, u32 color, u8 alpha)
 {
-    int dx = x1 - x0, dy = y1 - y0;
-    int sx = dx > 0 ? 1 : -1;
-    int sy = dy > 0 ? 1 : -1;
-    dx = dx > 0 ? dx : -dx;
-    dy = dy > 0 ? dy : -dy;
-    if (dx >= dy) {
-        int e = -dx;
-        for (int i = 0; i <= dx; i++) {
-            gfx_pixel(x0, y0, color, alpha);
-            e += 2 * dy;
-            if (e >= 0) { y0 += sy; e -= 2 * dx; }
-            x0 += sx;
-        }
-    } else {
-        int e = -dy;
-        for (int i = 0; i <= dy; i++) {
-            gfx_pixel(x0, y0, color, alpha);
-            e += 2 * dx;
-            if (e >= 0) { x0 += sx; e -= 2 * dy; }
-            y0 += sy;
-        }
-    }
+    gui_rule(x0, y0, x1, y1, color, alpha);
 }
 
 static void fmt_two(char *out, int v)
@@ -332,74 +318,8 @@ static void clock_update(void)
 /* ------------------------------------------------------------------------- */
 static void glass(int x, int y, int w, int h, int r, int shadow)
 {
-    if (shadow)
-        gfx_shadow_round(x, y + S(3), w, h, r, S(15), 0x060D1C, 80);
-    gfx_panel(x, y, w, h, r, C_PANEL, 205, 0xFFFFFF, 150);
-}
-
-static u32 iridescent(int t)
-{
-    static const u32 stops[5] = {
-        0x59E6D6u, 0x3C74FFu, 0x9A5CFFu, 0xF05FAEu, 0x59E6D6u
-    };
-    t &= 255;
-    int seg = t * 4 / 256;
-    int k = (t * 4) % 256;
-    return mixc(stops[seg], stops[seg + 1], k);
-}
-
-static void rainbow_border(int x, int y, int w, int h, int r)
-{
-    int steps_edge_x = (w - 2 * r) / 2;
-    int steps_edge_y = (h - 2 * r) / 2;
-    int corner_steps = 16;
-    int total = 2 * steps_edge_x + 2 * steps_edge_y + 4 * corner_steps;
-    if (total < 4) total = 4;
-    int step = 0;
-
-    /* Top edge, left to right. */
-    for (int i = 0; i < steps_edge_x; i++, step++)
-        gfx_fill_rect(x + r + i * 2, y, 2, 2, iridescent(step * 255 / total));
-    /* Top-right corner. */
-    for (int i = 0; i <= corner_steps; i++, step++) {
-        int a = (270 + i * 90 / corner_steps) * 256 / 360;
-        int px = x + w - 1 - r + r * cos_i(a) / 65536;
-        int py = y + r + r * sin_i(a) / 65536;
-        gfx_fill_rect(px, py, 2, 2, iridescent(step * 255 / total));
-    }
-    /* Right edge. */
-    for (int i = 0; i < steps_edge_y; i++, step++)
-        gfx_fill_rect(x + w - 2, y + r + i * 2, 2, 2,
-                      iridescent(step * 255 / total));
-    /* Bottom-right corner. */
-    for (int i = 0; i <= corner_steps; i++, step++) {
-        int a = (i * 90 / corner_steps) * 256 / 360;
-        int px = x + w - 1 - r + r * cos_i(a) / 65536;
-        int py = y + h - 1 - r + r * sin_i(a) / 65536;
-        gfx_fill_rect(px, py, 2, 2, iridescent(step * 255 / total));
-    }
-    /* Bottom edge, right to left. */
-    for (int i = 0; i < steps_edge_x; i++, step++)
-        gfx_fill_rect(x + w - r - 2 - i * 2, y + h - 2, 2, 2,
-                      iridescent(step * 255 / total));
-    /* Bottom-left corner. */
-    for (int i = 0; i <= corner_steps; i++, step++) {
-        int a = (90 + i * 90 / corner_steps) * 256 / 360;
-        int px = x + r + r * cos_i(a) / 65536;
-        int py = y + h - 1 - r + r * sin_i(a) / 65536;
-        gfx_fill_rect(px, py, 2, 2, iridescent(step * 255 / total));
-    }
-    /* Left edge. */
-    for (int i = 0; i < steps_edge_y; i++, step++)
-        gfx_fill_rect(x, y + h - r - 2 - i * 2, 2, 2,
-                      iridescent(step * 255 / total));
-    /* Top-left corner. */
-    for (int i = 0; i <= corner_steps; i++, step++) {
-        int a = (180 + i * 90 / corner_steps) * 256 / 360;
-        int px = x + r + r * cos_i(a) / 65536;
-        int py = y + r + r * sin_i(a) / 65536;
-        gfx_fill_rect(px, py, 2, 2, iridescent(step * 255 / total));
-    }
+    GuiRect rect = { x, y, w, h };
+    gui_glass(rect, r, shadow);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -421,6 +341,7 @@ static void layout_rebuild(void)
     screen_h = (int)gfx.height;
     ui_scale = screen_h * 100 / 1024;
     ui_scale = iclamp(ui_scale, 80, 120);
+    gui_set_scale(ui_scale);
 
     int pad = S(16);
     int ph = S(58);
@@ -477,6 +398,9 @@ static void window_defaults(int app)
     if (app == APP_INSTALLER) {
         w->w = S(620);
         w->h = S(540);
+    }
+    if (app == APP_DISPLAY) {
+        w->h = S(600);
     }
     if (w->w > screen_w - S(80)) w->w = screen_w - S(80);
     if (w->h > screen_h - S(150)) w->h = screen_h - S(150);
@@ -665,18 +589,13 @@ static int any_visible_window(void)
 /* ------------------------------------------------------------------------- */
 static void draw_switch(int x, int y, int on)
 {
-    int w = S(38), h = S(20);
-    gfx_fill_round(x, y, w, h, h / 2, on ? C_ACCENT : 0xC9D4E6, 255);
-    int kx = on ? x + w - h / 2 - S(1) : x + h / 2 + S(1);
-    gfx_fill_circle(kx, y + h / 2, S(8), 0xFFFFFF, 255);
-    if (on) gfx_fill_circle(kx, y + h / 2, S(4), C_ACCENT, 255);
+    GuiRect box = { x, y, S(38), S(20) };
+    gui_switch(box, on, 0);
 }
 
 static void draw_badge(int x, int y, u32 color, int radius)
 {
-    gfx_fill_circle(x, y, radius, color, 70);
-    gfx_fill_circle(x, y, radius - S(2), color, 255);
-    gfx_fill_circle(x - radius / 3, y - radius / 3, radius / 3, 0xFFFFFF, 90);
+    gui_badge(x, y, color, radius);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -2956,8 +2875,16 @@ static int app_downloads_click(int x, int y, int w, int h, int mx, int my)
 static void dl_button(int x, int y, int w, const char *label, u32 fg,
                       u32 bg)
 {
-    gfx_fill_round(x, y, w, S(24), S(7), bg, 235);
-    text_center(&g_font_ui13, x + w / 2, y + S(17), label, fg, 245);
+    GuiStyle style;
+    GuiState st = { point_in(x, y, w, S(24), mouse_x, mouse_y), 0, 0, 1, 0 };
+    GuiRect r = { x, y, w, S(24) };
+
+    gui_style_secondary(&style);
+    style.radius = S(7);
+    style.fill = bg;
+    style.fill_hot = bg;
+    style.ink = fg;
+    gui_button(r, label, &st, &style);
 }
 
 static void app_downloads_body(int x, int y, int w, int h)
@@ -3340,16 +3267,12 @@ static void app_settings_body(int x, int y, int w, int h)
     const WifiApInfo *sel = wifi_ap(wifi_selected);
     int py = y + S(258);
     if (sel && sel->security) {
-        gfx_panel(x + S(4), py, w - S(8), S(26), S(8),
-                  wifi_focus ? 0xFFFFFF : 0xF2F6FD, 255,
-                  wifi_focus ? C_ACCENT : C_LINE, 220);
-        text_at(&g_font_ui13, x + S(14), py + S(18),
-                wifi_pass[0] ? wifi_pass : "WPA2 passphrase",
-                wifi_pass[0] ? C_INK : 0x98A3BA, 235);
-        if (wifi_focus && ((ui_now / 500) & 1)) {
-            int cx = x + S(14) + tw(&g_font_ui13, wifi_pass);
-            gfx_fill_rect(cx + 1, py + S(5), 1, S(16), C_ACCENT);
-        }
+        GuiStyle style;
+        GuiState st = { 0, 0, wifi_focus, 1, (int)((ui_now / 500) & 1) };
+        GuiRect field = { x + S(4), py, w - S(8), S(26) };
+        gui_style_field(&style);
+        style.radius = S(8);
+        gui_field(field, wifi_pass, "WPA2 passphrase", 0, &st, &style);
         if (wifi_focus)
             gfx_fill_circle(x + w - S(18), py + S(13), S(4), C_ACCENT, 220);
     } else if (sel) {
@@ -3358,16 +3281,33 @@ static void app_settings_body(int x, int y, int w, int h)
     }
 
     int by = y + S(288);
-    gfx_fill_round(x + S(4), by, S(96), S(28), S(8), C_ACCENT, 255);
-    text_center(&g_font_ui13, x + S(4) + S(48), by + S(19), "Connect",
-                0xFFFFFF, 255);
-    gfx_fill_round(x + S(108), by, S(104), S(28), S(8), 0xE9EEF8, 255);
-    text_center(&g_font_ui13, x + S(108) + S(52), by + S(19), "Disconnect",
-                C_INK, 235);
-    gfx_fill_round(x + w - S(126), by, S(122), S(28), S(8),
-                   0xEAF1FF, 255);
-    text_center(&g_font_ui13, x + w - S(126) + S(61), by + S(19),
-                "Open browser", C_ACCENT, 245);
+    GuiStyle primary, secondary;
+    GuiRect connect = { x + S(4), by, S(96), S(28) };
+    GuiRect disconnect = { x + S(108), by, S(104), S(28) };
+    GuiRect browser = { x + w - S(126), by, S(122), S(28) };
+    gui_style_primary(&primary);
+    primary.radius = S(8);
+    primary.face = GUI_FONT_UI13;
+    primary.shadow = 0;
+    gui_style_secondary(&secondary);
+    GuiState hot_connect = {
+        point_in(connect.x, by, connect.w, S(28), mouse_x, mouse_y),
+        0, 0, 1, 0
+    };
+    GuiState hot_disconnect = {
+        point_in(disconnect.x, by, disconnect.w, S(28), mouse_x, mouse_y),
+        0, 0, 1, 0
+    };
+    GuiState hot_browser = {
+        point_in(browser.x, by, browser.w, S(28), mouse_x, mouse_y),
+        0, 0, 1, 0
+    };
+    gui_button(connect, "Connect", &hot_connect, &primary);
+    gui_button(disconnect, "Disconnect", &hot_disconnect, &secondary);
+    secondary.fill = 0xEAF1FFu;
+    secondary.fill_hot = 0xDCE8FFu;
+    secondary.ink = C_ACCENT;
+    gui_button(browser, "Open browser", &hot_browser, &secondary);
 
     text_fit(&g_font_ui13, x + S(4), y + h - S(6), wifi_note,
              w - S(8), 0x8A94AE, 210);
@@ -3396,6 +3336,52 @@ static void mode_text(char *out, u32 w, u32 h)
 #define DISPLAY_ROW_H  S(22)
 #define DISPLAY_MAX_ROWS 11
 
+/* Appearance is session state: the picker rewrites the toolkit theme, so
+   buttons, switches and the progress bar all follow it. */
+static int ui_hue = 220;
+static int ui_translucent = 1;
+
+static int display_modes_end(int y)
+{
+    if (!gfx_can_switch())
+        return y + S(64);
+    int count = gfx_mode_count();
+    int shown = count > DISPLAY_MAX_ROWS ? DISPLAY_MAX_ROWS : count;
+    return y + DISPLAY_ROWS_Y + shown * DISPLAY_ROW_H + S(32);
+}
+
+static int display_appearance_y(int y)
+{
+    return display_modes_end(y) + S(34);
+}
+
+static GuiRect display_strip_rect(int x, int y, int w)
+{
+    GuiRect r = { x + S(4), display_appearance_y(y) + S(32), w - S(84),
+                  S(14) };
+    return r;
+}
+
+static GuiRect display_swatch_rect(int x, int y, int w)
+{
+    GuiRect r = { x + w - S(56), display_appearance_y(y) + S(28), S(36),
+                  S(22) };
+    return r;
+}
+
+static GuiRect display_check_rect(int x, int y)
+{
+    GuiRect r = { x + S(4), display_appearance_y(y) + S(56), S(18), S(18) };
+    return r;
+}
+
+static void appearance_apply(void)
+{
+    GuiTheme t = *gui_theme();
+    t.panel_alpha = (u8)(ui_translucent ? 205 : 255);
+    gui_theme_set(&t);
+}
+
 static void app_display_body(int x, int y, int w, int h)
 {
     (void)h;
@@ -3410,54 +3396,89 @@ static void app_display_body(int x, int y, int w, int h)
     if (!gfx_can_switch()) {
         text_at(&g_font_ui13, x + S(4), y + S(64),
                 "Switching at runtime needs UEFI firmware.", C_MUTED, 220);
-        return;
+    } else {
+        settings_section(x + S(4), y + S(74), "AVAILABLE MODES");
+
+        int count = gfx_mode_count();
+        int cur = gfx_mode_current();
+        int shown = count > DISPLAY_MAX_ROWS ? DISPLAY_MAX_ROWS : count;
+        for (int i = 0; i < shown; i++) {
+            u32 mw = 0, mh = 0;
+            if (gfx_mode_get(i, &mw, &mh) != 0)
+                continue;
+            int yy = y + DISPLAY_ROWS_Y + i * DISPLAY_ROW_H;
+            if (i == cur)
+                gfx_fill_round(x + S(2), yy - S(1), w - S(6),
+                               DISPLAY_ROW_H - S(2), S(7), 0xE8F0FE, 245);
+            char label[24];
+            mode_text(label, mw, mh);
+            text_at(&g_font_ui13, x + S(14), yy + S(15), label, C_INK, 245);
+            if (i == cur)
+                text_at(&g_font_ui13, right - tw(&g_font_ui13, "current"),
+                        yy + S(15), "current", C_ACCENT, 235);
+        }
+
+        text_fit(&g_font_ui13, x + S(4), y + DISPLAY_ROWS_Y +
+                 shown * DISPLAY_ROW_H + S(16),
+                 "Click a mode to apply it.  A monitor plugged in at boot is",
+                 w - S(8), 0x8A94AE, 210);
+        text_fit(&g_font_ui13, x + S(4), y + DISPLAY_ROWS_Y +
+                 shown * DISPLAY_ROW_H + S(32),
+                 "driven by the firmware; hotplug needs a GPU driver.",
+                 w - S(8), 0x8A94AE, 210);
     }
 
-    settings_section(x + S(4), y + S(74), "AVAILABLE MODES");
+    int ay = display_appearance_y(y);
+    settings_section(x + S(4), ay, "APPEARANCE");
+    text_at(&g_font_ui13, x + S(4), ay + S(26), "Accent colour",
+            C_INK, 240);
 
-    int count = gfx_mode_count();
-    int cur = gfx_mode_current();
-    int shown = count > DISPLAY_MAX_ROWS ? DISPLAY_MAX_ROWS : count;
-    for (int i = 0; i < shown; i++) {
-        u32 mw = 0, mh = 0;
-        if (gfx_mode_get(i, &mw, &mh) != 0)
-            continue;
-        int yy = y + DISPLAY_ROWS_Y + i * DISPLAY_ROW_H;
-        if (i == cur)
-            gfx_fill_round(x + S(2), yy - S(1), w - S(6),
-                           DISPLAY_ROW_H - S(2), S(7), 0xE8F0FE, 245);
-        char label[24];
-        mode_text(label, mw, mh);
-        text_at(&g_font_ui13, x + S(14), yy + S(15), label, C_INK, 245);
-        if (i == cur)
-            text_at(&g_font_ui13, right - tw(&g_font_ui13, "current"),
-                    yy + S(15), "current", C_ACCENT, 235);
-    }
+    GuiRect strip = display_strip_rect(x, y, w);
+    GuiRect swatch = display_swatch_rect(x, y, w);
+    gui_hue_bar(strip, ui_hue);
+    gui_swatch(swatch, gui_theme()->accent, 1);
 
-    text_fit(&g_font_ui13, x + S(4), y + DISPLAY_ROWS_Y +
-             shown * DISPLAY_ROW_H + S(16),
-             "Click a mode to apply it.  A monitor plugged in at boot is",
-             w - S(8), 0x8A94AE, 210);
-    text_fit(&g_font_ui13, x + S(4), y + DISPLAY_ROWS_Y +
-             shown * DISPLAY_ROW_H + S(32),
-             "driven by the firmware; hotplug needs a GPU driver.",
+    GuiRect box = display_check_rect(x, y);
+    int hot = gui_checkbox_hit(box, "Translucent panels", mouse_x, mouse_y);
+    gui_checkbox(box, "Translucent panels", ui_translucent, hot, 0);
+
+    text_fit(&g_font_ui13, x + S(4), ay + S(92),
+             "The accent repaints buttons, switches and progress bars.",
              w - S(8), 0x8A94AE, 210);
 }
 
 static int app_display_click(int x, int y, int w, int h, int mx, int my)
 {
     (void)h;
-    if (!gfx_can_switch())
-        return 0;
-    int count = gfx_mode_count();
-    int shown = count > DISPLAY_MAX_ROWS ? DISPLAY_MAX_ROWS : count;
-    for (int i = 0; i < shown; i++) {
-        int yy = y + DISPLAY_ROWS_Y + i * DISPLAY_ROW_H;
-        if (point_in(x + S(2), yy - S(1), w - S(6), DISPLAY_ROW_H, mx, my)) {
-            if (gfx_set_mode(i) == 0)
-                ui_display_changed();
-            return 1;
+    if (gfx_can_switch()) {
+        int count = gfx_mode_count();
+        int shown = count > DISPLAY_MAX_ROWS ? DISPLAY_MAX_ROWS : count;
+        for (int i = 0; i < shown; i++) {
+            int yy = y + DISPLAY_ROWS_Y + i * DISPLAY_ROW_H;
+            if (point_in(x + S(2), yy - S(1), w - S(6), DISPLAY_ROW_H,
+                         mx, my)) {
+                if (gfx_set_mode(i) == 0)
+                    ui_display_changed();
+                return 1;
+            }
         }
+    }
+
+    GuiRect strip = display_strip_rect(x, y, w);
+    int hue = gui_hue_at(strip, mx, my);
+    if (hue >= 0) {
+        ui_hue = hue;
+        GuiTheme t = *gui_theme();
+        t.accent = gui_hue_rgb(hue);
+        gui_theme_set(&t);
+        return 1;
+    }
+
+    GuiRect box = display_check_rect(x, y);
+    if (gui_checkbox_hit(box, "Translucent panels", mx, my)) {
+        ui_translucent = !ui_translucent;
+        appearance_apply();
+        return 1;
     }
     return 0;
 }
@@ -3734,11 +3755,13 @@ static void app_installer_body(int x, int y, int w, int h)
         text_at(&g_font_ui13, x + w - tw(&g_font_ui13, pct), sy + S(10),
                 pct, C_MUTED, 220);
 
-        gfx_fill_round(x + S(4), sy + S(20), w - S(8), S(6), S(3),
-                       0xD8E1F0, 255);
-        if (p > 0)
-            gfx_fill_round(x + S(4), sy + S(20), (w - S(8)) * p / 100,
-                           S(6), S(3), C_ACCENT, 255);
+        int state = GUI_PROGRESS_RUNNING;
+        if (phase == INSTALL_DONE)
+            state = GUI_PROGRESS_DONE;
+        else if (phase == INSTALL_FAILED)
+            state = GUI_PROGRESS_FAILED;
+        GuiRect bar = { x + S(4), sy + S(20), w - S(8), S(6) };
+        gui_progress(bar, p * 10, state, (int)(ui_now / 8));
 
         int lines = installer.log_count;
         int first = lines > 3 ? lines - 3 : 0;
@@ -3908,20 +3931,6 @@ static void draw_shortcut(void)
 /* ------------------------------------------------------------------------- */
 /*  Window chrome                                                             */
 /* ------------------------------------------------------------------------- */
-static void draw_close_button(int x, int y, int red)
-{
-    u32 fill = red ? 0xFFDDE0u : 0xE9EEF8u;
-    gfx_fill_circle(x, y, S(10), fill, 255);
-    line(x - S(3), y - S(3), x + S(3), y + S(3), red ? C_RED : 0x93A0B8, 255);
-    line(x - S(3), y + S(3), x + S(3), y - S(3), red ? C_RED : 0x93A0B8, 255);
-}
-
-static void draw_min_button(int x, int y, int hot)
-{
-    gfx_fill_circle(x, y, S(10), hot ? 0xE2E9F6u : 0xEDF1F9u, 255);
-    gfx_fill_round(x - S(4), y - S(1), S(9), S(2), S(1), 0x93A0B8, 255);
-}
-
 static void draw_window(int app)
 {
     Window *w = &wins[app];
@@ -3933,21 +3942,13 @@ static void draw_window(int app)
         y += (int)((190 - age) * (u64)S(16) / 190);
     if (y + w->h > screen_h) y = screen_h - w->h;
 
-    gfx_shadow_round(x, y + S(7), w->w, w->h, S(17), S(18), 0x050B18, 95);
-    gfx_panel(x, y, w->w, w->h, S(17), C_PANEL, 247, 0xFFFFFF, 200);
-
-    static const u32 tints[APP_COUNT] = {
+    const u32 tints[APP_COUNT] = {
         C_TEAL, C_ACCENT, 0x6E7E9Eu, C_PINK, 0x2F9B8Fu, 0x2FBF71u, 0xE8A33Du,
         0x3C74FFu
     };
-    draw_badge(x + S(24), y + S(26), tints[app], S(6));
-    text_at(&g_font_ui15sb, x + S(40), y + S(31),
-            w->title[0] ? w->title : app_names[app], C_INK, 250);
-
-    draw_min_button(x + w->w - S(60), y + S(24), min_hover == app);
-    draw_close_button(x + w->w - S(30), y + S(24), close_hover == app);
-
-    gfx_fill_rect(x + S(16), y + S(50), w->w - S(32), 1, C_LINE);
+    GuiRect frame = { x, y, w->w, w->h };
+    gui_window_frame(frame, w->title[0] ? w->title : app_names[app],
+                     tints[app], min_hover == app, close_hover == app);
 
     int cx = x + S(14);
     int cy = y + S(58);
@@ -4072,7 +4073,8 @@ static void draw_card(void)
     text_center(&g_font_ui13, L.top_x + L.top_w / 2,
                 L.top_y + S(42), date_text, 0x596686, 230);
 
-    rainbow_border(L.bot_x, L.bot_y, L.bot_w, L.bot_h, S(15));
+    GuiRect card = { L.bot_x, L.bot_y, L.bot_w, L.bot_h };
+    gui_rainbow_border(card, S(15));
     gfx_fill_round(L.bot_x + S(2), L.bot_y + S(2), L.bot_w - S(4),
                    L.bot_h - S(4), S(13), 0xFFFFFF, 132);
     text_at(&g_font_ui15sb, L.bot_x + S(14), L.bot_y + L.bot_h / 2 + S(5),
@@ -4387,7 +4389,7 @@ static void draw_start_menu(void)
              y + S(24), who, S(120), C_INK, 230);
     gfx_fill_rect(x + S(12), y + S(32), w - S(24), 1, C_LINE);
 
-    static const u32 tints[APP_COUNT] = {
+    const u32 tints[APP_COUNT] = {
         C_TEAL, C_ACCENT, 0x6E7E9Eu, C_PINK, 0x2F9B8Fu, 0x2FBF71u, 0xE8A33Du,
         0x3C74FFu
     };
@@ -4512,35 +4514,12 @@ static void draw_field(int x, int y, int w, int h, int focused,
                        const char *text, const char *placeholder,
                        int password)
 {
-    u32 fill = focused ? 0xFFFFFFu : 0xF6F9FEu;
-    gfx_panel(x, y, w, h, S(9), fill, 255,
-              focused ? C_ACCENT : 0xDCE4F2, focused ? 220 : 170);
+    GuiStyle style;
+    GuiState st = { 0, 0, focused, 1, (int)((ui_now / 500) & 1) };
+    GuiRect r = { x, y, w, h };
 
-    char shown[USER_PASS_MAX + 1];
-    const char *s = text;
-    if (password) {
-        int n = (int)strlen(text);
-        if (n > USER_PASS_MAX) n = USER_PASS_MAX;
-        for (int i = 0; i < n; i++)
-            shown[i] = '*';
-        shown[n] = 0;
-        s = shown;
-    }
-
-    if (!s[0]) {
-        text_at(&g_font_ui13, x + S(12), y + h / 2 + S(5),
-                placeholder, 0x9AA5BB, 210);
-    } else {
-        text_at(&g_font_ui13, x + S(12), y + h / 2 + S(5), s,
-                C_INK, 242);
-    }
-
-    if (focused && ((ui_now / 500) & 1)) {
-        int cx = x + S(12) + tw(&g_font_ui13, s);
-        if (cx > x + w - S(8))
-            cx = x + w - S(8);
-        gfx_fill_rect(cx + 1, y + S(9), 1, h - S(18), C_ACCENT);
-    }
+    gui_style_field(&style);
+    gui_field(r, text, placeholder, password, &st, &style);
 }
 
 static void auth_subtitle(const char *text, int cx, int y)
@@ -4559,12 +4538,12 @@ static void auth_error_text(int cx, int y)
 
 static void auth_button(int x, int y, int w, int h, const char *label)
 {
-    int hot = point_in(x, y, w, h, mouse_x, mouse_y);
-    gfx_shadow_round(x, y + S(3), w, h, S(12), S(8), 0x050B18, 55);
-    gfx_fill_round(x, y, w, h, S(12),
-                   hot ? 0x4D82FFu : C_ACCENT, 255);
-    text_center(&g_font_ui15sb, x + w / 2, y + h / 2 + S(6), label,
-                0xFFFFFF, 250);
+    GuiStyle style;
+    GuiState st = { point_in(x, y, w, h, mouse_x, mouse_y), 0, 0, 1, 0 };
+    GuiRect r = { x, y, w, h };
+
+    gui_style_primary(&style);
+    gui_button(r, label, &st, &style);
 }
 
 static void draw_login_screen(void)

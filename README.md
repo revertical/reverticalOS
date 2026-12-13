@@ -215,6 +215,10 @@ is preferred, and the UI scales with the display height.
 - `gfx.lib`, the software compositor, built as a normal module library like
   the C and C++ ones and loaded from `/System/Libs` at boot; without it the
   kernel has nothing to draw with and stops at a panic
+- `gui.lib`, the window and widget toolkit on top of it: window frames with
+  close and minimise buttons, buttons, text fields, switches, checkboxes,
+  progress bars and a colour picker, all drawn by the library; the kernel
+  panics without it too
 - Browser JavaScript: inline `<script>` with functions, closures, arrays,
   objects, string and array methods, `Math`, `JSON`, timers and DOM-lite field
   access, plus a `WebSocket` client over `ws://` and `wss://`
@@ -361,7 +365,8 @@ The installer:
    hash (the salt is `RVOS1:` followed by the lowercase user name),
 7. writes the embedded demo modules (`rvstd.lib`, `hello.rvx`,
    `systeminfo.rvx`, `taskmanager.rvx`, `ai.rvx`, `hello_cpp.rvx`, `c.lib`,
-   `cpp.lib`, `gfx.lib`) so the installed disk can boot and run them,
+   `cpp.lib`, `gfx.lib`, `gui.lib`) so the installed disk can boot and run
+   them,
 8. writes `/System/installed` last and verifies the volume by reading it back.
 
 The installed disk is bootable in both modes: BIOS firmware runs the MBR at
@@ -522,6 +527,14 @@ two 1920x1200 surfaces alone are 18 MB. The library imports `serial_write`,
 `serial_dec`, `memcpy` and `asset_load` from the kernel API, and the four
 built-in font faces are handed over by `gfx_fonts_init()`.
 
+`gui.lib` is loaded straight after it and draws through `gfx.lib`: its imports
+are resolved against the libraries already in the table, so the order in
+`kmain` matters. `kernel/gui.c` binds the widget calls the same way. The
+toolkit keeps no widget state of its own; the shell passes a `GuiState` (hot,
+pressed, focused, enabled, caret) and a rectangle, and the library paints.
+`gui_theme_set()` carries the palette, which is how the accent colour picked in
+the Display app reaches every button, switch and progress bar in one step.
+
 Kernel API symbols exported to modules (`kernel/rvapi.c`):
 
 | Symbol | Purpose |
@@ -549,8 +562,8 @@ Kernel API symbols exported to modules (`kernel/rvapi.c`):
 | `rv_wait_ms` | sleep while the desktop keeps drawing, so the window stays alive |
 
 The table also carries four kernel services that are not part of the program
-API but that `gfx.lib` links against: `serial_write`, `serial_dec`,
-`memcpy` and `asset_load`.
+API but that `gfx.lib` and `gui.lib` link against: `serial_write`,
+`serial_dec`, `memcpy`, `strlen` and `asset_load`.
 
 Build and inspect modules with:
 
@@ -765,7 +778,11 @@ new size. (The firmware lists its modes smallest first and the app only has
 room for a fixed number of rows, so the list is sorted for display while the
 firmware index is kept for `SetMode`.)
 That covers moving between the internal panel and an attached monitor, and
-raising or lowering the resolution.
+raising or lowering the resolution. Under the mode list the same app has the
+appearance controls: a hue strip that picks the desktop accent colour (the
+toolkit theme follows it immediately, so buttons, switches and progress bars
+recolour) and a **Translucent panels** checkbox that swaps the frosted glass
+for solid panels. Both are session state.
 
 If the firmware drops the protocol after `ExitBootServices` the switch fails
 and the kernel keeps the mode it booted with, rather than drawing into a
@@ -1231,7 +1248,8 @@ boot/stage2.asm    A20, VBE probe, identity page tables, long-mode entry
 boot/cdstage1.asm  El Torito no-emulation boot image, loads stage 2 from ISO
 boot/mbr.asm       hybrid MBR stub, chainloads the CD stage 1 from USB
 boot/uefi/loader.c custom UEFI PE32+ loader (GOP, Simple File System, ACPI)
-kernel/            kernel, desktop shell, boot animation, compositor bindings
+kernel/            kernel, desktop shell, boot animation, compositor and
+                   widget-toolkit bindings
 kernel/start.asm   long-mode entry, BSS clear, stack, calls kmain
 kernel/panic.c     panic page, register dump, serial/VGA fallback
 kernel/idt.c       IDT and exception handlers
@@ -1269,7 +1287,8 @@ kernel/kbd.c       polled PS/2 keyboard
 apps/*.c           demo modules (rvstd library, hello, systeminfo, testsuite,
                    taskmanager, ai); libs/c (header.c + header.h) and libs/cpp
                    (header.cpp + extensionless header) build c.lib and cpp.lib;
-                   libs/gfx (gfx.c + gfx.h + gfx_types.h) builds gfx.lib
+                   libs/gfx (gfx.c + gfx.h + gfx_types.h) builds gfx.lib;
+                   libs/gui (gui.c + gui.h + gui_types.h) builds gui.lib
 tools/rvlink.py    ELF64 -> RVLB/RVEX linker and inspector
 tools/rvpkg.py     .rvpkg package writer, lister, checker and extractor
 tools/genblob.py   embeds the boot chain, loader and modules in the kernel

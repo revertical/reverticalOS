@@ -250,6 +250,7 @@ static const RvApiSymbol api[] = {
     { "serial_dec",       (uintptr_t)serial_dec },
     { "asset_load",       (uintptr_t)asset_load },
     { "memcpy",           (uintptr_t)memcpy },
+    { "strlen",           (uintptr_t)strlen },
 };
 
 int rvapi_init(void)
