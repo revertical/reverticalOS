@@ -84,18 +84,7 @@ void kmain(BootInfo *bi)
     serial_dec(bi->bpp);
     serial_write("\r\n");
 
-    gfx_init(bi);
-    assets_init();
-    gfx_load_backgrounds();
-    gfx_fonts_init();
-
     timer_init();
-    mouse_init((int)gfx.width / 2, (int)gfx.height / 2,
-               (int)gfx.width - 1, (int)gfx.height - 1);
-    kbd_init();
-    power_init(bi->acpi_rsdp);
-
-    usb_init();
 
     blk_init();
     disk_init();
@@ -139,10 +128,30 @@ void kmain(BootInfo *bi)
         serial_write("rvfs: no volume mounted\r\n");
     }
 
+    /* The compositor is a module library.  The boot animation, the desktop
+       and the panic screen itself draw through it, so it is loaded as soon
+       as the volume can be read; a kernel without gfx.lib has no way to put
+       a pixel on the screen and stops here. */
+    rvmod_init();
+    if (gfx_lib_load() != 0)
+        panic("gfx.lib is missing from /System/Libs");
+
+    gfx_init(bi);
+    assets_init();
+    gfx_load_backgrounds();
+    gfx_fonts_init(&g_font_ui13, &g_font_ui15, &g_font_ui15sb,
+                   &g_font_title19);
+
+    mouse_init((int)gfx.width / 2, (int)gfx.height / 2,
+               (int)gfx.width - 1, (int)gfx.height - 1);
+    kbd_init();
+    power_init(bi->acpi_rsdp);
+
+    usb_init();
+
     installer_init(bi->boot_drive);
     accounts_init();
 
-    rvmod_init();
     net_init();
     serial_write("net: ");
     serial_write(net_status_line());

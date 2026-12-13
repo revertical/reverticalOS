@@ -174,6 +174,7 @@ static void browser_navigate(const char *url, int w, int record);
    dock works -- but anything that would re-enter the network stack or the
    module loader is remembered and run when the operation finishes. */
 static int ui_busy;
+static int ui_started;
 static int ui_pump_depth;
 static char ui_pending_url[128];
 static int ui_pending_url_set;
@@ -583,6 +584,7 @@ void ui_init(void)
         notif_push(text, C_PURPLE);
     }
 
+    ui_started = 1;
     serial_write("ui: desktop ready\r\n");
     if (screen_mode == SCREEN_LOGIN)
         serial_write("ui: login screen\r\n");
@@ -5584,6 +5586,8 @@ void ui_pump(void)
 {
     if (ui_pump_depth)
         return;                 /* already pumping: never recurse */
+    if (!ui_started)
+        return;                 /* boot-time module load: desktop not up */
     ui_pump_depth++;
     ui_busy = 1;
 

@@ -16,6 +16,7 @@
 #include "proc.h"
 #include "rvgui.h"
 #include "mem.h"
+#include "assets.h"
 
 #define API_OUTPUT_MAX 8192
 #define API_HEAP_MAX   (128u * 1024u)
@@ -243,6 +244,12 @@ static const RvApiSymbol api[] = {
     { "rv_gui_client",    (uintptr_t)rv_gui_client_at },
     { "rv_proc_kill",     (uintptr_t)proc_kill },
     { "rv_proc_ps",       (uintptr_t)proc_ps },
+    /* Kernel services gfx.lib needs.  They are not part of the program API,
+       but the loader resolves a library's imports from the same table. */
+    { "serial_write",     (uintptr_t)serial_write },
+    { "serial_dec",       (uintptr_t)serial_dec },
+    { "asset_load",       (uintptr_t)asset_load },
+    { "memcpy",           (uintptr_t)memcpy },
 };
 
 int rvapi_init(void)

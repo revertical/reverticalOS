@@ -43,7 +43,7 @@ local KCXXFLAGS = {
     "-mno-sse2", "-mno-mmx", "-mno-80387", "-msoft-float",
 }
 
-local KINCS = { "libs/c", "libs/cpp", "kernel", B }
+local KINCS = { "libs/c", "libs/cpp", "kernel", "libs/gfx", B }
 
 -- xmake sandboxes the top-level chunk, where the process helpers are missing.
 -- Everything below that talks to a tool is a function of the scope the
@@ -186,6 +186,7 @@ local function gen_apps(env)
     mkdir(env, B .. "/apps/Testsuite")
     mkdir(env, B .. "/libs/c")
     mkdir(env, B .. "/libs/cpp")
+    mkdir(env, B .. "/libs/gfx")
     mkdir(env, B .. "/modules")
 
     -- Header lists double as build dependencies: editing a header rebuilds
@@ -294,6 +295,39 @@ local function gen_apps(env)
     end
     rvlink(B .. "/apps/cpp.lib", cpp_inputs, cpp_args)
 
+    -- gfx.lib: the software compositor.  The kernel keeps only the screen
+    -- buffers and the call table; this library draws.  It is built with its
+    -- own include directory first so "gfx.h" resolves to the library's
+    -- prototypes, not the kernel's binding header.
+    local gfx_flags = {}
+    for _, f in ipairs(KCFLAGS) do
+        table.insert(gfx_flags, f)
+    end
+    table.insert(gfx_flags, "-Ilibs/gfx")
+    for _, d in ipairs(KINCS) do
+        table.insert(gfx_flags, "-I" .. d)
+    end
+    local gfx_o = B .. "/libs/gfx/gfx.o"
+    local gfx_deps = { "libs/gfx/gfx.c", "libs/gfx/gfx.h",
+                       "libs/gfx/gfx_types.h", "kernel/types.h",
+                       "kernel/bootinfo.h", "kernel/assets.h",
+                       "kernel/assets_ids.h", "kernel/trig.h",
+                       "kernel/serial.h", "kernel/string.h" }
+    if stale(gfx_o, gfx_deps) then
+        local args = {}
+        for _, f in ipairs(gfx_flags) do
+            table.insert(args, f)
+        end
+        table.insert(args, "-c")
+        table.insert(args, "libs/gfx/gfx.c")
+        table.insert(args, "-o")
+        table.insert(args, gfx_o)
+        run(env, "gcc", args)
+    end
+    rvlink(B .. "/apps/gfx.lib", { gfx_o, "tools/rvlink.py" },
+           { "lib", "--name", "gfx", "--allow-imports", "--export-all",
+             "--object", gfx_o })
+
     -- Executables
     local exes = {
         { "hello", "apps/hello.c", false, c_headers },
@@ -365,6 +399,7 @@ local function gen_bootblob(env)
         B .. "/apps/systeminfo.rvx", B .. "/apps/taskmanager.rvx",
         B .. "/apps/ai.rvx",
         B .. "/apps/hello_cpp.rvx", B .. "/apps/c.lib", B .. "/apps/cpp.lib",
+        B .. "/apps/gfx.lib",
         B .. "/apps/Testsuite/panic.rvx",
     }
     mkdir(env, B)
@@ -382,6 +417,7 @@ local function gen_bootblob(env)
               "--file", "hello_cpp.rvx=" .. B .. "/apps/hello_cpp.rvx",
               "--file", "c.lib=" .. B .. "/apps/c.lib",
               "--file", "cpp.lib=" .. B .. "/apps/cpp.lib",
+              "--file", "gfx.lib=" .. B .. "/apps/gfx.lib",
               "--file", "Testsuite/panic.rvx=" .. B .. "/apps/Testsuite/panic.rvx",
               "--output", B .. "/bootblob.c", "--header", hdr })
     -- The generated source is compiled with the kernel's own flags.

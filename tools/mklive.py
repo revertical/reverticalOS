@@ -21,9 +21,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mkimage  # noqa: E402
 import rvfs  # noqa: E402
 
-# 512 sectors = 256 KiB.  The payload is a few tens of KiB; the rest is block
-# and inode bookkeeping plus room to write files in a live session.
-DEFAULT_SECTORS = 512
+# 640 sectors = 320 KiB.  The payload is a few tens of KiB (gfx.lib is the
+# biggest at ~55 KiB); the rest is block and inode bookkeeping plus room to
+# write files in a live session.
+DEFAULT_SECTORS = 640
 
 
 def main() -> int:

@@ -68,6 +68,8 @@ static uintptr_t find_symbol(const char *name)
     return 0;
 }
 
+uintptr_t rvmod_lookup(const char *name) { return find_symbol(name); }
+
 static int read_exact(const char *path, u32 offset, void *buf, u32 len)
 {
     return rvfs_read(path, offset, buf, len) == (int)len ? 0 : -1;

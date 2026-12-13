@@ -75,6 +75,8 @@ int  rvmod_load_lib(const char *path);
 int  rvmod_load_libs(const char *dir);
 int  rvmod_run(const char *path);
 int  rvmod_run_named(const char *dir, const char *name);
+/* Address of a resolved export (kernel API, then loaded libraries), or 0. */
+uintptr_t rvmod_lookup(const char *name);
 
 const char *rvmod_output(void);
 int  rvmod_output_len(void);

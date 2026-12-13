@@ -212,6 +212,9 @@ is preferred, and the UI scales with the display height.
 - `c.lib` (strings, numbers, `qsort`, `printf`, `malloc`) and `cpp.lib`
   (`new`/`delete`, `std::string`, `std::cout`) so modules can be ordinary C
   or C++
+- `gfx.lib`, the software compositor, built as a normal module library like
+  the C and C++ ones and loaded from `/System/Libs` at boot; without it the
+  kernel has nothing to draw with and stops at a panic
 - Browser JavaScript: inline `<script>` with functions, closures, arrays,
   objects, string and array methods, `Math`, `JSON`, timers and DOM-lite field
   access, plus a `WebSocket` client over `ws://` and `wss://`
@@ -358,7 +361,7 @@ The installer:
    hash (the salt is `RVOS1:` followed by the lowercase user name),
 7. writes the embedded demo modules (`rvstd.lib`, `hello.rvx`,
    `systeminfo.rvx`, `taskmanager.rvx`, `ai.rvx`, `hello_cpp.rvx`, `c.lib`,
-   `cpp.lib`) so the installed disk can run them,
+   `cpp.lib`, `gfx.lib`) so the installed disk can boot and run them,
 8. writes `/System/installed` last and verifies the volume by reading it back.
 
 The installed disk is bootable in both modes: BIOS firmware runs the MBR at
@@ -510,6 +513,15 @@ on a private 64 KiB stack. Modules execute in ring 0 inside the kernel address
 space; there is no user-mode isolation yet. Executables are reclaimed after
 `_start` returns.
 
+`gfx.lib` is the first library the kernel itself depends on rather than a
+program. `kmain` mounts the volume, loads it with the same loader a program
+uses, and binds the exports through `kernel/gfx.c`, so the rest of the kernel
+keeps calling `gfx_fill_rect()` and friends unchanged. The screen-sized
+buffers stay in the kernel: a module image has to fit the 1 MiB arena, and the
+two 1920x1200 surfaces alone are 18 MB. The library imports `serial_write`,
+`serial_dec`, `memcpy` and `asset_load` from the kernel API, and the four
+built-in font faces are handed over by `gfx_fonts_init()`.
+
 Kernel API symbols exported to modules (`kernel/rvapi.c`):
 
 | Symbol | Purpose |
@@ -535,6 +547,10 @@ Kernel API symbols exported to modules (`kernel/rvapi.c`):
 | `rv_gui_present` / `rv_gui_event` | send the list to the screen, and take the next click/key event |
 | `rv_gui_client` | translate a desktop click into module coordinates |
 | `rv_wait_ms` | sleep while the desktop keeps drawing, so the window stays alive |
+
+The table also carries four kernel services that are not part of the program
+API but that `gfx.lib` links against: `serial_write`, `serial_dec`,
+`memcpy` and `asset_load`.
 
 Build and inspect modules with:
 
@@ -679,9 +695,9 @@ up at runtime.
 ## Rendering and performance
 
 The desktop is drawn in software into a back buffer and posted to the
-framebuffer as one frame (the renderer is in `kernel/gfx.c`, the compositor in
-`kernel/ui.c`). The work is arranged so that ordinary pointer movement never
-repaints the desktop:
+framebuffer as one frame (the renderer is `libs/gfx/gfx.c`, built into
+`gfx.lib`; the compositor is in `kernel/ui.c`). The work is arranged so that
+ordinary pointer movement never repaints the desktop:
 
 - **The pointer is composited separately.** The pixels under the cursor are
   saved before it is drawn and restored when it moves, so a mouse move posts
@@ -731,7 +747,9 @@ larger than it has buffers for, it asks the firmware for the largest mode that
 fits before touching the screen, and only stops the machine if there is no such
 mode at all. The compositor keeps two full-screen buffers (the frame and the
 wallpaper) and the start-up cross-fade keeps a half-scale snapshot of the
-last boot frame, so 1920x1200 needs about 21 MB instead of 28 MB. The kernel
+last boot frame, so 1920x1200 needs about 21 MB instead of 28 MB. Those
+buffers live in the kernel and are handed to `gfx.lib` at boot; the library
+itself has no screen-sized storage. The kernel
 draws at the native size and reports it - `about:display` shows the mode, the
 framebuffer size in megabytes and a note about external outputs.
 
@@ -1213,7 +1231,7 @@ boot/stage2.asm    A20, VBE probe, identity page tables, long-mode entry
 boot/cdstage1.asm  El Torito no-emulation boot image, loads stage 2 from ISO
 boot/mbr.asm       hybrid MBR stub, chainloads the CD stage 1 from USB
 boot/uefi/loader.c custom UEFI PE32+ loader (GOP, Simple File System, ACPI)
-kernel/            kernel, compositor, desktop shell, boot animation
+kernel/            kernel, desktop shell, boot animation, compositor bindings
 kernel/start.asm   long-mode entry, BSS clear, stack, calls kmain
 kernel/panic.c     panic page, register dump, serial/VGA fallback
 kernel/idt.c       IDT and exception handlers
@@ -1250,7 +1268,8 @@ kernel/sha1.c      SHA-1, HMAC-SHA-1, PBKDF2
 kernel/kbd.c       polled PS/2 keyboard
 apps/*.c           demo modules (rvstd library, hello, systeminfo, testsuite,
                    taskmanager, ai); libs/c (header.c + header.h) and libs/cpp
-                   (header.cpp + extensionless header) build c.lib and cpp.lib
+                   (header.cpp + extensionless header) build c.lib and cpp.lib;
+                   libs/gfx (gfx.c + gfx.h + gfx_types.h) builds gfx.lib
 tools/rvlink.py    ELF64 -> RVLB/RVEX linker and inspector
 tools/rvpkg.py     .rvpkg package writer, lister, checker and extractor
 tools/genblob.py   embeds the boot chain, loader and modules in the kernel
