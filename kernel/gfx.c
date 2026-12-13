@@ -815,31 +815,6 @@ void gfx_fill_circle(int cx, int cy, int radius, u32 color, u8 alpha)
     }
 }
 
-void gfx_radial(int cx, int cy, int radius, u32 inner, u32 outer, u8 alpha)
-{
-    if (radius <= 0 || alpha == 0) return;
-    int r = radius;
-    int x0 = imax(clip_x0, cx - r), x1 = imin(clip_x1, cx + r + 1);
-    int y0 = imax(clip_y0, cy - r), y1 = imin(clip_y1, cy + r + 1);
-    u32 rr = (u32)(r * r);
-    for (int y = y0; y < y1; y++) {
-        int dy = y - cy;
-        u32 *row = gfx.back + (u32)y * gfx.width;
-        for (int x = x0; x < x1; x++) {
-            int dx = x - cx;
-            u32 d2 = (u32)(dx * dx + dy * dy);
-            if (d2 > rr) continue;
-            u32 d = isqrt32(d2);
-            u32 t = d * 255u / (u32)r;
-            u32 fall = 255u - t;
-            u32 a = (u32)alpha * fall * fall / 255u / 255u;
-            if (!a) continue;
-            u32 c = blend_rgb(inner & 0xFFFFFF, outer & 0xFFFFFF, t);
-            put_pixel(&row[x], c, a);
-        }
-    }
-}
-
 void gfx_stamp_disc(int cx, int cy, int radius, u32 color, u8 alpha)
 {
     gfx_fill_circle(cx, cy, radius, color, alpha);

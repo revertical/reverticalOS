@@ -299,6 +299,7 @@ local function gen_apps(env)
         { "hello", "apps/hello.c", false, c_headers },
         { "systeminfo", "apps/systeminfo.c", false, nil },
         { "taskmanager", "apps/taskmanager.c", false, nil },
+        { "ai", "apps/ai.c", false, nil },
         { "hello_cpp", "apps/hello_cpp.cpp", true, cxx_deps },
     }
     for _, e in ipairs(exes) do
@@ -362,6 +363,7 @@ local function gen_bootblob(env)
         "tools/genblob.py", B .. "/stage1.bin", B .. "/stage2.bin",
         B .. "/bootx64.efi", B .. "/apps/rvstd.lib", B .. "/apps/hello.rvx",
         B .. "/apps/systeminfo.rvx", B .. "/apps/taskmanager.rvx",
+        B .. "/apps/ai.rvx",
         B .. "/apps/hello_cpp.rvx", B .. "/apps/c.lib", B .. "/apps/cpp.lib",
         B .. "/apps/Testsuite/panic.rvx",
     }
@@ -376,6 +378,7 @@ local function gen_bootblob(env)
               "--file", "hello.rvx=" .. B .. "/apps/hello.rvx",
               "--file", "systeminfo.rvx=" .. B .. "/apps/systeminfo.rvx",
               "--file", "taskmanager.rvx=" .. B .. "/apps/taskmanager.rvx",
+              "--file", "ai.rvx=" .. B .. "/apps/ai.rvx",
               "--file", "hello_cpp.rvx=" .. B .. "/apps/hello_cpp.rvx",
               "--file", "c.lib=" .. B .. "/apps/c.lib",
               "--file", "cpp.lib=" .. B .. "/apps/cpp.lib",

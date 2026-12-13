@@ -57,7 +57,6 @@ void gfx_panel(int x, int y, int w, int h, int radius, u32 fill, u8 fill_alpha,
 void gfx_shadow_round(int x, int y, int w, int h, int radius, int spread,
                       u32 color, u8 max_alpha);
 void gfx_fill_circle(int cx, int cy, int radius, u32 color, u8 alpha);
-void gfx_radial(int cx, int cy, int radius, u32 inner, u32 outer, u8 alpha);
 void gfx_stamp_disc(int cx, int cy, int radius, u32 color, u8 alpha);
 void gfx_arc(int cx, int cy, int radius, int thickness, int start_deg, int end_deg,
              u32 color, u8 start_alpha, u8 end_alpha);

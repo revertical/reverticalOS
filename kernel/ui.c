@@ -164,6 +164,7 @@ static void text_fit(const FontDef *f, int x, int baseline, const char *s,
                      int maxw, u32 color, u8 alpha);
 static void files_refresh(void);
 static void files_launch(int index);
+static void ui_launch_module(const char *path, const char *label);
 static int app_files_click(int x, int y, int w, int h, int mx, int my);
 static int app_browser_click(int x, int y, int w, int h, int mx, int my);
 static void browser_navigate(const char *url, int w, int record);
@@ -624,6 +625,14 @@ static void focus_app(int app)
 
 static void toggle_app(int app)
 {
+    /* Revertical AI is a module now: the dock and the start menu keep its
+       icon, and opening it runs /System/Apps/ai.rvx in the module window.
+       There is no kernel window for it any more. */
+    if (app == APP_AI) {
+        ui_launch_module("/System/Apps/ai.rvx", app_names[APP_AI]);
+        return;
+    }
+
     Window *w = &wins[app];
     if (!w->open) {
         window_defaults(app);
@@ -2003,6 +2012,7 @@ static int app_browser_click(int x, int y, int w, int h, int mx, int my)
 static char console_title[64] = "Program Output";
 static int console_source = -1;
 static int module_mode;
+static int module_running;      /* an image is live in the module arena */
 
 void ui_module_window(const char *title, int w, int h)
 {
@@ -2517,6 +2527,63 @@ static void files_preview(int index)
     fs_preview[n] = 0;
 }
 
+static void ui_launch_module(const char *path, const char *label)
+{
+    if (ui_busy)
+        return;                 /* a load or another program is running */
+    if (module_running) {
+        /* A module window is pumping the desktop, so the click reached us
+           while that module's image is still live in the arena. */
+        notif_push("A program is already running", C_RED);
+        return;
+    }
+
+    serial_write("ui: launching ");
+    serial_write(path);
+    serial_write("\r\n");
+
+    /* Show the output window before the program runs.  The loader's work and
+       the program's own output then appear as they happen, instead of the
+       desktop sitting still until _start() returns. */
+    if (module_mode) {
+        rv_gui_close();
+        module_mode = 0;
+    }
+    const char *title = (label && label[0]) ? label : path;
+    path_copy(console_title, title, sizeof(console_title));
+    path_copy(wins[APP_CONSOLE].title, title,
+              sizeof(wins[APP_CONSOLE].title));
+    console_source = 1;
+    if (wins[APP_CONSOLE].open) {
+        wins[APP_CONSOLE].minimized = 0;
+        wins[APP_CONSOLE].open_time = ui_now;
+        focus_app(APP_CONSOLE);
+    } else {
+        toggle_app(APP_CONSOLE);
+    }
+    ui_pump();
+
+    module_running = 1;
+    int rc = rvmod_run(path);
+    module_running = 0;
+    if (module_mode) {
+        /* A program that opened a window has returned: the window goes with
+           it, since its frame list is static and now stale. */
+        rv_gui_close();
+        module_mode = 0;
+        wins[APP_CONSOLE].open = 0;
+    }
+    console_source = (rc == 0) ? 1 : 0;
+
+    char note[80];
+    int n = 0;
+    const char *prefix = rc == 0 ? "Ran " : "Program failed - ";
+    while (*prefix && n < 79) note[n++] = *prefix++;
+    for (int i = 0; title[i] && n < 79; i++) note[n++] = title[i];
+    note[n] = 0;
+    notif_push(note, rc == 0 ? C_GREEN : C_RED);
+}
+
 static void files_launch(int index)
 {
     if (index < 0 || index >= fs_entry_count)
@@ -2536,48 +2603,7 @@ static void files_launch(int index)
         return;
     }
 
-    serial_write("ui: launching ");
-    serial_write(path);
-    serial_write("\r\n");
-
-    /* Show the output window before the program runs.  The loader's work and
-       the program's own output then appear as they happen, instead of the
-       desktop sitting still until _start() returns. */
-    if (module_mode) {
-        rv_gui_close();
-        module_mode = 0;
-    }
-    path_copy(console_title, e->name, sizeof(console_title));
-    path_copy(wins[APP_CONSOLE].title, e->name,
-              sizeof(wins[APP_CONSOLE].title));
-    console_source = 1;
-    if (wins[APP_CONSOLE].open) {
-        wins[APP_CONSOLE].minimized = 0;
-        wins[APP_CONSOLE].open_time = ui_now;
-        focus_app(APP_CONSOLE);
-    } else {
-        toggle_app(APP_CONSOLE);
-    }
-    ui_pump();
-
-    int rc = rvmod_run(path);
-    if (module_mode) {
-        /* A program that opened a window has returned: the window goes with
-           it, since its frame list is static and now stale. */
-        rv_gui_close();
-        module_mode = 0;
-        wins[APP_CONSOLE].open = 0;
-    }
-    console_source = (rc == 0) ? 1 : 0;
-
-    char note[80];
-    int n = 0;
-    const char *prefix = rc == 0 ? "Ran " : "Program failed - ";
-    while (*prefix && n < 79) note[n++] = *prefix++;
-    for (int i = 0; e->name[i] && n < 79; i++) note[n++] = e->name[i];
-    note[n] = 0;
-    notif_push(note, rc == 0 ? C_GREEN : C_RED);
-
+    ui_launch_module(path, e->name);
 }
 
 static int app_files_click(int x, int y, int w, int h, int mx, int my)
@@ -2832,20 +2858,7 @@ static void dl_open(int index)
     }
 
     if (has_ext(dl_entries[index].name, "rvx")) {
-        if (ui_busy)
-            return;
-        path_copy(console_title, dl_entries[index].name, sizeof(console_title));
-        console_source = 1;
-        if (wins[APP_CONSOLE].open) {
-            wins[APP_CONSOLE].minimized = 0;
-            wins[APP_CONSOLE].open_time = ui_now;
-            focus_app(APP_CONSOLE);
-        } else {
-            toggle_app(APP_CONSOLE);
-        }
-        ui_pump();
-        int rc = rvmod_run(path);
-        console_source = (rc == 0) ? 1 : 0;
+        ui_launch_module(path, dl_entries[index].name);
         return;
     }
 
@@ -3448,48 +3461,6 @@ static int app_display_click(int x, int y, int w, int h, int mx, int my)
 }
 
 /* ------------------------------------------------------------------------- */
-/*  App: Revertical AI (shell)                                                */
-/* ------------------------------------------------------------------------- */
-static void app_ai_body(int x, int y, int w, int h)
-{
-    gfx_radial(x + w - S(40), y + S(20), S(180), 0x9A5CFF, C_PANEL, 34);
-
-    if (a_dock[APP_AI].pixels)
-        gfx_blit(&a_dock[APP_AI], x + S(4), y + S(4));
-
-    text_at(&g_font_title19, x + S(4), y + S(88), "Hello, Revertical.",
-            C_INK, 250);
-    text_at(&g_font_ui13, x + S(4), y + S(110),
-            "Your assistant is almost online. The model link arrives",
-            0x68748F, 220);
-    text_at(&g_font_ui13, x + S(4), y + S(126),
-            "with the next build.", 0x68748F, 220);
-
-    static const char *chips[3] = {
-        "Summarise my day", "Write some code", "Explain orbital mechanics"
-    };
-    static const u32 tints[3] = { C_TEAL, C_ACCENT, C_PURPLE };
-    for (int i = 0; i < 3; i++) {
-        int cy = y + S(146) + i * S(38);
-        int cw = tw(&g_font_ui13, chips[i]) + S(38);
-        gfx_panel(x + S(4), cy, cw, S(30), S(15), 0xFFFFFF, 120,
-                  0xCFDCFA, 170);
-        gfx_fill_circle(x + S(18), cy + S(15), S(4), tints[i], 255);
-        text_at(&g_font_ui13, x + S(28), cy + S(20), chips[i], C_INK, 230);
-    }
-
-    int iy = y + h - S(42);
-    gfx_panel(x, iy, w, S(38), S(19), 0xFFFFFF, 170, 0xCFDCFA, 180);
-    text_at(&g_font_ui13, x + S(16), iy + S(24), "Ask anything…",
-            0x98A3BA, 220);
-    int sx = x + w - S(28);
-    gfx_fill_circle(sx, iy + S(19), S(14), C_ACCENT, 255);
-    line(sx - S(5), iy + S(19), sx + S(4), iy + S(14), 0xFFFFFF, 245);
-    line(sx + S(4), iy + S(14), sx + S(2), iy + S(23), 0xFFFFFF, 245);
-    line(sx + S(2), iy + S(23), sx - S(2), iy + S(20), 0xFFFFFF, 245);
-}
-
-/* ------------------------------------------------------------------------- */
 /*  App: Installer                                                            */
 /* ------------------------------------------------------------------------- */
 static void size_mb_text(char *out, u32 bytes)
@@ -3986,7 +3957,6 @@ static void draw_window(int app)
     case APP_BROWSER:  app_browser_body(cx, cy, cw, ch); break;
     case APP_FILES:    app_files_body(cx, cy, cw, ch); break;
     case APP_SETTINGS: app_settings_body(cx, cy, cw, ch); break;
-    case APP_AI:       app_ai_body(cx, cy, cw, ch); break;
     case APP_INSTALLER: app_installer_body(cx, cy, cw, ch); break;
     case APP_CONSOLE:  app_console_body(cx, cy, cw, ch); break;
     case APP_DISPLAY:  app_display_body(cx, cy, cw, ch); break;

@@ -187,8 +187,9 @@ is preferred, and the UI scales with the display height.
   `_S5_`), with a safe-to-switch-off screen when the firmware refuses
 - Window manager: drag, focus, minimise, close, open animation, hover states, tooltips
 - PS/2 and USB mice with the same hardware cursor
-- Four dock apps - Browser, Files, Settings, Revertical AI - plus the live
-  Installer, Downloads and a Program Output console in the start menu
+- Four dock apps - Browser, Files, Settings and Revertical AI - plus the live
+  Installer, Downloads and a Program Output console in the start menu; the AI
+  window itself is `ai.rvx`, which the dock launches as a module
 - Input: polled PS/2 keyboard/mouse, Synaptics (including ALPS GlidePoint)
   and Elan touchpad detection, polled xHCI USB with HID boot and
   report-descriptor keyboards/mice, absolute USB touchscreens and precision
@@ -356,7 +357,8 @@ The installer:
 6. writes `/System/users` with the account and its PBKDF2-HMAC-SHA1 password
    hash (the salt is `RVOS1:` followed by the lowercase user name),
 7. writes the embedded demo modules (`rvstd.lib`, `hello.rvx`,
-   `systeminfo.rvx`) so the installed disk can run them,
+   `systeminfo.rvx`, `taskmanager.rvx`, `ai.rvx`, `hello_cpp.rvx`, `c.lib`,
+   `cpp.lib`) so the installed disk can run them,
 8. writes `/System/installed` last and verifies the volume by reading it back.
 
 The installed disk is bootable in both modes: BIOS firmware runs the MBR at
@@ -1162,9 +1164,12 @@ host as well.
 
 ## Revertical AI
 
-The Revertical AI app is intentionally a designed shell: window, welcome state,
-suggestion chips and composer are in place, but no model calls or system prompt are
-wired up yet. That comes in the next build.
+The Revertical AI app is a module: `apps/ai.c` builds `ai.rvx`, which the dock,
+the start menu and Files all launch. It opens its own window through the module
+GUI API and draws the welcome state, suggestion chips and composer from the
+retained display list. No model calls or system prompt are wired up yet; that
+comes in the next build. Keeping the window out of `kernel/ui.c` leaves the
+kernel with only the dock icon and the launcher.
 
 ## Build
 
@@ -1244,7 +1249,7 @@ kernel/wifi.c      PCI radio discovery, demo AP table, WPA2-PSK supplicant
 kernel/sha1.c      SHA-1, HMAC-SHA-1, PBKDF2
 kernel/kbd.c       polled PS/2 keyboard
 apps/*.c           demo modules (rvstd library, hello, systeminfo, testsuite,
-                   taskmanager); libs/c (header.c + header.h) and libs/cpp
+                   taskmanager, ai); libs/c (header.c + header.h) and libs/cpp
                    (header.cpp + extensionless header) build c.lib and cpp.lib
 tools/rvlink.py    ELF64 -> RVLB/RVEX linker and inspector
 tools/rvpkg.py     .rvpkg package writer, lister, checker and extractor
