@@ -34,8 +34,9 @@ extern void  rv_print(const char *s);
 extern u32   rv_tick_ms(void);
 extern int   rv_gui_open(const char *title, int w, int h);
 extern void  rv_gui_close(void);
-extern int   rv_gui_active(void);
 extern int   rv_gui_closed(void);
+extern int   rv_gui_width(void);
+extern int   rv_gui_height(void);
 extern void  rv_gui_clear(u32 color);
 extern void  rv_gui_rect(int x, int y, int w, int h, u32 color);
 extern void  rv_gui_frame(int x, int y, int w, int h, u32 color);
@@ -76,7 +77,7 @@ extern u32   rv_mem_used(void);
 #define BTN_H   26
 #define LIST_Y  132
 #define ROW_H   19
-#define ROWS    16
+#define FOOTER  26
 
 static volatile u32 worker_ticks;
 static int self_pid;
@@ -137,11 +138,12 @@ static void worker(void *arg)
     void *block = rv_malloc(16u * 1024u);
     for (int i = 0; i < 100000; i++)
         worker_ticks = worker_ticks + id + (u32)i;
-    while (rv_gui_active() && !rv_gui_closed()) {
+    /* The task manager kills its workers on exit, so they only have to
+       wait here.  Sleeping keeps the desktop responsive, and the heap
+       charges go when the process is reaped. */
+    (void)block;
+    for (;;)
         rv_proc_sleep(120);
-    }
-    if (block)
-        rv_free(block);
 }
 
 static int worker_of(int ppid)
@@ -209,6 +211,16 @@ static void kill_selected(void)
 
 static void draw(void)
 {
+    int ww = rv_gui_width();
+    int hh = rv_gui_height();
+    if (ww <= 0 || hh <= 0) {
+        ww = WIN_W;
+        hh = WIN_H;
+    }
+    int rows = (hh - FOOTER - LIST_Y) / ROW_H;
+    if (rows < 0) rows = 0;
+    if (rows > PROC_MAX) rows = PROC_MAX;
+
     rv_gui_clear(C_BG);
 
     rv_gui_text_big(16, 12, "Task Manager", C_INK);
@@ -254,10 +266,10 @@ static void draw(void)
     }
     copy(line, "workers: ", sizeof(line));
     num_text(line + s_len(line), (u32)worker_of(self_pid));
-    rv_gui_text(WIN_W - 100, 92, line, C_MUTED);
+    rv_gui_text(ww - 100, 92, line, C_MUTED);
 
     /* Header */
-    rv_gui_rect(16, 110, WIN_W - 32, 20, 0xEDF3FFu);
+    rv_gui_rect(16, 110, ww - 32, 20, 0xEDF3FFu);
     rv_gui_text(24, 113, "PID", C_SOFT);
     rv_gui_text(70, 113, "NAME", C_SOFT);
     rv_gui_text(230, 113, "STATE", C_SOFT);
@@ -266,7 +278,7 @@ static void draw(void)
 
     /* Rows, in slot order: the same walk is used to hit-test a click. */
     int row = 0;
-    for (int i = 0; i < PROC_MAX && row < ROWS; i++) {
+    for (int i = 0; i < PROC_MAX && row < rows; i++) {
         ProcInfo p;
         if (!rv_proc_info(i, &p))
             continue;
@@ -276,7 +288,7 @@ static void draw(void)
         int selected = (p.id == selected_pid);
 
         if (selected) {
-            rv_gui_round(16, y - 1, WIN_W - 32, ROW_H, 6, C_SEL);
+            rv_gui_round(16, y - 1, ww - 32, ROW_H, 6, C_SEL);
             rv_gui_rect(16, y - 1, 3, ROW_H, C_ACCENT);
         }
 
@@ -310,8 +322,8 @@ static void draw(void)
         rv_gui_text(24, LIST_Y + 2, "No processes in the table.", C_MUTED);
 
     /* Footer: memory in use and the last action. */
-    int fy = WIN_H - 26;
-    rv_gui_rect(16, fy - 8, WIN_W - 32, 1, C_LINE);
+    int fy = hh - FOOTER;
+    rv_gui_rect(16, fy - 8, ww - 32, 1, C_LINE);
     copy(line, "Process memory: ", sizeof(line));
     num_text(line + s_len(line), rv_mem_used() / 1024u);
     int ln = s_len(line);
@@ -321,7 +333,7 @@ static void draw(void)
     line[ln] = 0;
     rv_gui_text(20, fy, line, C_MUTED);
     if (status[0])
-        rv_gui_text(WIN_W - 220, fy, status, C_SOFT);
+        rv_gui_text(ww - 220, fy, status, C_SOFT);
 }
 
 int _start(void)
@@ -354,11 +366,12 @@ int _start(void)
                     continue;
                 }
                 if (y >= LIST_Y) {
+                    int rows = (rv_gui_height() - FOOTER - LIST_Y) / ROW_H;
                     int row = (y - LIST_Y) / ROW_H;
-                    if (row >= 0 && row < ROWS) {
+                    if (row >= 0 && row < rows) {
                         ProcInfo p;
                         int seen = 0;
-                        for (int i = 0; i < PROC_MAX && seen < ROWS; i++) {
+                        for (int i = 0; i < PROC_MAX && seen < rows; i++) {
                             if (!rv_proc_info(i, &p))
                                 continue;
                             if (seen == row) {

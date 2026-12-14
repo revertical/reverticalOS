@@ -1,7 +1,6 @@
-/* Module window: a retained display list plus an event queue. */
+/* Module windows: a retained display list and an event queue per program. */
 
 #include "rvgui.h"
-#include "ui.h"
 #include "gfx.h"
 #include "assets.h"
 #include "string.h"
@@ -9,19 +8,20 @@
 #include "proc.h"
 
 typedef struct {
+    int used;                   /* a process owns this slot */
     int open;
     int closed;
+    int owner_pid;
     char title[48];
-    int w, h;
+    int w, h;                   /* the size the module draws in */
     int cmd_count;
+    int content_w, content_h;   /* the client size of the last paint */
+    RvGuiCmd cmds[RV_GUI_CMD_MAX];
+    RvGuiEvent events[RV_GUI_EVENT_MAX];
+    int ev_head, ev_count;
 } ModWin;
 
-static ModWin win;
-static int owner_pid;           /* the program that opened the window */
-static RvGuiCmd cmds[RV_GUI_CMD_MAX];
-static RvGuiEvent events[RV_GUI_EVENT_MAX];
-static int ev_head, ev_count;
-static int content_w, content_h;
+static ModWin wins[RV_GUI_WINS];
 
 static void copy(char *dst, const char *src, int max)
 {
@@ -35,77 +35,177 @@ static void copy(char *dst, const char *src, int max)
     dst[i] = 0;
 }
 
-int rv_gui_active(void)
+static int clamp_size(int v, int lo, int hi)
 {
-    return win.open;
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
 }
 
-int rv_gui_closed(void)
+/* The window of the process that is calling.  Every window call on the
+   module side goes through here, so a program can only touch its own. */
+static ModWin *cur(void)
 {
-    return win.closed;
+    int pid = proc_current_id();
+    if (pid <= 0)
+        return 0;
+    for (int i = 0; i < RV_GUI_WINS; i++)
+        if (wins[i].used && wins[i].owner_pid == pid)
+            return &wins[i];
+    return 0;
 }
 
-const char *rv_gui_title(void)
+static ModWin *slot_win(int slot)
 {
-    return win.title;
+    if (slot < 0 || slot >= RV_GUI_WINS)
+        return 0;
+    return &wins[slot];
 }
 
-int rv_gui_width(void)  { return win.w; }
-int rv_gui_height(void) { return win.h; }
-
-int rv_gui_owner(void)
+static void clear_events(ModWin *w)
 {
-    return owner_pid;
+    w->ev_head = 0;
+    w->ev_count = 0;
+}
+
+static void push_event(ModWin *w, int type, int x, int y, int key)
+{
+    if (!w)
+        return;
+    if (w->ev_count >= RV_GUI_EVENT_MAX) {
+        /* Drop the oldest so the queue always holds the latest input. */
+        w->ev_head = (w->ev_head + 1) % RV_GUI_EVENT_MAX;
+        w->ev_count--;
+    }
+    int slot = (w->ev_head + w->ev_count) % RV_GUI_EVENT_MAX;
+    w->events[slot].type = type;
+    w->events[slot].x = x;
+    w->events[slot].y = y;
+    w->events[slot].key = key;
+    w->ev_count++;
+}
+
+int rv_gui_slots(void)
+{
+    return RV_GUI_WINS;
+}
+
+int rv_gui_slot_state(int slot, RvGuiWinInfo *out)
+{
+    ModWin *w = slot_win(slot);
+    if (!w || !w->used)
+        return 0;
+    if (out) {
+        out->open = w->open;
+        out->closed = w->closed;
+        out->pid = w->owner_pid;
+        out->title = w->title;
+        out->w = w->w;
+        out->h = w->h;
+    }
+    return 1;
 }
 
 int rv_gui_open(const char *title, int w, int h)
 {
-    /* One module window at a time.  A program cannot take the window from
-       another that is still running; it gets 0 and can say so. */
     int pid = proc_current_id();
-    if (win.open && owner_pid && owner_pid != pid &&
-        proc_find(owner_pid) >= 0)
+    if (pid <= 0)
         return 0;
 
-    if (w < 160) w = 160;
-    if (h < 100) h = 100;
-    if (w > 1600) w = 1600;
-    if (h > 1000) h = 1000;
+    w = clamp_size(w, 160, 1600);
+    h = clamp_size(h, 100, 1000);
 
-    owner_pid = pid;
-    copy(win.title, title && title[0] ? title : "Program", sizeof(win.title));
-    win.w = w;
-    win.h = h;
-    win.open = 1;
-    win.closed = 0;
-    win.cmd_count = 0;
-    ev_head = ev_count = 0;
+    ModWin *mine = cur();
+    if (!mine) {
+        for (int i = 0; i < RV_GUI_WINS; i++)
+            if (!wins[i].used) {
+                mine = &wins[i];
+                break;
+            }
+        if (!mine)
+            return 0;
+        mine->used = 1;
+        mine->owner_pid = pid;
+    }
 
-    ui_module_window(win.title, w, h);
-    return 1;
+    mine->open = 1;
+    mine->closed = 0;
+    mine->w = w;
+    mine->h = h;
+    mine->cmd_count = 0;
+    mine->content_w = w;
+    mine->content_h = h;
+    clear_events(mine);
+    copy(mine->title, title && title[0] ? title : "Program",
+         sizeof(mine->title));
+
+    return (int)(mine - wins) + 1;
 }
 
 void rv_gui_close(void)
 {
-    win.open = 0;
-    win.closed = 1;
-    win.cmd_count = 0;
-    owner_pid = 0;
+    ModWin *w = cur();
+    if (!w)
+        return;
+    w->open = 0;
+    w->closed = 1;
+    w->used = 0;
+    w->owner_pid = 0;
+    w->cmd_count = 0;
+    clear_events(w);
 }
 
-void rv_gui_notify_close(void)
+void rv_gui_close_pid(int pid)
 {
-    win.closed = 1;
-    rv_gui_push_event(RV_EV_CLOSE, 0, 0, 0);
+    if (pid <= 0)
+        return;
+    for (int i = 0; i < RV_GUI_WINS; i++) {
+        ModWin *w = &wins[i];
+        if (!w->used || w->owner_pid != pid)
+            continue;
+        memset(w, 0, sizeof(*w));
+        return;
+    }
+}
+
+int rv_gui_active(void)
+{
+    ModWin *w = cur();
+    return w ? w->open : 0;
+}
+
+int rv_gui_closed(void)
+{
+    ModWin *w = cur();
+    return w ? w->closed : 1;
+}
+
+const char *rv_gui_title(void)
+{
+    ModWin *w = cur();
+    return w ? w->title : "";
+}
+
+int rv_gui_width(void)
+{
+    ModWin *w = cur();
+    return w ? w->w : 0;
+}
+
+int rv_gui_height(void)
+{
+    ModWin *w = cur();
+    return w ? w->h : 0;
 }
 
 static RvGuiCmd *add_cmd(int type)
 {
-    if (!win.open)
+    ModWin *w = cur();
+    if (!w || !w->open)
         return 0;
-    if (win.cmd_count >= RV_GUI_CMD_MAX)
+    if (w->cmd_count >= RV_GUI_CMD_MAX)
         return 0;
-    RvGuiCmd *c = &cmds[win.cmd_count++];
+    RvGuiCmd *c = &w->cmds[w->cmd_count++];
     memset(c, 0, sizeof(*c));
     c->type = (u16)type;
     return c;
@@ -113,16 +213,17 @@ static RvGuiCmd *add_cmd(int type)
 
 void rv_gui_clear(u32 color)
 {
-    if (!win.open)
+    ModWin *w = cur();
+    if (!w || !w->open)
         return;
     /* A clear starts a new frame: everything before it is invisible. */
-    win.cmd_count = 0;
+    w->cmd_count = 0;
     RvGuiCmd *c = add_cmd(RV_GUI_CLEAR);
     if (c) {
         c->x = 0;
         c->y = 0;
-        c->w = (i16)win.w;
-        c->h = (i16)win.h;
+        c->w = (i16)w->w;
+        c->h = (i16)w->h;
         c->color = color;
     }
 }
@@ -148,8 +249,8 @@ void rv_gui_round(int x, int y, int w, int h, int radius, u32 color)
     RvGuiCmd *c = add_cmd(RV_GUI_ROUND);
     if (!c) return;
     c->x = (i16)x; c->y = (i16)y; c->w = (i16)w; c->h = (i16)h;
-    c->color = color;
     c->len = (u16)radius;
+    c->color = color;
 }
 
 void rv_gui_line(int x0, int y0, int x1, int y1, u32 color)
@@ -191,35 +292,56 @@ void rv_gui_text_big(int x, int y, const char *text, u32 color)
 
 void rv_gui_present(void)
 {
-    if (!win.open)
-        return;
-    ui_module_refresh();
+    /* The desktop repaints the retained frame on its next pass; a program
+       that already runs inside the desktop loop has nothing to flush. */
 }
 
 int rv_gui_event(RvGuiEvent *out)
 {
-    if (ev_count <= 0)
+    ModWin *w = cur();
+    if (!w || w->ev_count <= 0)
         return 0;
     if (out)
-        *out = events[ev_head];
-    ev_head = (ev_head + 1) % RV_GUI_EVENT_MAX;
-    ev_count--;
+        *out = w->events[w->ev_head];
+    w->ev_head = (w->ev_head + 1) % RV_GUI_EVENT_MAX;
+    w->ev_count--;
     return 1;
 }
 
-void rv_gui_push_event(int type, int x, int y, int key)
+void rv_gui_slot_click(int slot, int px, int py)
 {
-    if (ev_count >= RV_GUI_EVENT_MAX) {
-        /* Drop the oldest so the queue always holds the latest input. */
-        ev_head = (ev_head + 1) % RV_GUI_EVENT_MAX;
-        ev_count--;
-    }
-    int slot = (ev_head + ev_count) % RV_GUI_EVENT_MAX;
-    events[slot].type = type;
-    events[slot].x = x;
-    events[slot].y = y;
-    events[slot].key = key;
-    ev_count++;
+    ModWin *w = slot_win(slot);
+    if (!w || !w->used || !w->open || w->closed)
+        return;
+    /* The event carries client pixels; rv_gui_client() maps them into the
+       module's own coordinates, so the shell must not pre-scale them. */
+    push_event(w, RV_EV_CLICK, px, py, 0);
+}
+
+void rv_gui_slot_key(int slot, int key)
+{
+    ModWin *w = slot_win(slot);
+    if (!w || !w->used || !w->open || w->closed)
+        return;
+    push_event(w, RV_EV_KEY, 0, 0, key);
+}
+
+void rv_gui_slot_close(int slot)
+{
+    ModWin *w = slot_win(slot);
+    if (!w || !w->used || w->closed)
+        return;
+    w->closed = 1;
+    push_event(w, RV_EV_CLOSE, 0, 0, 0);
+}
+
+void rv_gui_slot_resize(int slot, int w, int h)
+{
+    ModWin *mw = slot_win(slot);
+    if (!mw || !mw->used)
+        return;
+    mw->w = clamp_size(w, 160, 2048);
+    mw->h = clamp_size(h, 100, 1536);
 }
 
 /* The window is laid out in the desktop's scale, while a module draws in
@@ -231,17 +353,18 @@ static int mx(int origin, int v, int have, int want)
     return origin + v * have / want;
 }
 
-/* Called by draw_window inside the window's content clip. */
-void rv_gui_paint(int x, int y, int w, int h)
+/* Called by the shell inside the window's content clip. */
+void rv_gui_slot_paint(int slot, int x, int y, int w, int h)
 {
-    if (!win.open)
+    ModWin *win = slot_win(slot);
+    if (!win || !win->used || !win->open)
         return;
-    int mw = win.w, mh = win.h;
-    content_w = w;
-    content_h = h;
+    int mw = win->w, mh = win->h;
+    win->content_w = w;
+    win->content_h = h;
 
-    for (int i = 0; i < win.cmd_count; i++) {
-        RvGuiCmd *c = &cmds[i];
+    for (int i = 0; i < win->cmd_count; i++) {
+        RvGuiCmd *c = &win->cmds[i];
         switch (c->type) {
         case RV_GUI_CLEAR:
             gfx_fill_rect(x, y, w, h, c->color);
@@ -303,17 +426,13 @@ void rv_gui_paint(int x, int y, int w, int h)
 
 void rv_gui_client(int px, int py, int *x, int *y)
 {
+    ModWin *w = cur();
+    int cw = w ? w->content_w : 0;
+    int ch = w ? w->content_h : 0;
+    int mw = w ? w->w : 0;
+    int mh = w ? w->h : 0;
     if (x)
-        *x = (content_w > 0 && win.w > 0) ? px * win.w / content_w : px;
+        *x = (cw > 0 && mw > 0) ? px * mw / cw : px;
     if (y)
-        *y = (content_h > 0 && win.h > 0) ? py * win.h / content_h : py;
-}
-
-int rv_gui_cmd_count(void) { return win.open ? win.cmd_count : 0; }
-
-const RvGuiCmd *rv_gui_cmd(int index)
-{
-    if (index < 0 || index >= win.cmd_count)
-        return 0;
-    return &cmds[index];
+        *y = (ch > 0 && mh > 0) ? py * mh / ch : py;
 }

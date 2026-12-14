@@ -139,8 +139,7 @@ static void run_finished(void *arg, int code)
     run->exit_code = code;
     run->finished = 1;
 
-    if (rv_gui_owner() == run->pid)
-        rv_gui_close();
+    rv_gui_close_pid(run->pid);
 
     if (run->base) {
         kfree((void *)run->base);

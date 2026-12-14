@@ -8,18 +8,22 @@
  * A module that wants a live window instead of the text output window calls
  * rv_gui_open(), draws a frame with the calls below and then rv_gui_present().
  * The frame is kept as a small display list, so the desktop can repaint the
- * window at any time (after a drag, another window opening, a display mode
- * change) without the module being involved.  A module that wants a timer
- * loop calls rv_proc_sleep() between frames; the process scheduler keeps the
- * rest of the desktop alive.
+ * window at any time (after a drag, a resize, another window opening, a
+ * display mode change) without the module being involved.  A module that
+ * wants a timer loop calls rv_proc_sleep() between frames; the process
+ * scheduler keeps the rest of the desktop alive.
  *
- * Only one module window exists at a time, which matches the single module
- * arena and keeps the frame list in static storage.
+ * Several programs can have a window at once: every slot below is one
+ * desktop window, owned by the process that opened it.  The drawing and
+ * event calls act on the calling process's own window; the desktop side
+ * addresses windows by slot index and does not depend on the module being
+ * scheduled.
  */
 
-#define RV_GUI_CMD_MAX   384
-#define RV_GUI_TEXT_MAX   96
-#define RV_GUI_EVENT_MAX  24
+#define RV_GUI_WINS       4
+#define RV_GUI_CMD_MAX  384
+#define RV_GUI_TEXT_MAX  96
+#define RV_GUI_EVENT_MAX 24
 
 enum {
     RV_GUI_CLEAR = 1,
@@ -54,11 +58,10 @@ typedef struct {
     char text[RV_GUI_TEXT_MAX];
 } RvGuiCmd;
 
-/* Open (or reuse) the module window.  Returns 1 on success. */
+/* Open the calling process's window.  Returns the slot number plus one, or 0
+   when every slot is taken. */
 int  rv_gui_open(const char *title, int w, int h);
 void rv_gui_close(void);
-/* The process that opened the module window, or 0. */
-int  rv_gui_owner(void);
 int  rv_gui_active(void);
 int  rv_gui_closed(void);          /* the user clicked the close box */
 
@@ -80,12 +83,24 @@ void rv_gui_present(void);
 
 /* Event queue: filled by the desktop, drained by the module. */
 int  rv_gui_event(RvGuiEvent *out);
-void rv_gui_push_event(int type, int x, int y, int key);
 
-/* Desktop side. */
-void rv_gui_paint(int x, int y, int w, int h);   /* replay the frame list */
-void rv_gui_notify_close(void);
-int  rv_gui_cmd_count(void);
-const RvGuiCmd *rv_gui_cmd(int index);
+/* Desktop side, by slot index 0..RV_GUI_WINS-1. */
+typedef struct {
+    int open;           /* a process has drawn in the slot */
+    int closed;         /* the user closed it; the process has not gone yet */
+    int pid;
+    const char *title;
+    int w, h;           /* the size the module draws in */
+} RvGuiWinInfo;
+
+int  rv_gui_slots(void);
+int  rv_gui_slot_state(int slot, RvGuiWinInfo *out);
+void rv_gui_slot_paint(int slot, int x, int y, int w, int h);
+void rv_gui_slot_click(int slot, int px, int py);
+void rv_gui_slot_key(int slot, int key);
+void rv_gui_slot_close(int slot);
+void rv_gui_slot_resize(int slot, int w, int h);
+/* Release whatever the process owned; called from its exit hook. */
+void rv_gui_close_pid(int pid);
 
 #endif

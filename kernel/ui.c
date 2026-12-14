@@ -37,7 +37,12 @@
 #include "power.h"
 #include "rvpkg.h"
 
-#define APP_COUNT 8
+/* The first-party applications get fixed slots; after them comes one slot
+   per module window, so a program's window is an ordinary desktop window:
+   it drags, minimises, resizes and stacks like the rest. */
+#define APP_FIRSTPARTY 8
+#define APP_MOD0      APP_FIRSTPARTY
+#define APP_COUNT     (APP_MOD0 + RV_GUI_WINS)
 #define DOCK_APPS 4
 enum {
     APP_BROWSER = 0,
@@ -100,10 +105,13 @@ static int nav_hover = -1;
 static int dock_hover = -1;
 static int close_hover = -1;
 static int min_hover = -1;
+static int resize_hover = -1;
 static int notif_open;
 static int panels_hidden;
 static int drag_app = -1;
 static int drag_dx, drag_dy;
+static int resize_app = -1;
+static int resize_w0, resize_h0, resize_mx0, resize_my0;
 
 static int live_env = 1;
 static int shortcut_hover;
@@ -128,7 +136,7 @@ enum {
 };
 
 #define START_ACTIONS 3
-#define START_ENTRIES (APP_COUNT + START_ACTIONS)
+#define START_ENTRIES (APP_FIRSTPARTY + START_ACTIONS)
 
 static int screen_mode = SCREEN_DESKTOP;
 static int start_open;
@@ -221,8 +229,23 @@ static int clock_hour = -1, clock_minute = -1, clock_day = -1;
 
 static const char *app_names[APP_COUNT] = {
     "Browser", "Files", "Settings", "Revertical AI", "Installer",
-    "Program Output", "Display", "Downloads"
+    "Program Output", "Display", "Downloads",
+    "Program", "Program", "Program", "Program"
 };
+
+/* The title bar tint of each window: first-party apps keep theirs, module
+   windows take a colour of their own so several are easy to tell apart. */
+static u32 app_tint(int app)
+{
+    u32 tints[APP_COUNT] = {
+        C_TEAL, C_ACCENT, 0x6E7E9Eu, C_PINK, 0x2F9B8Fu, 0x2FBF71u,
+        0xE8A33Du, 0x3C74FFu,
+        0x16C6C8u, 0x8A5CFFu, 0xE8469Fu, 0x2F9B8Fu
+    };
+    if (app < 0 || app >= APP_COUNT)
+        return C_ACCENT;
+    return tints[app];
+}
 
 static int S(int v)
 {
@@ -406,14 +429,37 @@ static void window_defaults(int app)
     if (w->h > screen_h - S(150)) w->h = screen_h - S(150);
     int base_x = (screen_w - w->w) / 2;
     int base_y = (screen_h - w->h) / 2 - S(48);
-    int offx[APP_COUNT] = { -S(56), S(56), -S(20), S(20), 0, 0, 0, 0 };
-    int offy[APP_COUNT] = { -S(18), S(14), -S(6), S(6), 0, 0, 0, 0 };
+    int offx[APP_COUNT] = { -S(56), S(56), -S(20), S(20), 0, 0, 0, 0,
+                            0, 0, 0, 0 };
+    int offy[APP_COUNT] = { -S(18), S(14), -S(6), S(6), 0, 0, 0, 0,
+                            0, 0, 0, 0 };
     w->x = base_x + offx[app];
     w->y = base_y + offy[app];
     w->x = iclamp(w->x, S(24) - w->w, screen_w - S(24));
     w->y = iclamp(w->y, S(18), screen_h - S(110));
     w->open = 0;
     w->minimized = 0;
+}
+
+/* The smallest sensible size per application.  Below it the body has no
+   room for its controls, so the resize stops rather than clipping them. */
+static void min_window_size(int app, int *mw, int *mh)
+{
+    *mw = S(360);
+    *mh = S(240);
+    if (app == APP_BROWSER) {
+        *mw = S(520); *mh = S(340);
+    } else if (app == APP_INSTALLER) {
+        *mw = S(460); *mh = S(360);
+    } else if (app == APP_SETTINGS) {
+        *mw = S(440); *mh = S(320);
+    } else if (app == APP_DISPLAY) {
+        *mw = S(440); *mh = S(460);
+    } else if (app == APP_FILES) {
+        *mw = S(460); *mh = S(300);
+    } else if (app >= APP_MOD0) {
+        *mw = S(280); *mh = S(200);
+    }
 }
 
 void ui_init(void)
@@ -551,10 +597,23 @@ static void focus_app(int app)
 
 static void toggle_app(int app)
 {
-    /* Revertical AI is a module now: the dock and the start menu keep its
-       icon, and opening it runs /System/Apps/ai.rvx in the module window.
-       There is no kernel window for it any more. */
+    /* Revertical AI is a module: the dock and the start menu keep its icon,
+       and opening it runs /System/Apps/ai.rvx.  Once its window is up the
+       icon brings that window forward instead of starting a second copy. */
     if (app == APP_AI) {
+        for (int i = 0; i < RV_GUI_WINS; i++) {
+            RvGuiWinInfo info;
+            if (!rv_gui_slot_state(i, &info) || info.closed || !info.title)
+                continue;
+            if (strcmp(info.title, "Revertical AI") != 0)
+                continue;
+            Window *mw = &wins[APP_MOD0 + i];
+            if (mw->open) {
+                mw->minimized = 0;
+                focus_app(APP_MOD0 + i);
+                return;
+            }
+        }
         ui_launch_module("/System/Apps/ai.rvx", app_names[APP_AI]);
         return;
     }
@@ -1932,49 +1991,112 @@ static int app_browser_click(int x, int y, int w, int h, int mx, int my)
 /* ------------------------------------------------------------------------- */
 static char console_title[64] = "Program Output";
 static int console_source = -1;
-static int module_mode;
-static int module_pid;          /* the program the console is following */
+static int module_pid;          /* the program the console is showing */
 
-void ui_module_window(const char *title, int w, int h)
+/* Every launched program is watched until its process goes, so each one
+   gets its own "finished" notice even when several run together. */
+#define FOLLOW_MAX 8
+static int follow_pids[FOLLOW_MAX];
+static char follow_titles[FOLLOW_MAX][40];
+
+static void follow_add(int pid, const char *title)
 {
-    Window *win = &wins[APP_CONSOLE];
-    if (!win->open) {
-        window_defaults(APP_CONSOLE);
-        win->open = 1;
-        win->open_time = ui_now;
+    int slot = -1;
+    for (int i = 0; i < FOLLOW_MAX; i++) {
+        if (follow_pids[i] == pid)
+            return;                 /* already watched */
+        if (follow_pids[i] == 0 && slot < 0)
+            slot = i;
     }
-    win->minimized = 0;
-    module_mode = 1;
-    console_source = -1;
-    path_copy(win->title, title && title[0] ? title : "Program",
-              sizeof(win->title));
-    path_copy(console_title, win->title, sizeof(console_title));
-    int ww = S(w) + S(28);
-    int wh = S(h) + S(72);
-    if (ww < S(240)) ww = S(240);
-    if (wh < S(180)) wh = S(180);
-    if (ww > screen_w - S(40)) ww = screen_w - S(40);
-    if (wh > screen_h - S(80)) wh = screen_h - S(80);
-    win->w = ww;
-    win->h = wh;
-    win->x = (screen_w - ww) / 2;
-    win->y = (screen_h - wh) / 2;
-    focus_app(APP_CONSOLE);
-    panels_hidden = 0;
-    notif_open = 0;
+    if (slot < 0) {
+        /* Full: drop the oldest entry and reuse its slot. */
+        for (int i = 1; i < FOLLOW_MAX; i++) {
+            follow_pids[i - 1] = follow_pids[i];
+            path_copy(follow_titles[i - 1], follow_titles[i],
+                      sizeof(follow_titles[0]));
+        }
+        slot = FOLLOW_MAX - 1;
+    }
+    follow_pids[slot] = pid;
+    path_copy(follow_titles[slot], title && title[0] ? title : "Program",
+              sizeof(follow_titles[0]));
 }
 
-void ui_module_refresh(void)
+/* Module windows are desktop windows in their own slots.  The shell keeps
+   the last size it synced and the owning pid, so it notices a new program,
+   a window the module closed, and a window the user resized. */
+static int mod_pid[RV_GUI_WINS];
+static int mod_w[RV_GUI_WINS];
+static int mod_h[RV_GUI_WINS];
+
+static void module_window_place(int slot)
 {
-    ui_pump();
+    Window *w = &wins[APP_MOD0 + slot];
+    int offx = slot * S(34);
+    int offy = slot * S(26);
+    w->x = (screen_w - w->w) / 2 + offx;
+    w->y = (screen_h - w->h) / 2 - S(40) + offy;
+    w->x = iclamp(w->x, S(24) - w->w, screen_w - S(24));
+    w->y = iclamp(w->y, S(18), screen_h - S(110));
+}
+
+/* Follow the module window slots: open a desktop window when a program
+   opens its own, hide it when the program or the user closes it, and keep
+   the size in step. */
+static void module_sync(void)
+{
+    for (int i = 0; i < RV_GUI_WINS; i++) {
+        RvGuiWinInfo info;
+        Window *w = &wins[APP_MOD0 + i];
+        int live = rv_gui_slot_state(i, &info);
+
+        if (!live || info.closed) {
+            if (w->open) {
+                w->open = 0;
+                w->minimized = 0;
+            }
+            mod_pid[i] = 0;
+            continue;
+        }
+
+        if (mod_pid[i] != info.pid) {
+            mod_pid[i] = info.pid;
+            mod_w[i] = info.w;
+            mod_h[i] = info.h;
+            if (!w->open) {
+                path_copy(w->title, info.title ? info.title : "Program",
+                          sizeof(w->title));
+                w->w = S(info.w) + S(28);
+                w->h = S(info.h) + S(72);
+                if (w->w > screen_w - S(40)) w->w = screen_w - S(40);
+                if (w->h > screen_h - S(80)) w->h = screen_h - S(80);
+                w->open = 1;
+                w->minimized = 0;
+                w->open_time = ui_now;
+                module_window_place(i);
+                focus_app(APP_MOD0 + i);
+                /* The program draws its own window now; the text console
+                   would only cover it. */
+                if (module_pid == info.pid)
+                    wins[APP_CONSOLE].open = 0;
+            }
+        } else if (info.w != mod_w[i] || info.h != mod_h[i]) {
+            /* The module asked for another size: follow it. */
+            mod_w[i] = info.w;
+            mod_h[i] = info.h;
+            w->w = S(info.w) + S(28);
+            w->h = S(info.h) + S(72);
+            if (w->w > screen_w - S(40)) w->w = screen_w - S(40);
+            if (w->h > screen_h - S(80)) w->h = screen_h - S(80);
+        }
+        if (w->title[0] == 0 || strcmp(w->title, info.title) != 0)
+            path_copy(w->title, info.title ? info.title : "Program",
+                      sizeof(w->title));
+    }
 }
 
 void app_console_body(int x, int y, int w, int h)
 {
-    if (module_mode && rv_gui_active()) {
-        rv_gui_paint(x, y, w, h);
-        return;
-    }
     text_at(&g_font_ui15sb, x + S(2), y + S(18), console_title, C_INK, 245);
 
     if (console_source < 0) {
@@ -2454,12 +2576,6 @@ static void files_preview(int index)
 static void module_finished(int pid, const char *title)
 {
     int code = rvmod_exit_code_of(pid);
-
-    if (module_mode && (rv_gui_owner() == 0 || rv_gui_owner() == pid)) {
-        rv_gui_close();
-        module_mode = 0;
-        wins[APP_CONSOLE].open = 0;
-    }
     console_source = 1;
 
     char note[80];
@@ -2475,14 +2591,20 @@ static void module_finished(int pid, const char *title)
    is killed from the task manager. */
 static void module_poll(void)
 {
-    if (!module_pid)
-        return;
-    if (proc_find(module_pid) >= 0)
-        return;
-
-    int pid = module_pid;
-    module_pid = 0;
-    module_finished(pid, console_title);
+    for (int i = 0; i < FOLLOW_MAX; i++) {
+        if (!follow_pids[i])
+            continue;
+        if (proc_find(follow_pids[i]) >= 0)
+            continue;
+        int pid = follow_pids[i];
+        char title[40];
+        path_copy(title, follow_titles[i], sizeof(title));
+        follow_pids[i] = 0;
+        follow_titles[i][0] = 0;
+        if (module_pid == pid)
+            module_pid = 0;
+        module_finished(pid, title);
+    }
 }
 
 static void ui_launch_module(const char *path, const char *label)
@@ -2490,25 +2612,13 @@ static void ui_launch_module(const char *path, const char *label)
     if (ui_busy)
         return;                 /* the click landed inside a pump */
 
-    /* The module window belongs to one process at a time.  A program that
-       opened it and is still alive keeps it; the launch is refused rather
-       than pulling the window out from under it. */
-    int owner = rv_gui_owner();
-    if (owner && proc_find(owner) >= 0) {
-        notif_push("A program is already running", C_RED);
-        return;
-    }
-
     serial_write("ui: launching ");
     serial_write(path);
     serial_write("\r\n");
 
     /* Show the output window while the loader works, so its messages and the
-       program's own output appear as they happen. */
-    if (module_mode) {
-        rv_gui_close();
-        module_mode = 0;
-    }
+       program's own output appear as they happen.  A program that opens a
+       window of its own replaces it; see module_sync(). */
     const char *title = (label && label[0]) ? label : path;
     path_copy(console_title, title, sizeof(console_title));
     path_copy(wins[APP_CONSOLE].title, title,
@@ -2525,8 +2635,9 @@ static void ui_launch_module(const char *path, const char *label)
 
     int pid = rvmod_run(path);
     if (pid > 0) {
-        /* The console follows this process; module_poll() finishes the run. */
+        /* The console shows this process; module_poll() notices its end. */
         module_pid = pid;
+        follow_add(pid, title);
         return;
     }
 
@@ -2545,7 +2656,7 @@ static void files_launch(int index)
     if (index < 0 || index >= fs_entry_count)
         return;
     if (ui_busy)
-        return;                 /* a load or another program is running */
+        return;                 /* a load is still running */
     RvfsEntry *e = &fs_entries[index];
 
     char path[192];
@@ -3966,6 +4077,19 @@ static void draw_shortcut(void)
 /* ------------------------------------------------------------------------- */
 /*  Window chrome                                                             */
 /* ------------------------------------------------------------------------- */
+/* Three short strokes in the bottom-right corner: the window says it can be
+   resized, and the strokes light up when the pointer is over the grip. */
+static void draw_resize_grip(int x, int y, int w, int h, int app)
+{
+    u32 color = (resize_hover == app) ? C_ACCENT : 0xAEBBD2u;
+    int gx = x + w - S(16);
+    int gy = y + h - S(8);
+    for (int k = 0; k < 3; k++) {
+        int len = S(4) + k * S(3);
+        gfx_fill_rect(gx + k * S(4), gy - k * S(4), len, 1, color);
+    }
+}
+
 static void draw_window(int app)
 {
     Window *w = &wins[app];
@@ -3977,13 +4101,9 @@ static void draw_window(int app)
         y += (int)((190 - age) * (u64)S(16) / 190);
     if (y + w->h > screen_h) y = screen_h - w->h;
 
-    const u32 tints[APP_COUNT] = {
-        C_TEAL, C_ACCENT, 0x6E7E9Eu, C_PINK, 0x2F9B8Fu, 0x2FBF71u, 0xE8A33Du,
-        0x3C74FFu
-    };
     GuiRect frame = { x, y, w->w, w->h };
     gui_window_frame(frame, w->title[0] ? w->title : app_names[app],
-                     tints[app], min_hover == app, close_hover == app);
+                     app_tint(app), min_hover == app, close_hover == app);
 
     int cx = x + S(14);
     int cy = y + S(58);
@@ -3999,8 +4119,13 @@ static void draw_window(int app)
     case APP_CONSOLE:  app_console_body(cx, cy, cw, ch); break;
     case APP_DISPLAY:  app_display_body(cx, cy, cw, ch); break;
     case APP_DOWNLOADS: app_downloads_body(cx, cy, cw, ch); break;
+    default:
+        if (app >= APP_MOD0)
+            rv_gui_slot_paint(app - APP_MOD0, cx, cy, cw, ch);
+        break;
     }
     gfx_reset_clip();
+    draw_resize_grip(x, y, w->w, w->h, app);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -4340,7 +4465,7 @@ static void start_rect(int *x, int *y, int *w, int *h)
 {
     int row = start_row_h();
     int ww = S(292);
-    int hh = S(10) + S(38) + APP_COUNT * row + S(9) +
+    int hh = S(10) + S(38) + APP_FIRSTPARTY * row + S(9) +
              START_ACTIONS * row + S(8);
     int xx = L.pill_x;
     int yy = L.pill_y - hh - S(10);
@@ -4355,10 +4480,10 @@ static void start_rect(int *x, int *y, int *w, int *h)
 static int start_row_y(int menu_y, int index)
 {
     int row = start_row_h();
-    if (index < APP_COUNT)
+    if (index < APP_FIRSTPARTY)
         return menu_y + S(10) + S(38) + index * row;
-    return menu_y + S(10) + S(38) + APP_COUNT * row + S(9) +
-           (index - APP_COUNT) * row;
+    return menu_y + S(10) + S(38) + APP_FIRSTPARTY * row + S(9) +
+           (index - APP_FIRSTPARTY) * row;
 }
 
 static int start_button_hit(int mx, int my)
@@ -4424,17 +4549,12 @@ static void draw_start_menu(void)
              y + S(24), who, S(120), C_INK, 230);
     gfx_fill_rect(x + S(12), y + S(32), w - S(24), 1, C_LINE);
 
-    const u32 tints[APP_COUNT] = {
-        C_TEAL, C_ACCENT, 0x6E7E9Eu, C_PINK, 0x2F9B8Fu, 0x2FBF71u, 0xE8A33Du,
-        0x3C74FFu
-    };
-
     for (int i = 0; i < START_ENTRIES; i++) {
         int ry = start_row_y(y, i);
         int hot = (i == start_hover) ||
                   (start_hover < 0 && i == start_sel);
 
-        if (i == APP_COUNT)
+        if (i == APP_FIRSTPARTY)
             gfx_fill_rect(x + S(12), ry - S(5), w - S(24), 1, C_LINE);
 
         if (hot)
@@ -4442,12 +4562,12 @@ static void draw_start_menu(void)
                            0xE8F0FE, 235);
 
         int cy = ry + (row - S(3)) / 2;
-        if (i < APP_COUNT) {
-            draw_badge(x + S(22), cy, tints[i], S(4));
+        if (i < APP_FIRSTPARTY) {
+            draw_badge(x + S(22), cy, app_tint(i), S(4));
             text_at(&g_font_ui13, x + S(38), cy + S(5), app_names[i],
                     C_INK, 245);
         } else {
-            int a = i - APP_COUNT;
+            int a = i - APP_FIRSTPARTY;
             if (a == 0) {
                 draw_lock(x + S(22), cy, C_INK);
                 text_at(&g_font_ui13, x + S(38), cy + S(5), "Lock",
@@ -4482,12 +4602,12 @@ static void start_activate(int index)
         return;
 
     start_open = 0;
-    if (index < APP_COUNT) {
+    if (index < APP_FIRSTPARTY) {
         toggle_app(index);
         return;
     }
 
-    int action = index - APP_COUNT;
+    int action = index - APP_FIRSTPARTY;
     if (installer_installing()) {
         notif_push("Installation is still running", C_RED);
         return;
@@ -4901,6 +5021,7 @@ static void hover_refresh(void)
     dock_hover = -1;
     close_hover = -1;
     min_hover = -1;
+    resize_hover = -1;
     start_hover = -1;
     notif_hover = -1;
 
@@ -4953,6 +5074,9 @@ static void hover_refresh(void)
             close_hover = app;
         if (point_in(w->x + w->w - S(70), w->y + S(14), S(20), S(20), mx, my))
             min_hover = app;
+        if (point_in(w->x + w->w - S(18), w->y + w->h - S(18),
+                     S(18), S(18), mx, my))
+            resize_hover = app;
     }
 }
 
@@ -5038,15 +5162,12 @@ static void handle_click(void)
                 focus_app(app);
                 return;
             }
-            if (app == APP_CONSOLE && module_mode) {
-                module_mode = 0;
-                rv_gui_notify_close();
-                rv_gui_close();
-                console_source = -1;
-            }
+            if (app >= APP_MOD0)
+                rv_gui_slot_close(app - APP_MOD0);
             w->open = 0;
             w->minimized = 0;
             drag_app = -1;
+            resize_app = -1;
             return;
         }
         if (point_in(w->x + w->w - S(70), w->y + S(14), S(20), S(20), mx, my)) {
@@ -5054,11 +5175,39 @@ static void handle_click(void)
                 focus_app(app);
                 return;
             }
-            if (app == APP_CONSOLE)
-                w->open = 0;           /* no dock slot to restore it */
-            else
+            if (app >= APP_MOD0) {
+                /* A module window has no dock icon to come back from, so
+                   its minimize box closes it and the program gets the
+                   close event. */
+                rv_gui_slot_close(app - APP_MOD0);
+                w->open = 0;
+            } else {
                 w->minimized = 1;
+            }
             drag_app = -1;
+            resize_app = -1;
+            return;
+        }
+        /* The grip and the title bar belong to the frame, so they are hit
+           first.  A module window used to hand every click to the program,
+           title bar included, and so could not be dragged at all. */
+        if (point_in(w->x + w->w - S(18), w->y + w->h - S(18),
+                     S(18), S(18), mx, my)) {
+            focus_app(app);
+            resize_app = app;
+            resize_w0 = w->w;
+            resize_h0 = w->h;
+            resize_mx0 = mx;
+            resize_my0 = my;
+            drag_app = -1;
+            return;
+        }
+        if (my < w->y + S(52)) {
+            focus_app(app);
+            drag_app = app;
+            drag_dx = mx - w->x;
+            drag_dy = my - w->y;
+            resize_app = -1;
             return;
         }
         if (app == APP_INSTALLER) {
@@ -5069,10 +5218,10 @@ static void handle_click(void)
                 return;
             }
         }
-        if (app == APP_CONSOLE && module_mode) {
+        if (app >= APP_MOD0) {
             focus_app(app);
-            rv_gui_push_event(RV_EV_CLICK,
-                              mx - (w->x + S(14)), my - (w->y + S(58)), 0);
+            rv_gui_slot_click(app - APP_MOD0,
+                              mx - (w->x + S(14)), my - (w->y + S(58)));
             return;
         }
         if (app == APP_FILES) {
@@ -5119,11 +5268,6 @@ static void handle_click(void)
         }
 
         focus_app(app);
-        if (my < w->y + S(50)) {
-            drag_app = app;
-            drag_dx = mx - w->x;
-            drag_dy = my - w->y;
-        }
         return;
     }
 
@@ -5206,9 +5350,8 @@ static int ui_keyboard(void)
             }
             continue;
         }
-        if (module_mode && window_visible(APP_CONSOLE) &&
-            zorder[0] == APP_CONSOLE) {
-            rv_gui_push_event(RV_EV_KEY, 0, 0, c);
+        if (zorder[0] >= APP_MOD0 && window_visible(zorder[0])) {
+            rv_gui_slot_key(zorder[0] - APP_MOD0, c);
             continue;
         }
         if (window_visible(APP_INSTALLER) && zorder[0] == APP_INSTALLER &&
@@ -5352,9 +5495,11 @@ static int ui_update(void)
         browser_navigate(next, wins[APP_BROWSER].w - S(28), 1);
     }
     int dirty = ui_keyboard();
+    module_sync();
     module_poll();
-    if (module_pid && window_visible(APP_CONSOLE))
-        dirty = 1;
+    for (int i = 0; i < RV_GUI_WINS; i++)
+        if (mod_pid[i] && window_visible(APP_MOD0 + i))
+            dirty = 1;
 
     /* The diagnostics banner counts bytes and packets, so it needs a repaint
        whenever those change - but only while it is on screen.  Watching the
@@ -5455,10 +5600,12 @@ static int ui_update(void)
 
     int old_nav = nav_hover, old_dock = dock_hover;
     int old_close = close_hover, old_min = min_hover;
+    int old_resize = resize_hover;
     int old_start = start_hover, old_notif = notif_hover;
     hover_refresh();
     if (old_nav != nav_hover || old_dock != dock_hover ||
         old_close != close_hover || old_min != min_hover ||
+        old_resize != resize_hover ||
         old_start != start_hover || old_notif != notif_hover)
         dirty = 1;
 
@@ -5470,6 +5617,30 @@ static int ui_update(void)
             dirty = 1;
         } else {
             drag_app = -1;
+        }
+    }
+
+    if (resize_app >= 0 && screen_mode == SCREEN_DESKTOP) {
+        if (mouse_buttons & 1) {
+            Window *w = &wins[resize_app];
+            int mw, mh;
+            min_window_size(resize_app, &mw, &mh);
+            int nw = resize_w0 + (mouse_x - resize_mx0);
+            int nh = resize_h0 + (mouse_y - resize_my0);
+            w->w = iclamp(nw, mw, imax(mw, screen_w - S(24)));
+            w->h = iclamp(nh, mh, imax(mh, screen_h - S(88)));
+            if (resize_app >= APP_MOD0) {
+                int slot = resize_app - APP_MOD0;
+                int cw = w->w - S(28);
+                int ch = w->h - S(72);
+                int scale = ui_scale > 0 ? ui_scale : 100;
+                mod_w[slot] = cw * 100 / scale;
+                mod_h[slot] = ch * 100 / scale;
+                rv_gui_slot_resize(slot, mod_w[slot], mod_h[slot]);
+            }
+            dirty = 1;
+        } else {
+            resize_app = -1;
         }
     }
 
@@ -5549,6 +5720,21 @@ void ui_display_changed(void)
     for (int i = 0; i < APP_COUNT; i++) {
         if (!wins[i].open)
             continue;
+        if (i >= APP_MOD0) {
+            /* A module window keeps the size the program drew at, laid out
+               again in the new display scale. */
+            int slot = i - APP_MOD0;
+            if (mod_w[slot] > 0 && mod_h[slot] > 0) {
+                wins[i].w = S(mod_w[slot]) + S(28);
+                wins[i].h = S(mod_h[slot]) + S(72);
+                if (wins[i].w > screen_w - S(40))
+                    wins[i].w = screen_w - S(40);
+                if (wins[i].h > screen_h - S(80))
+                    wins[i].h = screen_h - S(80);
+            }
+            module_window_place(slot);
+            continue;
+        }
         window_defaults(i);
         wins[i].open = 1;
         wins[i].minimized = 0;

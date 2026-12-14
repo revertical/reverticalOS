@@ -207,12 +207,16 @@ is preferred, and the UI scales with the display height.
   named imports/exports, RELA-based relocations, private stacks and a kernel API
 - Every `.rvx` runs as a cooperative process of its own: it gets a process id
   and a name before its entry point runs, so it appears in the process table
-  while it is alive and its image is released when it ends
+  while it is alive and its image is released when it ends. Several programs
+  run at once, each with its own window
 - Kernel heap with boundary tags and per-process accounting; cooperative
   processes with stacks, sleep, kill and a `ps` table
-- Module GUI: a retained display list, click/key events and a scaled window,
-  used by **taskmanager.rvx**, which lists every process, selects a row with a
-  click and stops the process that is selected
+- Module GUI: a retained display list, click/key events and up to four
+  windows at once, one per program, used by **taskmanager.rvx**, which lists
+  every process, selects a row with a click and stops the process selected
+- Every window - first-party or module - moves by its title bar and resizes
+  from the grip in its bottom-right corner; module windows tell their program
+  the new size through `rv_gui_width()` / `rv_gui_height()`
 - `c.lib` (strings, numbers, `qsort`, `printf`, `malloc`) and `cpp.lib`
   (`new`/`delete`, `std::string`, `std::cout`) so modules can be ordinary C
   or C++
@@ -558,7 +562,7 @@ Kernel API symbols exported to modules (`kernel/rvapi.c`):
 | `rv_proc_yield` / `rv_proc_sleep` | give up the CPU until the next pass, or for a number of milliseconds |
 | `rv_proc_self` / `rv_proc_count` / `rv_proc_info` | the current process id (the program's own pid), and a table of live processes |
 | `rv_proc_kill` / `rv_proc_ps` | terminate a process by id, or format the whole table as text |
-| `rv_gui_open` / `rv_gui_close` | open the module window (title, width, height) and close it |
+| `rv_gui_open` / `rv_gui_close` | open this program's window (title, width, height) and close it; four can be open at once |
 | `rv_gui_active` / `rv_gui_closed` | whether the window is up, and whether the user pressed its close box |
 | `rv_gui_clear` / `rv_gui_rect` / `rv_gui_frame` / `rv_gui_round` / `rv_gui_line` | the retained display list: background, boxes, frames, pills and rules |
 | `rv_gui_text` / `rv_gui_text_big` | a label in module pixels, small or heading size |
@@ -625,12 +629,15 @@ compositor. A module builds a display list (`rv_gui_rect`, `rv_gui_text`, …),
 calls `rv_gui_present` and loops with `rv_wait_ms`; the desktop keeps handling
 the mouse, the other windows and process scheduling. Coordinates are module
 pixels, scaled to whatever size the window has, and `rv_gui_event` returns
-clicks and key presses already translated into that space. One program owns
-the module window at a time; `rv_gui_open` returns 0 if another live process
-still has it, and the window closes when its owner ends. **taskmanager.rvx**
-is built on this: it lists the process table (itself included), a click
-selects a row, and **Kill selected** stops that process - its own pid is
-refused - rather than picking the last entry in the list.
+clicks and key presses already translated into that space. Each program owns
+its own window: `rv_gui_open` takes the next of four slots and returns 0 when
+they are all taken, and the window closes when its owner ends. The shell makes
+a real desktop window for every live slot, so module windows stack, drag and
+resize like the first-party ones; resizing reaches the program through
+`rv_gui_width()` / `rv_gui_height()`. **taskmanager.rvx** is built on this: it
+lists the process table (itself included), a click selects a row, and **Kill
+selected** stops that process - its own pid is refused - rather than picking
+the last entry in the list. It redraws to the window size it is given.
 
 ### C and C++ libraries
 
