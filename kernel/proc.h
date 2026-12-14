@@ -67,6 +67,15 @@ int  proc_info(int index, ProcInfo *out);   /* by slot, 0..PROC_MAX-1 */
 int  proc_find(int id);              /* slot of a live process, or -1 */
 /* Terminate a process by id: its stack and allocations are released. */
 int  proc_kill(int id);
+
+/* Run `fn(arg, exit_code)` when the process ends, for good or by kill.
+   The module loader uses it to release an executable's image once nothing
+   can run out of it any more. */
+void proc_set_exit_hook(int id, void (*fn)(void *, int), void *arg);
+/* Terminate every descendant of `id`; returns how many were reaped. */
+int  proc_kill_descendants(int id);
+/* 1 while a process is running, 0 in the kernel or the desktop. */
+int  proc_in_process(void);
 /* Write a one-line summary of every process into buf; returns its length. */
 int  proc_ps(char *buf, int max);
 const char *proc_state_text(int state);

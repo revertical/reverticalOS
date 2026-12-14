@@ -18,27 +18,17 @@
 #include "mem.h"
 #include "assets.h"
 
-#define API_OUTPUT_MAX 8192
-#define API_HEAP_MAX   (128u * 1024u)
-
-static char api_out[API_OUTPUT_MAX];
-static u32 api_out_len;
-static u8 api_heap[API_HEAP_MAX];
-static u32 api_heap_used;
 static u32 api_rand_state = 0x52564F53u;
 
 void rvapi_reset(void)
 {
-    api_out_len = 0;
-    api_out[0] = 0;
-    api_heap_used = 0;
+    api_rand_state = 0x52564F53u;
 }
 
-/* A module runs synchronously on the kernel stack, so the desktop would sit
-   still until _start() returns.  Painting is pumped from here: the output
-   window then fills in as the program prints, and the pointer keeps moving.
-   At most one repaint every 25 ms, because ui_pump() redraws the whole
-   scene. */
+/* A program runs as a cooperative process, so giving up the CPU here is what
+   lets the desktop paint.  Kernel-side callers (the output of a failed load,
+   say) still need the scene pumped directly.  At most one hand-over every
+   25 ms, because each one is a full scheduler pass. */
 static void api_pump(void)
 {
     static u64 last;
@@ -46,7 +36,10 @@ static void api_pump(void)
     if (last && now - last < 25)
         return;
     last = now;
-    ui_pump();
+    if (proc_in_process())
+        proc_yield();
+    else
+        ui_pump();
 }
 
 void rv_print(const char *s)
@@ -55,8 +48,7 @@ void rv_print(const char *s)
         return;
     int since = 0;
     while (*s) {
-        if (api_out_len < API_OUTPUT_MAX - 1)
-            api_out[api_out_len++] = *s;
+        rvmod_output_add(*s);
         serial_putc(*s);
         s++;
         if (++since >= 48) {
@@ -64,7 +56,6 @@ void rv_print(const char *s)
             api_pump();
         }
     }
-    api_out[api_out_len] = 0;
 }
 
 u32 rv_tick_ms(void)
@@ -76,14 +67,13 @@ u32 rv_tick_ms(void)
     return now;
 }
 
+/* Scratch memory belongs to the calling process, so the task manager can
+   show it and it is released when the program ends. */
 void *rv_alloc(u32 bytes)
 {
-    u32 aligned = (bytes + 15u) & ~15u;
-    if (aligned == 0 || api_heap_used + aligned > API_HEAP_MAX)
+    if (bytes == 0)
         return 0;
-    void *p = api_heap + api_heap_used;
-    api_heap_used += aligned;
-    return p;
+    return proc_alloc(bytes);
 }
 
 u32 rv_rand(void)
@@ -191,10 +181,15 @@ void rv_gui_client_at(int px, int py, int *x, int *y)
     rv_gui_client(px, py, x, y);
 }
 
-/* Wait without freezing the desktop: the module gets no CPU, but input and
-   painting keep being serviced. */
+/* Wait without freezing the desktop.  Inside a program that is a sleep: the
+   scheduler runs the desktop and the other processes.  In kernel context
+   there is nobody to yield to, so the scene is pumped directly. */
 void rv_wait_ms(u32 ms)
 {
+    if (proc_in_process()) {
+        proc_sleep(ms);
+        return;
+    }
     u64 end = timer_ms() + ms;
     while (timer_ms() < end) {
         ui_pump();
@@ -255,9 +250,7 @@ static const RvApiSymbol api[] = {
 
 int rvapi_init(void)
 {
-    api_out_len = 0;
-    api_out[0] = 0;
-    api_heap_used = 0;
+    api_rand_state = 0x52564F53u;
     return (int)(sizeof(api) / sizeof(api[0]));
 }
 
@@ -273,5 +266,4 @@ const RvApiSymbol *rvapi_symbol(int index)
     return &api[index];
 }
 
-const char *rvmod_output(void) { return api_out; }
-int rvmod_output_len(void) { return (int)api_out_len; }
+

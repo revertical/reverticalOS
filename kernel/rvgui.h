@@ -57,6 +57,8 @@ typedef struct {
 /* Open (or reuse) the module window.  Returns 1 on success. */
 int  rv_gui_open(const char *title, int w, int h);
 void rv_gui_close(void);
+/* The process that opened the module window, or 0. */
+int  rv_gui_owner(void);
 int  rv_gui_active(void);
 int  rv_gui_closed(void);          /* the user clicked the close box */
 

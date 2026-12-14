@@ -3,11 +3,12 @@
 #include "rvmod.h"
 #include "ui.h"
 #include "rvfs.h"
+#include "proc.h"
+#include "rvgui.h"
+#include "mem.h"
 #include "string.h"
 #include "serial.h"
 #include "timer.h"
-
-extern void rvmod_trampoline(uintptr_t entry, uintptr_t stack_top);
 
 typedef struct {
     char name[28];
@@ -26,7 +27,140 @@ static char lib_names[8][20];
 static int lib_count;
 
 static char error[80];
-static int last_exit;
+
+/* One entry per running executable.  The image is released when the process
+   ends; the newest entry keeps its output so the console window can still
+   show what the program printed after it has gone. */
+#define RVEX_RUNS     4
+#define RVEX_OUT_MAX  8192
+#define RVEX_ORPHAN   256
+
+typedef struct {
+    int  used;
+    int  pid;
+    int  finished;
+    int  exit_code;
+    uintptr_t entry;
+    uintptr_t base;
+    char name[24];
+    char out[RVEX_OUT_MAX];
+    u32  out_len;
+} ModRun;
+
+static ModRun runs[RVEX_RUNS];
+static ModRun *last_run;
+static char orphan_out[RVEX_ORPHAN];
+
+static ModRun *run_alloc(void)
+{
+    for (int i = 0; i < RVEX_RUNS; i++)
+        if (!runs[i].used)
+            return &runs[i];
+    for (int i = 0; i < RVEX_RUNS; i++)
+        if (runs[i].finished && &runs[i] != last_run) {
+            runs[i].used = 0;
+            return &runs[i];
+        }
+    /* Every slot finished: the newest one's console output is the least
+       useful thing to keep when the table is otherwise full. */
+    if (last_run && last_run->finished) {
+        ModRun *r = last_run;
+        last_run = 0;
+        r->used = 0;
+        return r;
+    }
+    return 0;
+}
+
+static ModRun *current_run(void)
+{
+    int pid = proc_current_id();
+    if (pid <= 0)
+        return 0;
+    for (int i = 0; i < RVEX_RUNS; i++)
+        if (runs[i].used && runs[i].pid == pid)
+            return &runs[i];
+    return 0;
+}
+
+void rvmod_output_add(char c)
+{
+    ModRun *r = current_run();
+    if (!r)
+        r = last_run;
+    if (!r) {
+        u32 n = (u32)strlen(orphan_out);
+        if (n < RVEX_ORPHAN - 1) {
+            orphan_out[n] = c;
+            orphan_out[n + 1] = 0;
+        }
+        return;
+    }
+    if (r->out_len >= RVEX_OUT_MAX - 1)
+        return;
+    r->out[r->out_len++] = c;
+    r->out[r->out_len] = 0;
+}
+
+const char *rvmod_output(void)
+{
+    return last_run ? last_run->out : orphan_out;
+}
+
+int rvmod_output_len(void)
+{
+    return last_run ? (int)last_run->out_len : (int)strlen(orphan_out);
+}
+
+/* The output of one particular run, so a window can show the program it is
+   following even when a newer one has started since. */
+const char *rvmod_output_of(int pid)
+{
+    for (int i = 0; i < RVEX_RUNS; i++)
+        if (runs[i].used && runs[i].pid == pid)
+            return runs[i].out;
+    return rvmod_output();
+}
+
+int rvmod_output_len_of(int pid)
+{
+    for (int i = 0; i < RVEX_RUNS; i++)
+        if (runs[i].used && runs[i].pid == pid)
+            return (int)runs[i].out_len;
+    return rvmod_output_len();
+}
+
+/* Runs when the process ends, in the kernel's context, before its stack and
+   allocations are released.  The scheduler has already reaped the children,
+   which may have been running code out of this image. */
+static void run_finished(void *arg, int code)
+{
+    ModRun *run = arg;
+    run->exit_code = code;
+    run->finished = 1;
+
+    if (rv_gui_owner() == run->pid)
+        rv_gui_close();
+
+    if (run->base) {
+        kfree((void *)run->base);
+        run->base = 0;
+        run->entry = 0;
+    }
+
+    serial_write("rvmod: ");
+    serial_write(run->name);
+    serial_write(" exited(");
+    serial_dec((u32)code);
+    serial_write(")\r\n");
+}
+
+static void run_entry(void *arg)
+{
+    ModRun *run = arg;
+    int (*entry)(void) = (int (*)(void))run->entry;
+    proc_exit(entry());
+}
 
 static void set_error(const char *text)
 {
@@ -39,7 +173,18 @@ static void set_error(const char *text)
 }
 
 const char *rvmod_error(void) { return error; }
-int rvmod_exit_code(void) { return last_exit; }
+int rvmod_exit_code(void) { return last_run ? last_run->exit_code : 0; }
+int rvmod_last_pid(void) { return last_run ? last_run->pid : 0; }
+
+/* The exit code of one particular run, for a caller that watched a process
+   end and no longer has the pid table to consult. */
+int rvmod_exit_code_of(int pid)
+{
+    for (int i = 0; i < RVEX_RUNS; i++)
+        if (runs[i].used && runs[i].pid == pid && runs[i].finished)
+            return runs[i].exit_code;
+    return -1;
+}
 int rvmod_module_count(void) { return module_count; }
 const char *rvmod_module_name(int index)
 {
@@ -120,6 +265,11 @@ static void rebase_field(u8 *p, u8 size, u64 add)
 static int load_module(const char *path, int want_lib)
 {
     RvfsStat st;
+    RvModuleHeader hdr;
+    u8 *img = 0;
+    uintptr_t base = 0;
+    int rc = -1;
+
     if (rvfs_stat(path, &st) != RVFS_OK || st.type != 1) {
         set_error("Module not found");
         return -1;
@@ -128,8 +278,6 @@ static int load_module(const char *path, int want_lib)
         set_error("Module file is too short");
         return -1;
     }
-
-    RvModuleHeader hdr;
     if (read_exact(path, 0, &hdr, sizeof(hdr)) != 0) {
         set_error("Cannot read module header");
         return -1;
@@ -164,16 +312,26 @@ static int load_module(const char *path, int want_lib)
         return -1;
     }
 
-    u32 mark = arena_used;
-    uintptr_t base = alloc_image(hdr.image_size);
-    if (!base) {
-        set_error("Module arena is full");
-        return -1;
+    /* Libraries live in the arena for good; an executable's image belongs to
+       its process and is released when that exits. */
+    if (want_lib) {
+        base = alloc_image(hdr.image_size);
+        if (!base) {
+            set_error("Module arena is full");
+            return -1;
+        }
+    } else {
+        base = (uintptr_t)kmalloc(hdr.image_size);
+        if (!base) {
+            set_error("Not enough memory for the program");
+            return -1;
+        }
     }
-    u8 *img = (u8 *)base;
+    img = (u8 *)base;
+
     if (read_exact(path, hdr.image_off, img, hdr.image_size) != 0) {
         set_error("Cannot read module image");
-        return -1;
+        goto out;
     }
 
     u32 sum = 0;
@@ -181,7 +339,7 @@ static int load_module(const char *path, int want_lib)
         sum += img[i];
     if (sum != hdr.checksum) {
         set_error("Module checksum mismatch");
-        return -1;
+        goto out;
     }
 
     /* Absolute fields that must move with the module. */
@@ -192,12 +350,12 @@ static int load_module(const char *path, int want_lib)
                            i * (u32)sizeof(RvModuleReloc);
             if (read_exact(path, file_off, &rel, sizeof(rel)) != 0) {
                 set_error("Cannot read relocation table");
-                return -1;
+                goto out;
             }
             u8 size = rel.size == 8 ? 8 : 4;
             if (rel.offset + size > hdr.image_size) {
                 set_error("Relocation out of range");
-                return -1;
+                goto out;
             }
             rebase_field(img + rel.offset, size, base);
         }
@@ -209,7 +367,7 @@ static int load_module(const char *path, int want_lib)
     u32 str_off = sym_off + hdr.sym_count * (u32)sizeof(RvModuleSymbol);
     if (str_off + hdr.str_size > st.size || hdr.image_off < str_off) {
         set_error("Module symbol table is truncated");
-        return -1;
+        goto out;
     }
 
     static char namebuf[64];
@@ -221,11 +379,11 @@ static int load_module(const char *path, int want_lib)
         if (read_exact(path, sym_off + i * (u32)sizeof(sym), &sym,
                        sizeof(sym)) != 0) {
             set_error("Cannot read module symbol");
-            return -1;
+            goto out;
         }
         if (sym.name_off >= hdr.str_size) {
             set_error("Symbol name out of range");
-            return -1;
+            goto out;
         }
         u32 n = 0;
         for (;;) {
@@ -251,7 +409,8 @@ static int load_module(const char *path, int want_lib)
                 for (int k = 0; namebuf[k] && e < (int)sizeof(error) - 1; k++)
                     error[e++] = namebuf[k];
                 error[e] = 0;
-                return -2;
+                rc = -2;
+                goto out;
             }
 
             for (u32 p = 0; p < sym.patch_count; p++) {
@@ -259,12 +418,12 @@ static int load_module(const char *path, int want_lib)
                 if (read_exact(path, sym.patch_off + p * (u32)sizeof(patch),
                                &patch, sizeof(patch)) != 0) {
                     set_error("Cannot read import patch table");
-                    return -1;
+                    goto out;
                 }
                 u8 size = patch.size == 8 ? 8 : 4;
                 if (patch.offset + size > hdr.image_size) {
                     set_error("Import patch out of range");
-                    return -1;
+                    goto out;
                 }
                 u8 *slot = img + patch.offset;
                 if (patch.type == 1) {
@@ -275,7 +434,7 @@ static int load_module(const char *path, int want_lib)
                             (u32)(resolved - (uintptr_t)slot));
                 } else {
                     set_error("Unknown import patch type");
-                    return -1;
+                    goto out;
                 }
             }
 
@@ -286,7 +445,7 @@ static int load_module(const char *path, int want_lib)
         if (hdr.magic == RVMOD_MAGIC_LIB) {
             if (sym.value >= hdr.image_size) {
                 set_error("Export out of range");
-                return -1;
+                goto out;
             }
             add_symbol(namebuf, base + sym.value);
             continue;
@@ -318,30 +477,60 @@ static int load_module(const char *path, int want_lib)
         return 0;
     }
 
-    /* Executable: switch stacks and call the entry point. */
-    static u8 app_stack[64 * 1024] __attribute__((aligned(16)));
-    uintptr_t entry = base + hdr.entry;
+    /* Executable: give it a process of its own, so the desktop keeps running
+       and the task manager can list and stop it. */
     if (hdr.entry >= hdr.image_size) {
         set_error("Executable has no valid entry point");
-        return -1;
+        goto out;
     }
 
-    serial_write("rvmod: running ");
-    serial_write(hdr.name);
-    serial_write(" at ");
-    serial_hex64(entry);
+    ModRun *run = run_alloc();
+    if (!run) {
+        set_error("Too many programs are running");
+        goto out;
+    }
+    memset(run, 0, sizeof(*run));
+    run->used = 1;
+    run->base = base;
+    run->entry = base + hdr.entry;
+    int k = 0;
+    while (hdr.name[k] && k < (int)sizeof(run->name) - 1) {
+        run->name[k] = hdr.name[k];
+        k++;
+    }
+    run->name[k] = 0;
+
+    u32 stack = hdr.stack_size ? hdr.stack_size : 64u * 1024u;
+    if (stack < 32u * 1024u)
+        stack = 32u * 1024u;
+    if (stack > 512u * 1024u)
+        stack = 512u * 1024u;
+
+    int pid = proc_spawn_size(run->name, run_entry, run, stack);
+    if (pid < 0) {
+        set_error("No free process slot");
+        run->used = 0;
+        goto out;
+    }
+
+    run->pid = pid;
+    last_run = run;
+    proc_set_exit_hook(pid, run_finished, run);
+
+    serial_write("rvmod: started ");
+    serial_write(run->name);
+    serial_write(" as process ");
+    serial_dec((u32)pid);
     serial_write("\r\n");
+    return pid;
 
-    last_exit = 0;
-    ui_pump();
-    rvmod_trampoline(entry, (uintptr_t)app_stack + sizeof(app_stack) - 16);
-    last_exit = 0;
-    arena_used = mark;                 /* executables are freed after exit */
-
-    serial_write("rvmod: ");
-    serial_write(hdr.name);
-    serial_write(" returned\r\n");
-    return 0;
+out:
+    /* A failed executable load owns nothing yet; free its image.  A failed
+       library keeps it, since exports registered before the failure point
+       into it. */
+    if (rc < 0 && !want_lib && img)
+        kfree(img);
+    return rc;
 }
 
 int rvmod_load_lib(const char *path)
@@ -398,7 +587,6 @@ int rvmod_run(const char *path)
         while (d[k] && k < 159) { loaded_dir[k] = d[k]; k++; }
         loaded_dir[k] = 0;
     }
-    rvapi_reset();
     return load_module(path, 0);
 }
 
@@ -420,7 +608,9 @@ void rvmod_init(void)
     module_count = 0;
     lib_count = 0;
     error[0] = 0;
-    last_exit = 0;
+    memset(runs, 0, sizeof(runs));
+    last_run = 0;
+    orphan_out[0] = 0;
 
     int n = rvapi_init();
     for (int i = 0; i < n; i++) {

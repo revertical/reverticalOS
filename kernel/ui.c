@@ -1933,7 +1933,7 @@ static int app_browser_click(int x, int y, int w, int h, int mx, int my)
 static char console_title[64] = "Program Output";
 static int console_source = -1;
 static int module_mode;
-static int module_running;      /* an image is live in the module arena */
+static int module_pid;          /* the program the console is following */
 
 void ui_module_window(const char *title, int w, int h)
 {
@@ -1996,7 +1996,7 @@ void app_console_body(int x, int y, int w, int h)
     gfx_panel(x, y + S(28), w, h - S(34), S(9), 0x0B1424, 250, 0x24314D, 220);
     gfx_set_clip(x, y + S(28), w, h - S(34));
 
-    const char *text = rvmod_output();
+    const char *text = rvmod_output_of(module_pid);
     int line = 0;
     int col = 0;
     int line_h = S(15);
@@ -2448,13 +2448,53 @@ static void files_preview(int index)
     fs_preview[n] = 0;
 }
 
+/* A launched program is a process now.  This is called once its process has
+   gone: the console stops following it and the notification says how it
+   ended.  A kill counts as a failure. */
+static void module_finished(int pid, const char *title)
+{
+    int code = rvmod_exit_code_of(pid);
+
+    if (module_mode && (rv_gui_owner() == 0 || rv_gui_owner() == pid)) {
+        rv_gui_close();
+        module_mode = 0;
+        wins[APP_CONSOLE].open = 0;
+    }
+    console_source = 1;
+
+    char note[80];
+    int n = 0;
+    const char *prefix = code == 0 ? "Ran " : "Program failed - ";
+    while (*prefix && n < 79) note[n++] = *prefix++;
+    for (int i = 0; title[i] && n < 79; i++) note[n++] = title[i];
+    note[n] = 0;
+    notif_push(note, code == 0 ? C_GREEN : C_RED);
+}
+
+/* Called every frame: notices when the program the console follows exits or
+   is killed from the task manager. */
+static void module_poll(void)
+{
+    if (!module_pid)
+        return;
+    if (proc_find(module_pid) >= 0)
+        return;
+
+    int pid = module_pid;
+    module_pid = 0;
+    module_finished(pid, console_title);
+}
+
 static void ui_launch_module(const char *path, const char *label)
 {
     if (ui_busy)
-        return;                 /* a load or another program is running */
-    if (module_running) {
-        /* A module window is pumping the desktop, so the click reached us
-           while that module's image is still live in the arena. */
+        return;                 /* the click landed inside a pump */
+
+    /* The module window belongs to one process at a time.  A program that
+       opened it and is still alive keeps it; the launch is refused rather
+       than pulling the window out from under it. */
+    int owner = rv_gui_owner();
+    if (owner && proc_find(owner) >= 0) {
         notif_push("A program is already running", C_RED);
         return;
     }
@@ -2463,9 +2503,8 @@ static void ui_launch_module(const char *path, const char *label)
     serial_write(path);
     serial_write("\r\n");
 
-    /* Show the output window before the program runs.  The loader's work and
-       the program's own output then appear as they happen, instead of the
-       desktop sitting still until _start() returns. */
+    /* Show the output window while the loader works, so its messages and the
+       program's own output appear as they happen. */
     if (module_mode) {
         rv_gui_close();
         module_mode = 0;
@@ -2484,25 +2523,21 @@ static void ui_launch_module(const char *path, const char *label)
     }
     ui_pump();
 
-    module_running = 1;
-    int rc = rvmod_run(path);
-    module_running = 0;
-    if (module_mode) {
-        /* A program that opened a window has returned: the window goes with
-           it, since its frame list is static and now stale. */
-        rv_gui_close();
-        module_mode = 0;
-        wins[APP_CONSOLE].open = 0;
+    int pid = rvmod_run(path);
+    if (pid > 0) {
+        /* The console follows this process; module_poll() finishes the run. */
+        module_pid = pid;
+        return;
     }
-    console_source = (rc == 0) ? 1 : 0;
 
+    console_source = 0;
     char note[80];
     int n = 0;
-    const char *prefix = rc == 0 ? "Ran " : "Program failed - ";
+    const char *prefix = "Program failed - ";
     while (*prefix && n < 79) note[n++] = *prefix++;
     for (int i = 0; title[i] && n < 79; i++) note[n++] = title[i];
     note[n] = 0;
-    notif_push(note, rc == 0 ? C_GREEN : C_RED);
+    notif_push(note, C_RED);
 }
 
 static void files_launch(int index)
@@ -5317,6 +5352,9 @@ static int ui_update(void)
         browser_navigate(next, wins[APP_BROWSER].w - S(28), 1);
     }
     int dirty = ui_keyboard();
+    module_poll();
+    if (module_pid && window_visible(APP_CONSOLE))
+        dirty = 1;
 
     /* The diagnostics banner counts bytes and packets, so it needs a repaint
        whenever those change - but only while it is on screen.  Watching the

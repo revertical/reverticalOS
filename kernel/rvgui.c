@@ -6,6 +6,7 @@
 #include "assets.h"
 #include "string.h"
 #include "serial.h"
+#include "proc.h"
 
 typedef struct {
     int open;
@@ -16,6 +17,7 @@ typedef struct {
 } ModWin;
 
 static ModWin win;
+static int owner_pid;           /* the program that opened the window */
 static RvGuiCmd cmds[RV_GUI_CMD_MAX];
 static RvGuiEvent events[RV_GUI_EVENT_MAX];
 static int ev_head, ev_count;
@@ -51,13 +53,26 @@ const char *rv_gui_title(void)
 int rv_gui_width(void)  { return win.w; }
 int rv_gui_height(void) { return win.h; }
 
+int rv_gui_owner(void)
+{
+    return owner_pid;
+}
+
 int rv_gui_open(const char *title, int w, int h)
 {
+    /* One module window at a time.  A program cannot take the window from
+       another that is still running; it gets 0 and can say so. */
+    int pid = proc_current_id();
+    if (win.open && owner_pid && owner_pid != pid &&
+        proc_find(owner_pid) >= 0)
+        return 0;
+
     if (w < 160) w = 160;
     if (h < 100) h = 100;
     if (w > 1600) w = 1600;
     if (h > 1000) h = 1000;
 
+    owner_pid = pid;
     copy(win.title, title && title[0] ? title : "Program", sizeof(win.title));
     win.w = w;
     win.h = h;
@@ -75,6 +90,7 @@ void rv_gui_close(void)
     win.open = 0;
     win.closed = 1;
     win.cmd_count = 0;
+    owner_pid = 0;
 }
 
 void rv_gui_notify_close(void)

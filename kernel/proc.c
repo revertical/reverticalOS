@@ -36,6 +36,8 @@ typedef struct {
     u64  cpu_ms;
     u32  mem_bytes;
     PAlloc *allocs;
+    void (*exit_hook)(void *, int);
+    void *exit_arg;
 } Proc;
 
 static Proc procs[PROC_MAX];
@@ -191,6 +193,24 @@ static void reap(Proc *p)
 {
     if (!p || p->state != PROC_ZOMBIE)
         return;
+
+    int id = p->id;
+
+    /* Descendants go before the hook: a worker usually runs code out of its
+       parent's image, which the hook releases.  No process gets to run in
+       between, so this ordering is all that is needed. */
+    proc_kill_descendants(id);
+
+    /* The hook may release resources only this process knows about, so it
+       runs while p still holds its id and exit code. */
+    void (*hook)(void *, int) = p->exit_hook;
+    void *hook_arg = p->exit_arg;
+    int code = p->exit_code;
+    p->exit_hook = 0;
+    p->exit_arg = 0;
+    if (hook)
+        hook(hook_arg, code);
+
     free_allocs(p);
     if (p->stack)
         kfree(p->stack);
@@ -367,6 +387,58 @@ int proc_kill(int id)
     p->exit_code = -1;
     reap(p);
     return 0;
+}
+
+void proc_set_exit_hook(int id, void (*fn)(void *, int), void *arg)
+{
+    Proc *p = find_by_id(id);
+    if (!p || p->state == PROC_ZOMBIE)
+        return;
+    p->exit_hook = fn;
+    p->exit_arg = arg;
+}
+
+int proc_in_process(void)
+{
+    return current != 0;
+}
+
+static int descends_from(Proc *p, int id)
+{
+    int pp = p->ppid;
+    for (int hops = 0; pp > 0 && hops < PROC_MAX; hops++) {
+        if (pp == id)
+            return 1;
+        Proc *q = find_by_id(pp);
+        if (!q)
+            return 0;
+        pp = q->ppid;
+    }
+    return 0;
+}
+
+int proc_kill_descendants(int id)
+{
+    int total = 0;
+    for (;;) {
+        Proc *victim = 0;
+        for (int i = 0; i < PROC_MAX; i++) {
+            Proc *p = &procs[i];
+            if (!p->used || p == current || p->id == id)
+                continue;
+            if (descends_from(p, id)) {
+                victim = p;
+                break;
+            }
+        }
+        if (!victim)
+            break;
+        victim->state = PROC_ZOMBIE;
+        victim->exit_code = -1;
+        reap(victim);           /* reap kills the victim's own children */
+        total++;
+    }
+    return total;
 }
 
 int proc_ps(char *buf, int max)

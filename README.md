@@ -205,10 +205,14 @@ is preferred, and the UI scales with the display height.
   verify it and extract its files into the volume, creating folders as needed
 - Custom 64-bit module format: `.rvx` executables and `.lib` libraries with
   named imports/exports, RELA-based relocations, private stacks and a kernel API
+- Every `.rvx` runs as a cooperative process of its own: it gets a process id
+  and a name before its entry point runs, so it appears in the process table
+  while it is alive and its image is released when it ends
 - Kernel heap with boundary tags and per-process accounting; cooperative
   processes with stacks, sleep, kill and a `ps` table
 - Module GUI: a retained display list, click/key events and a scaled window,
-  used by **taskmanager.rvx** to spawn and kill worker processes
+  used by **taskmanager.rvx**, which lists every process, selects a row with a
+  click and stops the process that is selected
 - `c.lib` (strings, numbers, `qsort`, `printf`, `malloc`) and `cpp.lib`
   (`new`/`delete`, `std::string`, `std::cout`) so modules can be ordinary C
   or C++
@@ -511,12 +515,13 @@ image                16-aligned flat image, linked at address 0
 Widths are explicit so a 64-bit pointer and a 32-bit code-model reference can
 both be rebased into the arena.
 
-The loader (`kernel/rvmod.c`) copies the image into a 1 MiB arena, applies the
-absolute relocations, resolves imports by name against the kernel API and every
-library in `/System/Libs`, patches the call sites, then invokes the entry point
-on a private 64 KiB stack. Modules execute in ring 0 inside the kernel address
-space; there is no user-mode isolation yet. Executables are reclaimed after
-`_start` returns.
+The loader (`kernel/rvmod.c`) applies the absolute relocations, resolves
+imports by name against the kernel API and every library in `/System/Libs`,
+then patches the call sites. A library goes into the 1 MiB module arena and
+stays there. An executable gets a heap image and a process of its own: its
+entry point runs on that process's stack, and the image is released when the
+process ends. Modules execute in ring 0 inside the kernel address space; there
+is no user-mode isolation yet.
 
 `gfx.lib` is the first library the kernel itself depends on rather than a
 program. `kmain` mounts the volume, loads it with the same loader a program
@@ -541,7 +546,7 @@ Kernel API symbols exported to modules (`kernel/rvapi.c`):
 |---|---|
 | `rv_print` | append to the Program Output buffer and the serial log |
 | `rv_tick_ms` | milliseconds since boot |
-| `rv_alloc` | bump allocator, 128 KiB module heap |
+| `rv_alloc` | scratch memory charged to the calling process, freed when it exits |
 | `rv_rand` | deterministic LCG random number |
 | `rv_net_state` | 0 = down, 1 = wired, 2 = Wi-Fi |
 | `rv_net_ip` | current IPv4 address as text |
@@ -551,7 +556,7 @@ Kernel API symbols exported to modules (`kernel/rvapi.c`):
 | `rv_mem_used` | bytes in use in the kernel heap |
 | `rv_proc_spawn` / `rv_proc_exit` | start a cooperative process from a function and an argument, or finish the current one |
 | `rv_proc_yield` / `rv_proc_sleep` | give up the CPU until the next pass, or for a number of milliseconds |
-| `rv_proc_self` / `rv_proc_count` / `rv_proc_info` | the current process id, and a table of live processes |
+| `rv_proc_self` / `rv_proc_count` / `rv_proc_info` | the current process id (the program's own pid), and a table of live processes |
 | `rv_proc_kill` / `rv_proc_ps` | terminate a process by id, or format the whole table as text |
 | `rv_gui_open` / `rv_gui_close` | open the module window (title, width, height) and close it |
 | `rv_gui_active` / `rv_gui_closed` | whether the window is up, and whether the user pressed its close box |
@@ -559,7 +564,7 @@ Kernel API symbols exported to modules (`kernel/rvapi.c`):
 | `rv_gui_text` / `rv_gui_text_big` | a label in module pixels, small or heading size |
 | `rv_gui_present` / `rv_gui_event` | send the list to the screen, and take the next click/key event |
 | `rv_gui_client` | translate a desktop click into module coordinates |
-| `rv_wait_ms` | sleep while the desktop keeps drawing, so the window stays alive |
+| `rv_wait_ms` | sleep in the scheduler while the desktop keeps drawing |
 
 The table also carries four kernel services that are not part of the program
 API but that `gfx.lib` and `gui.lib` link against: `serial_write`,
@@ -602,6 +607,17 @@ scheduler runs from the desktop loop: `proc_poll()` resumes ready processes one
 at a time, each until it yields (`rv_proc_yield`), sleeps (`rv_proc_sleep`) or
 returns. `proc_kill` frees the stack and every allocation the process owns.
 
+Every `.rvx` executable is one of these processes. `rvmod_run()` loads the
+image, spawns a process named after the module and returns its id; the entry
+point runs on the process stack, `rv_wait_ms()` becomes a scheduler sleep and
+`rv_print()` hands the CPU over as it fills the output buffer. The loader
+registers an exit hook, so a program that returns, exits or is killed from the
+task manager releases its image, its stack and its heap charges, and anything
+it spawned is reaped first - a worker runs code from the program's image, so
+it cannot outlive it. Libraries stay in the module arena for the life of the
+system; executable images come from the kernel heap and are freed per run,
+which is what lets more than one program run at a time.
+
 ### Module windows
 
 `kernel/rvgui.c` gives a module a real window without letting it touch the
@@ -609,9 +625,12 @@ compositor. A module builds a display list (`rv_gui_rect`, `rv_gui_text`, …),
 calls `rv_gui_present` and loops with `rv_wait_ms`; the desktop keeps handling
 the mouse, the other windows and process scheduling. Coordinates are module
 pixels, scaled to whatever size the window has, and `rv_gui_event` returns
-clicks and key presses already translated into that space. **taskmanager.rvx**
-is built on this: a process table, the heap gauge, and buttons that spawn and
-kill workers from the task manager's own still-loaded image.
+clicks and key presses already translated into that space. One program owns
+the module window at a time; `rv_gui_open` returns 0 if another live process
+still has it, and the window closes when its owner ends. **taskmanager.rvx**
+is built on this: it lists the process table (itself included), a click
+selects a row, and **Kill selected** stops that process - its own pid is
+refused - rather than picking the last entry in the list.
 
 ### C and C++ libraries
 

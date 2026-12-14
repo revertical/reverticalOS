@@ -1,9 +1,9 @@
 /* taskmanager.rvx - live process and memory monitor.
  *
- * Opens its own window through the module GUI API, spawns cooperative worker
- * processes and shows them in a table.  The window is repainted by the module
- * itself; rv_wait_ms() keeps input and the rest of the desktop alive while it
- * waits between frames.
+ * Opens its own window through the module GUI API and lists the kernel's
+ * process table, which now includes the program itself: every .rvx runs as a
+ * cooperative process.  A click selects a row, and "Kill selected" stops the
+ * process that is selected rather than guessing at the end of the list.
  */
 
 typedef unsigned int u32;
@@ -49,7 +49,7 @@ extern void  rv_gui_client(int px, int py, int *x, int *y);
 extern void  rv_wait_ms(u32 ms);
 extern int   rv_proc_spawn(const char *name, void (*entry)(void *), void *arg);
 extern void  rv_proc_sleep(u32 ms);
-extern void  rv_proc_yield(void);
+extern int   rv_proc_self(void);
 extern int   rv_proc_info(int index, ProcInfo *out);
 extern int   rv_proc_kill(int id);
 extern void *rv_malloc(u32 bytes);
@@ -64,17 +64,34 @@ extern u32   rv_mem_used(void);
 #define C_SOFT   0x5A6685u
 #define C_MUTED  0x8792ACu
 #define C_ACCENT 0x3C74FFu
+#define C_SEL    0xE8F0FEu
 #define C_GREEN  0x2FBF71u
 #define C_RED    0xE5484Du
 #define C_AMBER  0xE8A33Du
 
-#define WIN_W 520
-#define WIN_H 380
+#define WIN_W   560
+#define WIN_H   480
 
-static char buf_dummy[16];
+#define BTN_Y   58
+#define BTN_H   26
+#define LIST_Y  132
+#define ROW_H   19
+#define ROWS    16
+
 static volatile u32 worker_ticks;
-static int worker_pids[8];
-static int worker_count;
+static int self_pid;
+static int selected_pid;
+static char status[56];
+
+static void copy(char *dst, const char *src, int max)
+{
+    int i = 0;
+    while (src[i] && i < max - 1) {
+        dst[i] = src[i];
+        i++;
+    }
+    dst[i] = 0;
+}
 
 static void num_text(char *out, u32 v)
 {
@@ -112,7 +129,7 @@ static const char *state_text(int st)
 }
 
 /* A worker process: allocate a little memory, do a little work, sleep, and
-   repeat until it is killed or the window closes.  It runs on the module
+   repeat until it is killed or the window closes.  It runs on the process
    scheduler, so the desktop never stops. */
 static void worker(void *arg)
 {
@@ -121,100 +138,200 @@ static void worker(void *arg)
     for (int i = 0; i < 100000; i++)
         worker_ticks = worker_ticks + id + (u32)i;
     while (rv_gui_active() && !rv_gui_closed()) {
-        worker_ticks++;
         rv_proc_sleep(120);
     }
     if (block)
         rv_free(block);
 }
 
-static void kill_workers(void)
+static int worker_of(int ppid)
 {
-    for (int i = 0; i < worker_count; i++)
-        rv_proc_kill(worker_pids[i]);
-    worker_count = 0;
+    ProcInfo p;
+    int n = 0;
+    for (int i = 0; i < PROC_MAX; i++)
+        if (rv_proc_info(i, &p) && p.ppid == ppid && p.state != 4)
+            n++;
+    return n;
 }
 
-static void draw(int px)
+/* The row rectangles are the same for drawing and for hit-testing, so a
+   click always selects the process the user pointed at. */
+static int row_y(int row)
+{
+    return LIST_Y + row * ROW_H;
+}
+
+static void spawn_worker(void)
+{
+    if (worker_of(self_pid) >= 8) {
+        copy(status, "already eight workers", sizeof(status));
+        return;
+    }
+    int n = worker_of(self_pid) + 1;
+    char name[24];
+    copy(name, "worker", sizeof(name));
+    num_text(name + s_len(name), (u32)n);
+    int pid = rv_proc_spawn(name, worker, (void *)(unsigned long)n);
+    if (pid > 0) {
+        selected_pid = pid;
+        copy(status, "spawned worker", sizeof(status));
+    } else {
+        copy(status, "no free process slot", sizeof(status));
+    }
+}
+
+static void kill_selected(void)
+{
+    if (selected_pid <= 0) {
+        copy(status, "select a process first", sizeof(status));
+        return;
+    }
+    if (selected_pid == self_pid) {
+        copy(status, "this is the task manager itself", sizeof(status));
+        return;
+    }
+
+    char pid_text[12];
+    num_text(pid_text, (u32)selected_pid);
+    if (rv_proc_kill(selected_pid) == 0) {
+        copy(status, "stopped pid ", sizeof(status));
+        int n = s_len(status);
+        copy(status + n, pid_text, (int)sizeof(status) - n);
+        selected_pid = 0;
+    } else {
+        copy(status, "pid ", sizeof(status));
+        int n = s_len(status);
+        copy(status + n, pid_text, (int)sizeof(status) - n);
+        n = s_len(status);
+        copy(status + n, " was already gone", (int)sizeof(status) - n);
+    }
+}
+
+static void draw(void)
 {
     rv_gui_clear(C_BG);
 
     rv_gui_text_big(16, 12, "Task Manager", C_INK);
-    rv_gui_text(16, 40, "Processes run cooperatively on the module scheduler.",
+    rv_gui_text(16, 40, "Every .rvx runs as a process.  Click a row to select it.",
                 C_MUTED);
 
     /* Buttons */
-    int bw = 130, bh = 26;
-    rv_gui_round(16, 58, bw, bh, 8, C_ACCENT);
-    rv_gui_text(16 + 18, 58 + 6, "Spawn worker", C_PANEL);
-    rv_gui_round(16 + bw + 10, 58, bw, bh, 8, C_PANEL);
-    rv_gui_frame(16 + bw + 10, 58, bw, bh, C_LINE);
-    rv_gui_text(16 + bw + 28, 58 + 6, "Kill last", C_INK);
+    int bw = 130;
+    rv_gui_round(16, BTN_Y, bw, BTN_H, 8, C_ACCENT);
+    rv_gui_text(16 + 18, BTN_Y + 6, "Spawn worker", C_PANEL);
+    rv_gui_round(16 + bw + 10, BTN_Y, 140, BTN_H, 8, C_PANEL);
+    rv_gui_frame(16 + bw + 10, BTN_Y, 140, BTN_H, C_LINE);
+    rv_gui_text(16 + bw + 28, BTN_Y + 6, "Kill selected", C_INK);
+
+    /* Selected process and worker count. */
+    char line[64];
+    if (selected_pid > 0) {
+        ProcInfo sp;
+        int found = 0;
+        for (int i = 0; i < PROC_MAX; i++) {
+            if (rv_proc_info(i, &sp) && sp.id == selected_pid) {
+                found = 1;
+                break;
+            }
+        }
+        if (found) {
+            copy(line, "Selected: ", sizeof(line));
+            int n = s_len(line);
+            num_text(line + n, (u32)sp.id);
+            n = s_len(line);
+            line[n++] = ' ';
+            copy(line + n, sp.name, (int)sizeof(line) - n);
+            n = s_len(line);
+            if (sp.id == self_pid)
+                copy(line + n, " (this process)", (int)sizeof(line) - n);
+            rv_gui_text(16, 92, line, C_ACCENT);
+        } else {
+            selected_pid = 0;
+            rv_gui_text(16, 92, "Selected: none", C_MUTED);
+        }
+    } else {
+        rv_gui_text(16, 92, "Selected: none", C_MUTED);
+    }
+    copy(line, "workers: ", sizeof(line));
+    num_text(line + s_len(line), (u32)worker_of(self_pid));
+    rv_gui_text(WIN_W - 100, 92, line, C_MUTED);
 
     /* Header */
-    int y = 98;
-    rv_gui_rect(16, y, WIN_W - 32, 22, 0xEDF3FFu);
-    rv_gui_text(24, y + 4, "PID", C_SOFT);
-    rv_gui_text(70, y + 4, "NAME", C_SOFT);
-    rv_gui_text(220, y + 4, "STATE", C_SOFT);
-    rv_gui_text(320, y + 4, "CPU ms", C_SOFT);
-    rv_gui_text(400, y + 4, "MEM", C_SOFT);
-    y += 24;
+    rv_gui_rect(16, 110, WIN_W - 32, 20, 0xEDF3FFu);
+    rv_gui_text(24, 113, "PID", C_SOFT);
+    rv_gui_text(70, 113, "NAME", C_SOFT);
+    rv_gui_text(230, 113, "STATE", C_SOFT);
+    rv_gui_text(330, 113, "CPU ms", C_SOFT);
+    rv_gui_text(420, 113, "MEM", C_SOFT);
 
-    int shown = 0;
-    for (int i = 0; i < PROC_MAX && shown < 9; i++) {
+    /* Rows, in slot order: the same walk is used to hit-test a click. */
+    int row = 0;
+    for (int i = 0; i < PROC_MAX && row < ROWS; i++) {
         ProcInfo p;
         if (!rv_proc_info(i, &p))
             continue;
+        int y = row_y(row);
         char buf[24];
+        char state[32];
+        int selected = (p.id == selected_pid);
 
+        if (selected) {
+            rv_gui_round(16, y - 1, WIN_W - 32, ROW_H, 6, C_SEL);
+            rv_gui_rect(16, y - 1, 3, ROW_H, C_ACCENT);
+        }
+
+        u32 ink = selected ? C_INK : (p.state == 4 ? C_MUTED : C_INK);
         num_text(buf, (u32)p.id);
-        rv_gui_text(24, y + 2, buf, C_INK);
-        rv_gui_text(70, y + 2, p.name, C_INK);
-        rv_gui_text(220, y + 2, state_text(p.state), C_SOFT);
+        rv_gui_text(26, y + 2, buf, ink);
+        rv_gui_text(70, y + 2, p.name, ink);
+
+        copy(state, state_text(p.state), sizeof(state));
+        if (p.state == 4)
+            copy(state, "exited", sizeof(state));
+        if (p.id == self_pid)
+            copy(state + s_len(state), " (this)", (int)sizeof(state) -
+                 s_len(state));
+        rv_gui_text(230, y + 2, state, selected ? C_ACCENT : C_SOFT);
+
         num_text(buf, p.cpu_ms);
-        rv_gui_text(320, y + 2, buf, C_SOFT);
+        rv_gui_text(330, y + 2, buf, C_SOFT);
         num_text(buf, p.mem_bytes / 1024u);
         int n = s_len(buf);
         buf[n++] = ' ';
         buf[n++] = 'K';
         buf[n++] = 'B';
         buf[n] = 0;
-        rv_gui_text(400, y + 2, buf, C_SOFT);
-        y += 22;
-        shown++;
+        rv_gui_text(420, y + 2, buf, C_SOFT);
+
+        row++;
     }
 
-    /* Footer: heap use and worker heartbeat. */
-    int fy = WIN_H - 30;
-    rv_gui_rect(16, fy - 8, WIN_W - 32, 1, C_LINE);
-    char line[64];
-    int n = 0;
-    const char *pre = "Module heap: ";
-    while (*pre)
-        line[n++] = *pre++;
-    num_text(line + n, rv_mem_used() / 1024u);
-    n = s_len(line);
-    line[n++] = ' ';
-    line[n++] = 'K';
-    line[n++] = 'B';
-    line[n] = 0;
-    rv_gui_text(20, fy, line, C_MUTED);
+    if (row == 0)
+        rv_gui_text(24, LIST_Y + 2, "No processes in the table.", C_MUTED);
 
-    num_text(buf_dummy, worker_ticks & 0xFFFFu);
-    rv_gui_text(300, fy, "workers:", C_MUTED);
-    rv_gui_text(360, fy, buf_dummy, C_SOFT);
-    (void)px;
+    /* Footer: memory in use and the last action. */
+    int fy = WIN_H - 26;
+    rv_gui_rect(16, fy - 8, WIN_W - 32, 1, C_LINE);
+    copy(line, "Process memory: ", sizeof(line));
+    num_text(line + s_len(line), rv_mem_used() / 1024u);
+    int ln = s_len(line);
+    line[ln++] = ' ';
+    line[ln++] = 'K';
+    line[ln++] = 'B';
+    line[ln] = 0;
+    rv_gui_text(20, fy, line, C_MUTED);
+    if (status[0])
+        rv_gui_text(WIN_W - 220, fy, status, C_SOFT);
 }
 
 int _start(void)
 {
     rv_print("taskmanager: window opening\n");
+    self_pid = rv_proc_self();
     if (!rv_gui_open("Task Manager", WIN_W, WIN_H))
         return 1;
 
     int running = 1;
-    int frames = 0;
     while (running) {
         RvGuiEvent ev;
         while (rv_gui_event(&ev)) {
@@ -225,28 +342,31 @@ int _start(void)
             if (ev.type == 1) {           /* RV_EV_CLICK */
                 int x, y;
                 rv_gui_client(ev.x, ev.y, &x, &y);
-                if (y >= 58 && y < 84 && x >= 16 && x < 16 + 130) {
-                    if (worker_count < 8) {
-                        char name[24];
-                        name[0] = 'w';
-                        name[1] = 'o';
-                        name[2] = 'r';
-                        name[3] = 'k';
-                        name[4] = 'e';
-                        name[5] = 'r';
-                        num_text(name + 6, (u32)worker_count);
-                        int pid = rv_proc_spawn(name, worker,
-                                (void *)(unsigned long)(worker_count + 1));
-                        if (pid > 0) {
-                            worker_pids[worker_count] = pid;
-                            worker_count++;
+
+                if (y >= BTN_Y && y < BTN_Y + BTN_H &&
+                    x >= 16 && x < 16 + 130) {
+                    spawn_worker();
+                    continue;
+                }
+                if (y >= BTN_Y && y < BTN_Y + BTN_H &&
+                    x >= 16 + 140 && x < 16 + 280) {
+                    kill_selected();
+                    continue;
+                }
+                if (y >= LIST_Y) {
+                    int row = (y - LIST_Y) / ROW_H;
+                    if (row >= 0 && row < ROWS) {
+                        ProcInfo p;
+                        int seen = 0;
+                        for (int i = 0; i < PROC_MAX && seen < ROWS; i++) {
+                            if (!rv_proc_info(i, &p))
+                                continue;
+                            if (seen == row) {
+                                selected_pid = p.id;
+                                break;
+                            }
+                            seen++;
                         }
-                    }
-                } else if (y >= 58 && y < 84 && x >= 16 + 140 &&
-                           x < 16 + 140 + 130) {
-                    if (worker_count > 0) {
-                        worker_count--;
-                        rv_proc_kill(worker_pids[worker_count]);
                     }
                 }
             }
@@ -254,14 +374,13 @@ int _start(void)
         if (!running)
             break;
 
-        draw(frames++);
+        draw();
         rv_gui_present();
-        rv_wait_ms(250);
+        rv_wait_ms(200);
         if (rv_gui_closed())
             break;
     }
 
-    kill_workers();
     rv_gui_close();
     rv_print("taskmanager: closed\n");
     return 0;
