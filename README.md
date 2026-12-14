@@ -568,6 +568,7 @@ Kernel API symbols exported to modules (`kernel/rvapi.c`):
 | `rv_gui_text` / `rv_gui_text_big` | a label in module pixels, small or heading size |
 | `rv_gui_present` / `rv_gui_event` | send the list to the screen, and take the next click/key event |
 | `rv_gui_client` | translate a desktop click into module coordinates |
+| `rv_gui_width` / `rv_gui_height` | the client size of this program's window, so it can redraw when the user resizes it |
 | `rv_wait_ms` | sleep in the scheduler while the desktop keeps drawing |
 
 The table also carries four kernel services that are not part of the program
@@ -1227,10 +1228,15 @@ host as well.
 
 The Revertical AI app is a module: `apps/ai.c` builds `ai.rvx`, which the dock,
 the start menu and Files all launch. It opens its own window through the module
-GUI API and draws the welcome state, suggestion chips and composer from the
-retained display list. No model calls or system prompt are wired up yet; that
-comes in the next build. Keeping the window out of `kernel/ui.c` leaves the
-kernel with only the dock icon and the launcher.
+GUI API and draws from the retained display list. On start it shows a dialog
+that asks for a Groq API key: paste the key (it starts with `gsk_`), **Save
+key** keeps it in the program for the rest of the session, **Cancel** or a
+click outside the field leaves it unset, and the main screen's **Add Groq
+key** / **Change key** pill brings the dialog back. The composer and the
+suggestion chips are still a designed shell - no model calls or system prompt
+are wired up yet, and the key is not written to disk because modules have no
+file API. Keeping the window out of `kernel/ui.c` leaves the kernel with only
+the dock icon and the launcher.
 
 ## Build
 
@@ -1242,8 +1248,10 @@ xmake                   # rebuild assets + kernel + image + ISO + ESP
 xmake build image       # BIOS hard-disk image only
 xmake build iso         # BIOS + UEFI live CD / USB image only
 xmake build check-iso   # validate El Torito, hybrid MBR, FAT image and ISO tree,
-                        # and that both loaders and the kernel agree on the
-                        # display limit
+                        # that both loaders and the kernel agree on the display
+                        # limit, and that every module resolves its imports
+xmake build check-imports # every built module resolves its imports against the
+                          # kernel export table and the libraries it ships
 xmake build check-limits # just the framebuffer-limit check
 xmake build esp         # stand-alone FAT16 ESP image
 xmake build apps        # rebuild .rvx/.lib modules (also done by xmake)

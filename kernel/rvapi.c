@@ -181,6 +181,11 @@ void rv_gui_client_at(int px, int py, int *x, int *y)
     rv_gui_client(px, py, x, y);
 }
 
+/* The client size of this program's window, so a program can lay itself out
+   for the size the user gave it. */
+int  rv_gui_win_width(void) { return rv_gui_width(); }
+int  rv_gui_win_height(void) { return rv_gui_height(); }
+
 /* Wait without freezing the desktop.  Inside a program that is a sleep: the
    scheduler runs the desktop and the other processes.  In kernel context
    there is nobody to yield to, so the scene is pumped directly. */
@@ -237,6 +242,8 @@ static const RvApiSymbol api[] = {
     { "rv_gui_event",     (uintptr_t)rv_gui_get_event },
     { "rv_wait_ms",       (uintptr_t)rv_wait_ms },
     { "rv_gui_client",    (uintptr_t)rv_gui_client_at },
+    { "rv_gui_width",     (uintptr_t)rv_gui_win_width },
+    { "rv_gui_height",    (uintptr_t)rv_gui_win_height },
     { "rv_proc_kill",     (uintptr_t)proc_kill },
     { "rv_proc_ps",       (uintptr_t)proc_ps },
     /* Kernel services gfx.lib needs.  They are not part of the program API,
