@@ -79,6 +79,11 @@ int    net_http_url_ex(const char *url, const HttpRequest *req,
 int    net_http_post(const char *url, const char *content_type,
                      const char *body, char *out, int max,
                      char *err, int errlen, int timeout_ms);
+/* Same, with an optional bearer token sent as "Authorization: Bearer <token>". */
+int    net_http_post_auth(const char *url, const char *content_type,
+                          const char *bearer, const char *body,
+                          char *out, int max, char *err, int errlen,
+                          int timeout_ms);
 
 /* A raw byte stream over TCP or TLS, used by the WebSocket client.  One
    stream at a time: the TLS session and the receive buffers are static.

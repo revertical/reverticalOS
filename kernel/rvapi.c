@@ -202,6 +202,24 @@ void rv_wait_ms(u32 ms)
     }
 }
 
+/* One HTTPS POST for a program - the AI window uses it to reach Groq.  When
+   bearer is set it goes out as "Authorization: Bearer <bearer>".  The request
+   runs in this process; the desktop keeps painting through the network
+   stack's wait hook, so windows and the pointer stay live. */
+int rv_http_post(const char *url, const char *content_type, const char *bearer,
+                 const char *body, char *out, int max,
+                 char *err, int errlen)
+{
+    if (!url || !out || max <= 0)
+        return -1;
+    if (max > 16384)
+        max = 16384;
+    if (errlen < 0)
+        errlen = 0;
+    return net_http_post_auth(url, content_type, bearer, body, out, max,
+                              err, errlen, 20000);
+}
+
 static void rv_panic(const char *message)
 {
     panic(message && message[0] ? message : "module requested a panic");
@@ -244,6 +262,7 @@ static const RvApiSymbol api[] = {
     { "rv_gui_client",    (uintptr_t)rv_gui_client_at },
     { "rv_gui_width",     (uintptr_t)rv_gui_win_width },
     { "rv_gui_height",    (uintptr_t)rv_gui_win_height },
+    { "rv_http_post",     (uintptr_t)rv_http_post },
     { "rv_proc_kill",     (uintptr_t)proc_kill },
     { "rv_proc_ps",       (uintptr_t)proc_ps },
     /* Kernel services gfx.lib needs.  They are not part of the program API,

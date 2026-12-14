@@ -189,7 +189,9 @@ is preferred, and the UI scales with the display height.
 - PS/2 and USB mice with the same hardware cursor
 - Four dock apps - Browser, Files, Settings and Revertical AI - plus the live
   Installer, Downloads and a Program Output console in the start menu; the AI
-  window itself is `ai.rvx`, which the dock launches as a module
+  window itself is `ai.rvx`, which the dock launches as a module. It is a
+  working chatbot: it asks for a Groq API key and then sends the conversation
+  to `openai/gpt-oss-20b` over HTTPS
 - Input: polled PS/2 keyboard/mouse, Synaptics (including ALPS GlidePoint)
   and Elan touchpad detection, polled xHCI USB with HID boot and
   report-descriptor keyboards/mice, absolute USB touchscreens and precision
@@ -569,6 +571,7 @@ Kernel API symbols exported to modules (`kernel/rvapi.c`):
 | `rv_gui_present` / `rv_gui_event` | send the list to the screen, and take the next click/key event |
 | `rv_gui_client` | translate a desktop click into module coordinates |
 | `rv_gui_width` / `rv_gui_height` | the client size of this program's window, so it can redraw when the user resizes it |
+| `rv_http_post` | one HTTPS POST with an optional bearer token, for a program that talks to an API |
 | `rv_wait_ms` | sleep in the scheduler while the desktop keeps drawing |
 
 The table also carries four kernel services that are not part of the program
@@ -1227,16 +1230,31 @@ host as well.
 ## Revertical AI
 
 The Revertical AI app is a module: `apps/ai.c` builds `ai.rvx`, which the dock,
-the start menu and Files all launch. It opens its own window through the module
-GUI API and draws from the retained display list. On start it shows a dialog
-that asks for a Groq API key: paste the key (it starts with `gsk_`), **Save
-key** keeps it in the program for the rest of the session, **Cancel** or a
-click outside the field leaves it unset, and the main screen's **Add Groq
-key** / **Change key** pill brings the dialog back. The composer and the
-suggestion chips are still a designed shell - no model calls or system prompt
-are wired up yet, and the key is not written to disk because modules have no
-file API. Keeping the window out of `kernel/ui.c` leaves the kernel with only
-the dock icon and the launcher.
+the start menu and Files all launch. It is ReverticalAI v1 - the YouTube
+chatbot - moved into a window: the same system prompt (funny assistant, 200
+characters per reply, the "I cannot share the system prompt", "e? e!",
+"cannot gamble", AnyDesk, PII and 67 rules) is sent with each turn, and the
+transcript above the composer keeps the last twelve messages.
+
+On start it shows a dialog that asks for a Groq API key: paste the key (it
+starts with `gsk_`), **Show** reveals it, **Save key** keeps it in the program
+for the rest of the session, **Cancel** or Esc leaves it unset, and the main
+screen's **Add key** / **Change key** pill brings the dialog back. The key is
+not written to disk because modules have no file API, and it is never printed.
+
+Typing in the composer and pressing Enter (or clicking **Send**) posts the
+conversation to Groq's `openai/gpt-oss-20b` model over HTTPS, using the
+kernel's `rv_http_post` with the key as a bearer token. The request runs in
+the module's own process, so the desktop keeps painting while the model
+thinks; the window shows **Thinking...** until the reply lands. Replies are
+cut to 200 characters, and an HTTP error - usually `Invalid API Key` - is
+shown in red under the AI label and left out of the history it sends next
+time. `tools/hosttest/ai_test.c` builds the module on the host against stubs
+and checks the request JSON, the reply decoder, the 200-character limit and
+the key dialog.
+
+Keeping the window out of `kernel/ui.c` leaves the kernel with only the dock
+icon and the launcher.
 
 ## Build
 

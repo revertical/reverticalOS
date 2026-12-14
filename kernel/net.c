@@ -2281,17 +2281,23 @@ int net_http_url_ex(const char *url, const HttpRequest *req,
     return rc >= 0 && status >= 300 ? -status : rc;
 }
 
-int net_http_post(const char *url, const char *content_type,
-                  const char *body, char *out, int max,
-                  char *err, int errlen, int timeout_ms)
+int net_http_post_auth(const char *url, const char *content_type,
+                       const char *bearer, const char *body,
+                       char *out, int max, char *err, int errlen,
+                       int timeout_ms)
 {
-    char hdr[192];
+    char hdr[320];
     int n = 0;
     n = buf_put(hdr, n, (int)sizeof(hdr), "Content-Type: ");
     n = buf_put(hdr, n, (int)sizeof(hdr),
                 content_type && content_type[0]
                     ? content_type : "application/json");
     n = buf_put(hdr, n, (int)sizeof(hdr), "\r\nAccept: application/json\r\n");
+    if (bearer && bearer[0]) {
+        n = buf_put(hdr, n, (int)sizeof(hdr), "Authorization: Bearer ");
+        n = buf_put(hdr, n, (int)sizeof(hdr), bearer);
+        n = buf_put(hdr, n, (int)sizeof(hdr), "\r\n");
+    }
 
     HttpRequest req;
     req.method = "POST";
@@ -2304,6 +2310,14 @@ int net_http_post(const char *url, const char *content_type,
     req.max = max;
     req.timeout_ms = timeout_ms;
     return net_http_url_ex(url, &req, err, errlen);
+}
+
+int net_http_post(const char *url, const char *content_type,
+                  const char *body, char *out, int max,
+                  char *err, int errlen, int timeout_ms)
+{
+    return net_http_post_auth(url, content_type, 0, body, out, max,
+                              err, errlen, timeout_ms);
 }
 
 const char *net_http_content_type(void)

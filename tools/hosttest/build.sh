@@ -15,6 +15,13 @@ $CC -O1 -std=gnu11 -Ikernel -o build/js_test \
     tools/hosttest/js_test.c kernel/js.c
 ./build/js_test
 
+# The AI module runs on the host too: the display list is stubbed and the
+# HTTPS call is replaced by a canned Groq reply, which covers the request
+# JSON, the reply decoder and the 200-character limit.
+$CC -O1 -std=gnu11 -Wall -Wextra -Wno-unused-parameter \
+    -o build/ai_test tools/hosttest/ai_test.c
+./build/ai_test
+
 # The .rvpkg reader is pure apart from the extract step, which the host test
 # compiles out; the packer is exercised by a round trip.
 $CC -O1 -std=gnu11 -Wall -Wextra -Wno-unused-parameter -DRVPKG_NO_INSTALL \
