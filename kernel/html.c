@@ -464,6 +464,25 @@ typedef struct {
     u8  border_box;  /* box-sizing: border-box */
     u8  transform;   /* 0 none, 1 uppercase, 2 lowercase, 3 capitalize */
     u16 shift;       /* horizontal offset added by the enclosing boxes */
+    u8  display;     /* 0 default, 1 none, 2 block, 3 inline, 4 inline-block,
+                        5 flex, 6 inline-flex, 7 grid, 8 table-cell */
+    u8  flex_dir;    /* 0 row, 1 column, 2 row-reverse, 3 column-reverse */
+    u8  justify;     /* 0 start, 1 center, 2 end, 3 between, 4 around, 5 evenly */
+    u8  align_items; /* 0 stretch, 1 start, 2 center, 3 end */
+    u8  wrap;        /* flex-wrap: wrap */
+    u16 grow_f;      /* flex-grow, fixed 1/256 */
+    u16 shrink_f;    /* flex-shrink, fixed 1/256 (default 1) */
+    u16 basis;       /* flex-basis in px, valid when basis_set */
+    u8  basis_set;
+    u16 gap_row, gap_col;
+    u8  pos;         /* 0 static, 1 relative, 2 absolute, 3 fixed, 4 sticky */
+    u8  align_self;  /* 0 auto, 1 start, 2 center, 3 end, 4 stretch */
+    i16 order;
+    u8  grid_cols;   /* number of explicit/auto grid columns, 0 = none */
+    u16 grid_minw;   /* minmax width for auto-fill grids */
+    u8  grid_n;      /* explicit track count (0..12) */
+    u8  grid_span;   /* grid-column: 1 / -1 spans every column */
+    u16 grid_track[12]; /* 0 auto, <0x8000 weight 1/256 fr, else px|0x8000 */
 } Style;
 
 static int eff_font(const Style *s)
@@ -486,6 +505,7 @@ static void style_base(Style *s)
     s->font = HTML_FONT_BODY;
     s->font_px = 13;
     s->align = HTML_ALIGN_LEFT;
+    s->shrink_f = 256;
 }
 
 /* Block boxes do not inherit their parent's block properties. */
@@ -516,6 +536,29 @@ static void block_reset(Style *s)
     s->bsides = 0;
     s->bg = 0xFFFFFFFFu;
     s->border = DEFAULT_RULE;
+    s->display = 0;
+    s->row = 0;
+    s->iblock = 0;
+    s->blockify = 0;
+    s->flex_dir = 0;
+    s->justify = 0;
+    s->align_items = 0;
+    s->wrap = 0;
+    s->grow_f = 0;
+    s->shrink_f = 256;
+    s->basis = 0;
+    s->basis_set = 0;
+    s->gap_row = 0;
+    s->gap_col = 0;
+    s->pos = 0;
+    s->align_self = 0;
+    s->order = 0;
+    s->grid_cols = 0;
+    s->grid_minw = 0;
+    s->grid_n = 0;
+    s->grid_span = 0;
+    for (int gi = 0; gi < 12; gi++)
+        s->grid_track[gi] = 0;
 }
 
 static const char *g_src;
@@ -1119,6 +1162,138 @@ static int clamp_u16(int v)
     return v;
 }
 
+static int grid_parse_num(const char *v, int vn, int *whole_out,
+                          int *frac_out, int *fd_out)
+{
+    int i = 0, whole = 0, frac = 0, fd = 1;
+    while (i < vn && is_space(v[i])) i++;
+    while (i < vn && is_digit(v[i])) whole = whole * 10 + (v[i++] - '0');
+    if (i < vn && v[i] == '.') {
+        i++;
+        while (i < vn && is_digit(v[i]) && fd < 1000) {
+            frac = frac * 10 + (v[i++] - '0');
+            fd *= 10;
+        }
+    }
+    *whole_out = whole; *frac_out = frac; *fd_out = fd;
+    return i;
+}
+
+static u16 grid_track_value(const char *v, int vn)
+{
+    /* minmax(0, 1fr): prefer the max side when it is a fraction. */
+    int has_fr = 0, has_px = 0;
+    for (int i = 0; i + 1 < vn; i++) {
+        if (lower_c(v[i]) == 'f' && lower_c(v[i + 1]) == 'r') has_fr = 1;
+        if (lower_c(v[i]) == 'p' && lower_c(v[i + 1]) == 'x') has_px = 1;
+    }
+    int start = 0;
+    if (vn > 4 && lower_c(v[0]) == 'm') {
+        for (int i = 0; i + 3 < vn; i++) {
+            if (lower_c(v[i]) == 'm' && lower_c(v[i + 1]) == 'i' &&
+                lower_c(v[i + 2]) == 'n') {
+                int j = i + 3;
+                while (j < vn && v[j] != '(') j++;
+                j++;
+                int depth = 0;
+                const char *last = v;
+                int lastlen = 0;
+                while (j < vn) {
+                    if (v[j] == '(') depth++;
+                    else if (v[j] == ')') {
+                        if (depth == 0) break;
+                        depth--;
+                    } else if (v[j] == ',' && depth == 0) {
+                        last = v + j + 1;
+                        lastlen = vn - (j + 1);
+                    }
+                    j++;
+                }
+                if (lastlen > 0) {
+                    start = (int)(last - v);
+                    vn = lastlen;
+                }
+                break;
+            }
+        }
+    }
+    int whole = 0, frac = 0, fd = 1;
+    grid_parse_num(v + start, vn, &whole, &frac, &fd);
+    (void)has_fr; (void)has_px;
+    if (has_fr) {
+        int w = whole * 256 + (fd > 1 ? frac * 256 / fd : 0);
+        if (w < 1) w = 1;
+        if (w > 0x7fff) w = 0x7fff;
+        return (u16)w;
+    }
+    if (has_px) {
+        if (whole > 0x7fff) whole = 0x7fff;
+        return (u16)(0x8000u | (u16)whole);
+    }
+    return 0;
+}
+
+static void grid_add_token(Style *st, const char *v, int vn, int times)
+{
+    if (times < 1) times = 1;
+    u16 tv = grid_track_value(v, vn);
+    for (int r = 0; r < times; r++) {
+        if (st->grid_n >= 12) break;
+        st->grid_track[st->grid_n++] = tv;
+    }
+}
+
+static void grid_parse_tracks(Style *st, const char *v, int vn)
+{
+    st->grid_cols = 0;
+    st->grid_minw = 0;
+    st->grid_n = 0;
+    int q = 0, depth = 0;
+    while (q < vn) {
+        while (q < vn && is_space(v[q])) q++;
+        if (q >= vn) break;
+        int ts = q;
+        depth = 0;
+        while (q < vn) {
+            if (v[q] == '(') depth++;
+            else if (v[q] == ')' && depth > 0) depth--;
+            else if (depth == 0 && is_space(v[q])) break;
+            q++;
+        }
+        int tl = q - ts;
+        if (tl <= 0) continue;
+        const char *t = v + ts;
+        if (tl >= 7 && lower_c(t[0]) == 'r' && lower_c(t[1]) == 'e' &&
+            lower_c(t[2]) == 'p' && lower_c(t[3]) == 'e' &&
+            lower_c(t[4]) == 'a' && lower_c(t[5]) == 't') {
+            int j = 6;
+            while (j < tl && t[j] != '(') j++;
+            j++;
+            int n = 0;
+            while (j < tl && is_space(t[j])) j++;
+            while (j < tl && is_digit(t[j])) n = n * 10 + (t[j++] - '0');
+            while (j < tl && t[j] != ',') j++;
+            if (j < tl) j++;
+            int inner_s = j;
+            depth = 0;
+            while (j < tl) {
+                if (t[j] == '(') depth++;
+                else if (t[j] == ')') {
+                    if (depth == 0) break;
+                    depth--;
+                }
+                j++;
+            }
+            int inner_l = j - inner_s;
+            if (n > 0 && inner_l > 0)
+                grid_add_token(st, t + inner_s, inner_l, n);
+        } else {
+            grid_add_token(st, t, tl, 1);
+        }
+    }
+    st->grid_cols = st->grid_n;
+}
+
 static void prop_apply(Style *st, const char *p, int pn,
                        const char *v, int vn)
 {
@@ -1462,31 +1637,193 @@ static void prop_apply(Style *st, const char *p, int pn,
             st->max_h = 0;
     } else if (ci_eqn(p, pn, "box-sizing")) {
         st->border_box = ci_has(v, vn, "border-box") ? 1 : 0;
+    } else if (ci_eqn(p, pn, "flex-direction")) {
+        if (ci_has(v, vn, "column-reverse")) st->flex_dir = 3;
+        else if (ci_has(v, vn, "column")) st->flex_dir = 1;
+        else if (ci_has(v, vn, "row-reverse")) st->flex_dir = 2;
+        else if (ci_has(v, vn, "row")) st->flex_dir = 0;
+    } else if (ci_eqn(p, pn, "flex-wrap")) {
+        if (ci_has(v, vn, "nowrap")) st->wrap = 0;
+        else if (ci_has(v, vn, "wrap")) st->wrap = 1;
+    } else if (ci_eqn(p, pn, "justify-content") ||
+               ci_eqn(p, pn, "place-content")) {
+        if (ci_has(v, vn, "space-between")) st->justify = 3;
+        else if (ci_has(v, vn, "space-around")) st->justify = 4;
+        else if (ci_has(v, vn, "space-evenly")) st->justify = 5;
+        else if (ci_has(v, vn, "center")) st->justify = 1;
+        else if (ci_has(v, vn, "flex-end") || ci_has(v, vn, "end"))
+            st->justify = 2;
+        else if (ci_has(v, vn, "flex-start") || ci_has(v, vn, "start"))
+            st->justify = 0;
+    } else if (ci_eqn(p, pn, "align-items") ||
+               ci_eqn(p, pn, "place-items")) {
+        if (ci_has(v, vn, "flex-start") || ci_has(v, vn, "start"))
+            st->align_items = 1;
+        else if (ci_has(v, vn, "center")) st->align_items = 2;
+        else if (ci_has(v, vn, "flex-end") || ci_has(v, vn, "end"))
+            st->align_items = 3;
+        else if (ci_has(v, vn, "stretch")) st->align_items = 0;
+    } else if (ci_eqn(p, pn, "gap")) {
+        int m[2];
+        int c = parse_lens_ctx(v, vn, fpx, W_REF, m, 2);
+        if (c > 0) {
+            st->gap_row = (u16)clamp_u16(m[0]);
+            st->gap_col = (u16)clamp_u16(c >= 2 ? m[1] : m[0]);
+        }
+    } else if (ci_eqn(p, pn, "row-gap") ||
+               ci_eqn(p, pn, "grid-row-gap")) {
+        int px;
+        if (parse_len_ctx(v, vn, fpx, VH_REF, &px))
+            st->gap_row = (u16)clamp_u16(px);
+    } else if (ci_eqn(p, pn, "column-gap") ||
+               ci_eqn(p, pn, "grid-column-gap")) {
+        int px;
+        if (parse_len_ctx(v, vn, fpx, W_REF, &px))
+            st->gap_col = (u16)clamp_u16(px);
+    } else if (ci_eqn(p, pn, "flex-grow") ||
+               ci_eqn(p, pn, "flex-shrink") ||
+               ci_eqn(p, pn, "flex-basis") ||
+               ci_eqn(p, pn, "flex")) {
+        if (ci_eqn(p, pn, "flex-grow")) {
+            int whole = 0, frac = 0, fd = 1, q = 0;
+            while (q < vn && is_digit(v[q])) whole = whole * 10 + (v[q++] - '0');
+            if (q < vn && v[q] == '.') { q++; while (q < vn && is_digit(v[q]) && fd < 1000) { frac = frac * 10 + (v[q++] - '0'); fd *= 10; } }
+            st->grow_f = (u16)(whole * 256 + frac * 256 / fd);
+        } else if (ci_eqn(p, pn, "flex-shrink")) {
+            int whole = 0, frac = 0, fd = 1, q = 0;
+            while (q < vn && is_digit(v[q])) whole = whole * 10 + (v[q++] - '0');
+            if (q < vn && v[q] == '.') { q++; while (q < vn && is_digit(v[q]) && fd < 1000) { frac = frac * 10 + (v[q++] - '0'); fd *= 10; } }
+            st->shrink_f = (u16)(whole * 256 + frac * 256 / fd);
+        } else if (ci_eqn(p, pn, "flex-basis")) {
+            if (ci_has(v, vn, "auto")) { st->basis_set = 0; st->basis = 0; }
+            else if (ci_has(v, vn, "content")) { st->basis_set = 0; st->basis = 0; }
+            else {
+                int px;
+                if (parse_len_ctx(v, vn, fpx, W_REF, &px)) {
+                    st->basis = (u16)clamp_u16(px);
+                    st->basis_set = 1;
+                }
+            }
+        } else {
+            /* flex shorthand: none | auto | <grow> [<shrink>] [<basis>] */
+            if (ci_eqn(v, vn, "none")) {
+                st->grow_f = 0; st->shrink_f = 0;
+                st->basis_set = 0; st->basis = 0;
+            } else if (ci_eqn(v, vn, "auto")) {
+                st->grow_f = 256; st->shrink_f = 256;
+                st->basis_set = 0; st->basis = 0;
+            } else {
+                int q = 0, tok = 0;
+                st->grow_f = 0; st->shrink_f = 256;
+                st->basis_set = 0; st->basis = 0;
+                while (q < vn) {
+                    while (q < vn && is_space(v[q])) q++;
+                    int ts = q;
+                    while (q < vn && !is_space(v[q])) q++;
+                    int tl = q - ts;
+                    if (tl <= 0) break;
+                    const char *t = v + ts;
+                    int numeric = 1;
+                    for (int k = 0; k < tl; k++)
+                        if (!(is_digit(t[k]) || t[k] == '.')) numeric = 0;
+                    if (numeric && tok < 2) {
+                        int whole = 0, frac = 0, fd = 1, k = 0;
+                        while (k < tl && is_digit(t[k])) whole = whole * 10 + (t[k++] - '0');
+                        if (k < tl && t[k] == '.') { k++; while (k < tl && is_digit(t[k]) && fd < 1000) { frac = frac * 10 + (t[k++] - '0'); fd *= 10; } }
+                        u16 val = (u16)(whole * 256 + frac * 256 / fd);
+                        if (tok == 0) st->grow_f = val; else st->shrink_f = val;
+                        tok++;
+                    } else if (ci_eqn(t, tl, "auto")) {
+                        st->basis_set = 0; st->basis = 0;
+                    } else {
+                        int px;
+                        if (parse_len_ctx(t, tl, fpx, W_REF, &px)) {
+                            st->basis = (u16)clamp_u16(px);
+                            st->basis_set = 1;
+                        }
+                        tok = 3;
+                    }
+                }
+            }
+        }
+    } else if (ci_eqn(p, pn, "align-self")) {
+        if (ci_has(v, vn, "flex-start") || ci_has(v, vn, "start")) st->align_self = 1;
+        else if (ci_has(v, vn, "center")) st->align_self = 2;
+        else if (ci_has(v, vn, "flex-end") || ci_has(v, vn, "end")) st->align_self = 3;
+        else if (ci_has(v, vn, "stretch")) st->align_self = 4;
+        else if (ci_has(v, vn, "auto")) st->align_self = 0;
+    } else if (ci_eqn(p, pn, "order")) {
+        int q = 0, neg = 0, val = 0;
+        while (q < vn && is_space(v[q])) q++;
+        if (q < vn && v[q] == '-') { neg = 1; q++; }
+        while (q < vn && is_digit(v[q])) { val = val * 10 + (v[q++] - '0'); if (val > 9999) val = 9999; }
+        st->order = (i16)(neg ? -val : val);
+    } else if (ci_eqn(p, pn, "flex-flow")) {
+        if (ci_has(v, vn, "column")) st->flex_dir = ci_has(v, vn, "reverse") ? 3 : 1;
+        else if (ci_has(v, vn, "row")) st->flex_dir = ci_has(v, vn, "reverse") ? 2 : 0;
+        if (ci_has(v, vn, "wrap")) st->wrap = 1;
+    } else if (ci_eqn(p, pn, "grid-template-columns")) {
+        if (ci_eqn(v, vn, "none")) {
+            st->grid_cols = 0;
+            st->grid_minw = 0;
+            st->grid_n = 0;
+        } else if (ci_has(v, vn, "auto-fill") || ci_has(v, vn, "auto-fit")) {
+            /* repeat(auto-fill, minmax(Npx, 1fr)): N determines how many
+               columns fit in the container; resolved during layout. */
+            st->grid_cols = 255;
+            st->grid_n = 0;
+            st->grid_minw = 0;
+            for (int q = 0; q < vn; q++) {
+                if (is_digit(v[q])) {
+                    int n = 0;
+                    while (q < vn && is_digit(v[q])) n = n * 10 + (v[q++] - '0');
+                    if (n > 0) st->grid_minw = (u16)(n > 2000 ? 2000 : n);
+                    break;
+                }
+            }
+        } else {
+            grid_parse_tracks(st, v, vn);
+        }
+    } else if (ci_eqn(p, pn, "grid-column") ||
+               ci_eqn(p, pn, "grid-column-start")) {
+        st->grid_span = 0;
+        int has_slash = 0, has_minus = 0;
+        for (int q = 0; q < vn; q++) {
+            if (v[q] == '/') has_slash = 1;
+            if (v[q] == '-') has_minus = 1;
+        }
+        if (has_slash && has_minus)
+            st->grid_span = 1;
     } else if (ci_eqn(p, pn, "display")) {
         if (ci_has(v, vn, "none")) {
             st->hidden = 1;
+            st->display = 1;
+        } else if (ci_has(v, vn, "inline-flex")) {
+            st->row = 1; st->hidden = 0; st->iblock = 1;
+            st->display = 6;
         } else if (ci_has(v, vn, "flex")) {
-            st->row = 1;
-            st->hidden = 0;
-            if (ci_has(v, vn, "inline"))
-                st->iblock = 1;
+            st->row = 1; st->hidden = 0; st->display = 5;
+        } else if (ci_has(v, vn, "inline-grid")) {
+            st->row = 1; st->hidden = 0; st->iblock = 1; st->wrap = 1;
+            st->display = 6;
         } else if (ci_has(v, vn, "grid")) {
-            st->row = 1;
-            st->hidden = 0;
-            if (ci_has(v, vn, "inline"))
-                st->iblock = 1;
+            st->row = 1; st->hidden = 0; st->wrap = 1;
+            st->display = 7;
+        } else if (ci_has(v, vn, "inline-block")) {
+            st->iblock = 1; st->hidden = 0; st->display = 4;
+        } else if (ci_has(v, vn, "table-cell")) {
+            st->iblock = 1; st->hidden = 0; st->display = 8;
         } else if (ci_has(v, vn, "block")) {
-            st->blockify = 1;
-            st->hidden = 0;
-        } else if (ci_has(v, vn, "inline") ||
-                   ci_has(v, vn, "table-cell")) {
-            st->iblock = 1;
-            st->hidden = 0;
+            st->blockify = 1; st->hidden = 0; st->display = 2;
+        } else if (ci_has(v, vn, "inline") || ci_has(v, vn, "contents")) {
+            st->iblock = 1; st->hidden = 0; st->display = 3;
         }
     } else if (ci_eqn(p, pn, "position")) {
-        if (ci_has(v, vn, "absolute") || ci_has(v, vn, "fixed") ||
-            ci_has(v, vn, "sticky"))
-            st->abs = 1;
+        if (ci_has(v, vn, "absolute")) { st->pos = 2; st->abs = 1; }
+        else if (ci_has(v, vn, "fixed")) { st->pos = 3; st->abs = 1; }
+        else if (ci_has(v, vn, "sticky")) { st->pos = 4; st->abs = 1; }
+        else if (ci_has(v, vn, "relative")) { st->pos = 1; st->abs = 0; }
+        else if (ci_has(v, vn, "static")) { st->pos = 0; st->abs = 0; }
     } else if (ci_eqn(p, pn, "white-space")) {
         if (ci_has(v, vn, "pre"))
             st->pre = 1;
@@ -2571,6 +2908,11 @@ static int pending_row_gap;
 static int line_first, line_runs, line_w, line_h, line_ascent;
 static int line_y, line_avail, line_x0, line_align, line_block;
 static int overflow;
+static int flow_set;              /* DOM layout supplies the line origin */
+static int flow_x0, flow_w, flow_block;
+static int lay_dry;               /* measuring flex items without emitting */
+static int line_open;             /* a line exists even before its first run */
+static int line_atom;             /* the line holds an atomic inline box */
 
 static Style *cur_style(void)
 {
@@ -2609,6 +2951,10 @@ static int text_append(const char *s, int n)
 
 static void begin_line(const Style *st)
 {
+    if (line_open)
+        return;
+    line_open = 1;
+    line_atom = 0;
     int f = eff_font(st);
     line_first = html_page.run_count;
     line_runs = 0;
@@ -2632,53 +2978,63 @@ static void begin_line(const Style *st)
         line_ascent += (line_h - fh) / 2;
     line_y = cur_y + pending_gap;
     pending_gap = 0;
-    line_avail = style_avail(st);
-    line_x0 = (int)st->indent + (int)st->shift;
+    if (flow_set) {
+        line_avail = flow_w > 0 ? flow_w : 32;
+        line_x0 = flow_x0;
+        line_block = flow_block;
+    } else {
+        line_avail = style_avail(st);
+        line_x0 = (int)st->indent + (int)st->shift;
+        line_block = cur_block;
+    }
     line_align = st->align;
-    line_block = cur_block;
 }
 
 static void finish_line(void)
 {
-    if (line_runs <= 0)
+    if (!line_open)
         return;
-    if (html_page.line_count >= HTML_LINES_MAX) {
-        line_runs = 0;
-        overflow = 1;
+    if (line_runs <= 0 && !line_atom) {
+        line_open = 0;
         return;
     }
-    HtmlLine *l = &html_page.lines[html_page.line_count++];
-    int off = 0;
-    if (line_align == HTML_ALIGN_CENTER)
-        off = (line_avail - line_w) / 2;
-    else if (line_align == HTML_ALIGN_RIGHT)
-        off = line_avail - line_w;
-    if (off < 0)
-        off = 0;
-    l->first = (u16)line_first;
-    l->count = (u16)line_runs;
-    l->x = (u16)(line_x0 + off);
-    l->y = line_y;
-    l->w = (u16)line_w;
-    l->h = (u8)line_h;
-    l->ascent = (u8)line_ascent;
-    l->block = (u8)line_block;
-    l->align = (u8)line_align;
-    l->rule = 0;
+    if (!lay_dry) {
+        if (html_page.line_count >= HTML_LINES_MAX) {
+            line_runs = 0;
+            overflow = 1;
+            return;
+        }
+        HtmlLine *l = &html_page.lines[html_page.line_count++];
+        int off = 0;
+        if (line_align == HTML_ALIGN_CENTER)
+            off = (line_avail - line_w) / 2;
+        else if (line_align == HTML_ALIGN_RIGHT)
+            off = line_avail - line_w;
+        if (off < 0)
+            off = 0;
+        l->first = (u16)line_first;
+        l->count = (u16)line_runs;
+        l->x = (u16)(line_x0 + off);
+        l->y = line_y;
+        l->w = (u16)line_w;
+        l->h = (u8)line_h;
+        l->ascent = (u8)line_ascent;
+        l->block = (u8)line_block;
+        l->align = (u8)line_align;
+        l->rule = 0;
+    }
     cur_y = line_y + line_h;
     line_runs = 0;
     line_w = 0;
+    line_open = 0;
+    line_atom = 0;
 }
 
 static void append_run(const Style *st, const char *s, int n)
 {
     if (n <= 0)
         return;
-    if (html_page.run_count >= HTML_RUNS_MAX) {
-        overflow = 1;
-        return;
-    }
-    if (line_runs == 0)
+    if (!line_open)
         begin_line(st);
 
     /* Adjacent links with no whitespace between them (a very common footer
@@ -2700,26 +3056,33 @@ static void append_run(const Style *st, const char *s, int n)
         sn = n + 1;
     }
 
-    int off = text_append(src, sn);
-    if (off < 0) {
-        overflow = 1;
-        return;
+    int rfont = eff_font(st);
+    if (!lay_dry) {
+        if (html_page.run_count >= HTML_RUNS_MAX) {
+            overflow = 1;
+            return;
+        }
+        int off = text_append(src, sn);
+        if (off < 0) {
+            overflow = 1;
+            return;
+        }
+        HtmlRun *r = &html_page.runs[html_page.run_count++];
+        r->off = (u16)off;
+        r->len = (u16)sn;
+        r->font = (u8)rfont;
+        r->bits = (u8)((st->underline ? 1 : 0) | (st->link ? 2 : 0) |
+                       (st->box ? 4 : 0) | ((st->inline_bg && st->bg != 0xFFFFFFFFu) ? 8 : 0));
+        r->link = st->link;
+        r->color = st->color;
+        r->bg = st->bg;
     }
-    HtmlRun *r = &html_page.runs[html_page.run_count++];
-    r->off = (u16)off;
-    r->len = (u16)sn;
-    r->font = (u8)eff_font(st);
-    r->bits = (u8)((st->underline ? 1 : 0) | (st->link ? 2 : 0) |
-                   (st->box ? 4 : 0) | ((st->inline_bg && st->bg != 0xFFFFFFFFu) ? 8 : 0));
-    r->link = st->link;
-    r->color = st->color;
-    r->bg = st->bg;
 
-    line_w += text_w(r->font, src);
+    line_w += text_w(rfont, src);
     line_runs++;
-    int fh = html_font_height(r->font);
+    int fh = html_font_height(rfont);
     if (fh > line_h) line_h = fh;
-    int fa = html_font_ascent(r->font);
+    int fa = html_font_ascent(rfont);
     if (fa > line_ascent) line_ascent = fa;
 }
 
@@ -2734,14 +3097,16 @@ static void place_text(const Style *st, const char *s, int n)
         int w = measure_n(font, s + pos, n - pos);
         /* No line has started yet, so ask the style for the width it will
            get rather than trusting the previous line's. */
-        int avail = line_runs > 0 ? line_avail : style_avail(st);
-        if (!st->nowrap && line_runs > 0 && line_w + w > avail) {
+        int avail = line_open ? line_avail :
+                    (flow_set && flow_w > 0 ? flow_w : style_avail(st));
+        if (!st->nowrap && line_open && line_w > 0 &&
+            line_w + (pending_space ? 4 : 0) + w > avail) {
             finish_line();
             if (s[pos] == ' ')
                 pos++;
             continue;
         }
-        if (!st->nowrap && line_runs == 0 && w > avail) {
+        if (!st->nowrap && line_runs == 0 && line_w == 0 && w > avail) {
             int cut = fit_prefix(font, s + pos, n - pos, avail);
             append_run(st, s + pos, cut);
             finish_line();
@@ -2842,6 +3207,8 @@ static void block_metrics(const Style *st, int *off, int *out_w)
 
 static int block_new(const Style *st, int off, int w)
 {
+    if (lay_dry)
+        return 0;
     if (html_page.block_count >= HTML_BLOCKS_MAX)
         return 0;
     HtmlBlock *b = &html_page.blocks[html_page.block_count++];
@@ -3403,7 +3770,7 @@ static void form_pop(void)
 static void field_register(const Style *st, const char *at, int an,
                            int x, int y, int w, int h)
 {
-    if (html_page.field_count >= HTML_FIELDS_MAX)
+    if (lay_dry || html_page.field_count >= HTML_FIELDS_MAX)
         return;
     char name[64], value[96], type[24], id[32];
     name[0] = value[0] = type[0] = id[0] = 0;
@@ -3982,6 +4349,11 @@ static void html_reset(void)
     g_new_attr_len = 0;
     g_new_child_idx = 1;
     g_new_var_mark = 0;
+    flow_set = 0;
+    flow_x0 = flow_w = flow_block = 0;
+    lay_dry = 0;
+    line_open = 0;
+    line_atom = 0;
 
     /* Linked stylesheets come before the document's own <style> blocks, so
        the page's rules still win where both match.  The sheet is parsed
@@ -3995,6 +4367,2481 @@ static void html_reset(void)
     push_tag("body", &base, 0, "", "");
 }
 
+
+/* ========================================================================= */
+/*  Stage 2: a real document tree, box layout and flexbox                     */
+/* ========================================================================= */
+/* The original parser laid out elements while it read them, which makes a
+   block/flex box impossible to size before its content is known.  The
+   document is now parsed into a bounded tree first; styles are resolved on
+   the way down (with the ancestor chain available to selectors), then a box
+   layout pass walks the tree and produces the same display list. */
+
+#define DOM_MAX        8192
+#define DOM_TEXT_MAX  (160 * 1024)
+#define DOM_ATTR_MAX  (192 * 1024)
+#define DOM_DEPTH       96
+
+enum { DOM_DOC = 0, DOM_ELEM = 1, DOM_TEXT = 2 };
+
+typedef struct {
+    u16 parent;
+    u16 first_child, last_child;
+    u16 next_sibling, prev_sibling;
+    u32 attr_off, attr_len;
+    u32 text_off, text_len;
+    u8  type;
+    char tag[12];
+} DomNode;
+
+static DomNode dom_nodes[DOM_MAX];
+static int dom_count;
+static char dom_text[DOM_TEXT_MAX];
+static int dom_text_len;
+static char dom_attr[DOM_ATTR_MAX];
+static int dom_attr_len;
+static Style dom_styles[DOM_MAX];
+static u16 dom_link[DOM_MAX];
+static u16 dom_var_mark[DOM_MAX];
+static i32 dom_bx[DOM_MAX], dom_by[DOM_MAX];
+static i32 dom_bw[DOM_MAX], dom_bh[DOM_MAX];
+
+static u16 dom_open[DOM_DEPTH];
+static int dom_depth;
+
+static int dom_add_node(int parent, int type, const char *tag, int tn)
+{
+    if (dom_count >= DOM_MAX || parent < 0 || parent >= dom_count)
+        return 0;
+    int idx = dom_count++;
+    DomNode *n = &dom_nodes[idx];
+    memset(n, 0, sizeof(*n));
+    n->parent = (u16)parent;
+    n->type = (u8)type;
+    if (tag) {
+        int k = 0;
+        while (k < tn && k < 11) {
+            n->tag[k] = lower_c(tag[k]);
+            k++;
+        }
+        n->tag[k] = 0;
+    }
+    DomNode *p = &dom_nodes[parent];
+    n->prev_sibling = p->last_child;
+    if (p->last_child)
+        dom_nodes[p->last_child].next_sibling = (u16)idx;
+    else
+        p->first_child = (u16)idx;
+    p->last_child = (u16)idx;
+    return idx;
+}
+
+static void dom_add_text(int parent, const char *s, int len)
+{
+    if (len <= 0 || dom_text_len + len + 1 >= DOM_TEXT_MAX)
+        return;
+    /* Coalesce with an immediately preceding text node: an entity split
+       into separate chunks should behave as one run of text. */
+    if (parent >= 0 && parent < dom_count) {
+        DomNode *p = &dom_nodes[parent];
+        if (p->last_child && dom_nodes[p->last_child].type == DOM_TEXT) {
+            DomNode *prev = &dom_nodes[p->last_child];
+            if (prev->text_off + prev->text_len == (u32)dom_text_len) {
+                for (int i = 0; i < len; i++)
+                    dom_text[dom_text_len++] = s[i];
+                dom_text[dom_text_len] = 0;
+                prev->text_len += (u32)len;
+                return;
+            }
+        }
+    }
+    int off = dom_text_len;
+    for (int i = 0; i < len; i++)
+        dom_text[dom_text_len++] = s[i];
+    dom_text[dom_text_len] = 0;
+    int idx = dom_add_node(parent, DOM_TEXT, 0, 0);
+    if (idx) {
+        dom_nodes[idx].text_off = (u32)off;
+        dom_nodes[idx].text_len = (u32)len;
+    } else {
+        dom_text_len = off;
+    }
+}
+
+static void dom_add_text_chunk(int parent, const char *s, int n)
+{
+    char buf[512];
+    int bl = 0;
+    int i = 0;
+    while (i < n) {
+        char c = s[i];
+        if (c == '&') {
+            char eb[8];
+            int el = 0;
+            int used = entity_decode(s + i, n - i, eb, &el);
+            if (used > 0) {
+                for (int k = 0; k < el; k++) {
+                    if (bl >= (int)sizeof(buf)) {
+                        dom_add_text(parent, buf, bl);
+                        bl = 0;
+                    }
+                    buf[bl++] = eb[k];
+                }
+                i += used;
+                continue;
+            }
+        }
+        if ((unsigned char)c >= 0x80) {
+            unsigned int c0 = (unsigned char)c;
+            int cp = -1;
+            if ((c0 & 0xE0) == 0xC0 && i + 1 < n) {
+                cp = (int)(((c0 & 0x1F) << 6) | ((unsigned char)s[i + 1] & 0x3F));
+                i += 2;
+            } else if ((c0 & 0xF0) == 0xE0 && i + 2 < n) {
+                cp = (int)(((c0 & 0x0F) << 12) |
+                           (((unsigned char)s[i + 1] & 0x3F) << 6) |
+                           ((unsigned char)s[i + 2] & 0x3F));
+                i += 3;
+            } else if ((c0 & 0xF8) == 0xF0 && i + 3 < n) {
+                cp = 0x10000;
+                i += 4;
+            } else {
+                i++;
+                continue;
+            }
+            c = cp >= 0x10000 ? '?' : latin_fold(cp);
+        } else {
+            i++;
+        }
+        if (bl >= (int)sizeof(buf)) {
+            dom_add_text(parent, buf, bl);
+            bl = 0;
+        }
+        buf[bl++] = c;
+    }
+    if (bl > 0)
+        dom_add_text(parent, buf, bl);
+}
+
+static void dom_copy_attrs(DomNode *n, const char *at, int an)
+{
+    if (dom_attr_len + an + 1 > DOM_ATTR_MAX)
+        an = DOM_ATTR_MAX - dom_attr_len - 1;
+    if (an < 0)
+        an = 0;
+    n->attr_off = (u32)dom_attr_len;
+    n->attr_len = (u32)an;
+    for (int i = 0; i < an; i++)
+        dom_attr[dom_attr_len++] = at[i];
+    dom_attr[dom_attr_len] = 0;
+}
+
+static int dom_skip_tag(const char *tag)
+{
+    return str_eq(tag, "head") || str_eq(tag, "meta") ||
+           str_eq(tag, "link") || str_eq(tag, "base") ||
+           str_eq(tag, "title") || str_eq(tag, "style") ||
+           str_eq(tag, "script") || str_eq(tag, "noscript") ||
+           str_eq(tag, "template") || str_eq(tag, "svg");
+}
+
+static void dom_build(const char *src, int len)
+{
+    dom_count = 1;
+    memset(&dom_nodes[0], 0, sizeof(dom_nodes[0]));
+    dom_text_len = 0;
+    dom_attr_len = 0;
+    dom_text[0] = 0;
+    dom_attr[0] = 0;
+    memset(dom_link, 0, sizeof(dom_link));
+    dom_open[0] = 0;
+    dom_depth = 1;
+    g_src = src;
+    g_len = len;
+    g_skip_to = -1;
+
+    int i = 0;
+    while (i < len && dom_count < DOM_MAX) {
+        if (g_skip_to > i) {
+            i = g_skip_to;
+            g_skip_to = -1;
+            continue;
+        }
+        char c = src[i];
+        if (c != '<') {
+            int j = i;
+            while (j < len && src[j] != '<')
+                j++;
+            dom_add_text_chunk(dom_open[dom_depth - 1], src + i, j - i);
+            i = j;
+            continue;
+        }
+        if (i + 3 < len && src[i + 1] == '!' && src[i + 2] == '-' &&
+            src[i + 3] == '-') {
+            i += 4;
+            while (i + 2 < len && !(src[i] == '-' && src[i + 1] == '-' &&
+                                    src[i + 2] == '>'))
+                i++;
+            i = i + 3 < len ? i + 3 : len;
+            continue;
+        }
+        if (i + 1 < len && src[i + 1] == '!') {
+            while (i < len && src[i] != '>')
+                i++;
+            i++;
+            continue;
+        }
+        if (i + 1 < len && (src[i + 1] == '/' ||
+                            (lower_c(src[i + 1]) >= 'a' &&
+                             lower_c(src[i + 1]) <= 'z'))) {
+            int close = src[i + 1] == '/';
+            int j = i + 1 + (close ? 1 : 0);
+            char name[16];
+            int nn = 0;
+            while (j < len && nn < 15 &&
+                   ((lower_c(src[j]) >= 'a' && lower_c(src[j]) <= 'z') ||
+                    is_digit(src[j]) || src[j] == '-' || src[j] == ':')) {
+                name[nn++] = lower_c(src[j]);
+                j++;
+            }
+            name[nn] = 0;
+            int gt = find_tag_end(src, j, len);
+            if (gt < 0 || gt >= len)
+                gt = len - 1;
+            g_skip_to = gt + 1;
+            if (close) {
+                if (nn > 0) {
+                    for (int k = dom_depth - 1; k >= 1; k--) {
+                        if (str_eq(dom_nodes[dom_open[k]].tag, name)) {
+                            dom_depth = k;
+                            break;
+                        }
+                    }
+                }
+                i = g_skip_to;
+                g_skip_to = -1;
+                continue;
+            }
+            if (str_eq(name, "style")) {
+                open_style_tag();
+                i = g_skip_to;
+                g_skip_to = -1;
+                continue;
+            }
+            if (str_eq(name, "script")) {
+                open_script_tag();
+                i = g_skip_to;
+                g_skip_to = -1;
+                continue;
+            }
+            int selfclose = gt > j && src[gt - 1] == '/';
+            int is_void = is_void_tag(name) || selfclose;
+            if (!is_void && is_block_tag(name) && dom_depth > 1) {
+                const char *top = dom_nodes[dom_open[dom_depth - 1]].tag;
+                if (str_eq(top, "p") || str_eq(top, "li"))
+                    dom_depth--;
+            }
+            int parent = dom_open[dom_depth - 1];
+            int idx = dom_add_node(parent, DOM_ELEM, name, nn);
+            if (idx) {
+                dom_copy_attrs(&dom_nodes[idx], src + j, gt - j);
+                if (!is_void && !str_eq(name, "input") &&
+                    !str_eq(name, "img") && !str_eq(name, "br") &&
+                    !str_eq(name, "hr") && !str_eq(name, "meta") &&
+                    !str_eq(name, "link") && !str_eq(name, "base") &&
+                    !str_eq(name, "style") && !str_eq(name, "script")) {
+                    if (dom_depth < DOM_DEPTH)
+                        dom_open[dom_depth++] = (u16)idx;
+                }
+            }
+            i = g_skip_to;
+            g_skip_to = -1;
+            continue;
+        }
+        i++;
+    }
+}
+
+/* ---- computed styles ---------------------------------------------------- */
+static void dom_reset_box(Style *s)
+{
+    s->margin_top = s->margin_bottom = s->margin_l = s->margin_r = 0;
+    s->pad_l = s->pad_r = s->pad_t = s->pad_b = 0;
+    s->indent = 0;
+    s->max_w = s->min_w = 0;
+    s->radius = 0;
+    s->center = 0;
+    s->bg_img = 0;
+    s->has_bg = 0;
+    s->inline_bg = 0;
+    s->row = 0;
+    s->iblock = 0;
+    s->blockify = 0;
+    s->has_border = 0;
+    s->bsides = 0;
+    s->w = s->h = 0;
+    s->min_h = s->max_h = 0;
+    s->box = 0;
+    s->bg = 0xFFFFFFFFu;
+    s->border = DEFAULT_RULE;
+    s->hidden = 0;
+    s->abs = 0;
+    s->pos = 0;
+    s->border_box = 0;
+    s->shift = 0;
+    s->display = 0;
+    s->flex_dir = 0;
+    s->justify = 0;
+    s->align_items = 0;
+    s->wrap = 0;
+    s->grow_f = 0;
+    s->shrink_f = 256;
+    s->basis = 0;
+    s->basis_set = 0;
+    s->gap_row = s->gap_col = 0;
+    s->align_self = 0;
+    s->order = 0;
+    s->grid_cols = 0;
+    s->grid_minw = 0;
+    s->grid_n = 0;
+    s->grid_span = 0;
+    for (int gi = 0; gi < 12; gi++)
+        s->grid_track[gi] = 0;
+}
+
+static int dom_child_index(int idx)
+{
+    int parent = dom_nodes[idx].parent;
+    int k = 0;
+    for (int c = dom_nodes[parent].first_child; c; c = dom_nodes[c].next_sibling) {
+        if (dom_nodes[c].type != DOM_ELEM)
+            continue;
+        k++;
+        if (c == idx)
+            break;
+    }
+    return k > 0 ? k : 1;
+}
+
+static void dom_prep_style(int idx, const Style *parent, int wref, Style *out)
+{
+    DomNode *n = &dom_nodes[idx];
+    Style st = *parent;
+    dom_reset_box(&st);
+    apply_defaults(n->tag, &st);
+    char cls[160], id[64], style_attr[320];
+    cls[0] = id[0] = style_attr[0] = 0;
+    const char *at = dom_attr + n->attr_off;
+    int an = (int)n->attr_len;
+    attr_get(at, an, "class", cls, sizeof(cls));
+    attr_get(at, an, "id", id, sizeof(id));
+    attr_get(at, an, "style", style_attr, sizeof(style_attr));
+    W_REF = wref > 0 ? wref : 1;
+    int vm = css_var_count;
+    g_new_var_mark = (u16)vm;
+    style_from_attrs(&st, at, an, style_attr, cls, id, n->tag,
+                     dom_child_index(idx));
+    dom_var_mark[idx] = (u16)vm;
+    if (str_eq(n->tag, "a")) {
+        char href[HTML_URL_MAX];
+        if (attr_get(at, an, "href", href, sizeof(href)) && href[0]) {
+            if (!dom_link[idx]) {
+                add_link(&st, href);
+                dom_link[idx] = st.link;
+            } else {
+                st.link = dom_link[idx];
+            }
+        } else {
+            st.link = 0;
+        }
+    }
+    *out = st;
+    dom_styles[idx] = st;
+}
+
+static void dom_push_ctx(int idx, const Style *st)
+{
+    if (sp >= TAG_MAX)
+        return;
+    DomNode *n = &dom_nodes[idx];
+    TagEnt *e = &stack[sp++];
+    int k = 0;
+    while (n->tag[k] && k < 9) { e->name[k] = n->tag[k]; k++; }
+    e->name[k] = 0;
+    char cls[160], id[64];
+    cls[0] = id[0] = 0;
+    const char *at = dom_attr + n->attr_off;
+    int an = (int)n->attr_len;
+    attr_get(at, an, "class", cls, sizeof(cls));
+    attr_get(at, an, "id", id, sizeof(id));
+    k = 0;
+    while (cls[k] && k < (int)sizeof(e->cls) - 1) { e->cls[k] = cls[k]; k++; }
+    e->cls[k] = 0;
+    k = 0;
+    while (id[k] && k < (int)sizeof(e->id) - 1) { e->id[k] = id[k]; k++; }
+    e->id[k] = 0;
+    e->st = *st;
+    e->w_ref = W_REF;
+    e->is_block = (u8)is_block_tag(n->tag);
+    e->row = st->row;
+    e->list_kind = 0;
+    e->list_i = 0;
+    e->block_id = 0;
+    e->var_mark = dom_var_mark[idx];
+    e->child_count = 0;
+    e->attr_off = (int)n->attr_off;
+    e->attr_len = (int)n->attr_len;
+}
+
+static void dom_pop_ctx(void)
+{
+    if (sp > 0) {
+        TagEnt *e = &stack[sp - 1];
+        if (css_var_count > (int)e->var_mark)
+            css_var_count = e->var_mark;
+        else if (css_var_count < 0)
+            css_var_count = 0;
+        sp--;
+    }
+}
+
+static int dom_display(const Style *st, const char *tag)
+{
+    if (st->hidden || st->display == 1 || dom_skip_tag(tag))
+        return 1;
+    if (st->display)
+        return st->display;
+    if (st->iblock)
+        return 4;
+    if (is_block_tag(tag))
+        return 2;
+    if (str_eq(tag, "button") || str_eq(tag, "input") ||
+        str_eq(tag, "textarea") || str_eq(tag, "select") ||
+        str_eq(tag, "img"))
+        return 4;
+    return 3;
+}
+
+/* ---- text emission ------------------------------------------------------ */
+static void lay_emit_word(const Style *st, const char *s, int n)
+{
+    if (st->hide_text || n <= 0)
+        return;
+    char buf[WORD_MAX + 8];
+    int tn = 0;
+    if (pending_space && (line_runs > 0 || line_atom || line_w > 0))
+        buf[tn++] = ' ';
+    pending_space = 0;
+    if (st->transform == 1)
+        for (int i = 0; i < n && tn < WORD_MAX; i++)
+            buf[tn++] = upper_c(s[i]);
+    else if (st->transform == 2)
+        for (int i = 0; i < n && tn < WORD_MAX; i++)
+            buf[tn++] = lower_c(s[i]);
+    else {
+        int first = 1;
+        for (int i = 0; i < n && tn < WORD_MAX; i++) {
+            char c = s[i];
+            if (st->transform == 3 && first)
+                c = upper_c(c);
+            buf[tn++] = c;
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))
+                first = 0;
+        }
+    }
+    if (tn > 0)
+        place_text(st, buf, tn);
+}
+
+static void lay_emit_text(const Style *st, const char *s, int len)
+{
+    if (st->hide_text || len <= 0)
+        return;
+    if (st->pre) {
+        char buf[WORD_MAX + 2];
+        int bn = 0;
+        for (int i = 0; i < len; i++) {
+            char c = s[i];
+            if (c == '\r')
+                continue;
+            if (c == '\n') {
+                if (bn > 0) {
+                    pending_space = 0;
+                    place_text(st, buf, bn);
+                    bn = 0;
+                }
+                finish_line();
+                pending_space = 0;
+                continue;
+            }
+            if (c == '\t')
+                c = ' ';
+            if (bn >= WORD_MAX) {
+                pending_space = 0;
+                place_text(st, buf, bn);
+                bn = 0;
+            }
+            buf[bn++] = c;
+        }
+        if (bn > 0) {
+            if (line_runs > 0 && pending_space)
+                place_text(st, " ", 1);
+            pending_space = 0;
+            place_text(st, buf, bn);
+        }
+        return;
+    }
+    char word[WORD_MAX + 2];
+    int wn = 0;
+    for (int i = 0; i < len; i++) {
+        char c = s[i];
+        if (is_space(c)) {
+            if (wn > 0) {
+                lay_emit_word(st, word, wn);
+                wn = 0;
+            }
+            pending_space = 1;
+        } else {
+            if (wn >= WORD_MAX) {
+                lay_emit_word(st, word, wn);
+                wn = 0;
+            }
+            word[wn++] = c;
+        }
+    }
+    if (wn > 0)
+        lay_emit_word(st, word, wn);
+}
+
+static int dom_text_width_n(const Style *st, const char *s, int len)
+{
+    int font = eff_font(st);
+    int w = 0, word = 0, spaces = 0, have = 0;
+    for (int i = 0; i < len; i++) {
+        if (is_space(s[i])) {
+            if (word) {
+                if (have) {
+                    int sp = font == HTML_FONT_TITLE ? 6 : 4;
+                    if (spaces > 1) spaces = 1;
+                    w += spaces * sp;
+                }
+                w += measure_n(font, s + i - word, word);
+                word = 0; spaces = 0; have = 1;
+            }
+            spaces = 1;
+        } else {
+            word++;
+        }
+    }
+    if (word) {
+        if (have && spaces)
+            w += font == HTML_FONT_TITLE ? 6 : 4;
+        w += measure_n(font, s + len - word, word);
+    }
+    return w;
+}
+
+/* ---- intrinsic widths --------------------------------------------------- */
+static int dom_intrinsic_width(int idx, const Style *parent_st, const Style *st,
+                               int wref, int depth);
+
+static int dom_explicit_outer_w(const Style *st)
+{
+    if (!st->max_w && !st->w)
+        return 0;
+    int pads = (int)st->pad_l + (int)st->pad_r;
+    int w = st->max_w ? (int)st->max_w : (int)st->w;
+    if (!st->border_box)
+        w += pads;
+    int minw = st->min_w ? (st->min_w + (st->border_box ? 0 : pads)) : 0;
+    if (minw > w)
+        w = minw;
+    return w;
+}
+
+static int dom_intrinsic_children(int idx, const Style *st, int wref, int depth)
+{
+    int maxw = 0;
+    int row = (dom_display(st, dom_nodes[idx].tag) == 5 ||
+               dom_display(st, dom_nodes[idx].tag) == 6 ||
+               dom_display(st, dom_nodes[idx].tag) == 7);
+    int sum = 0;
+    int count = 0;
+    for (int c = dom_nodes[idx].first_child; c; c = dom_nodes[c].next_sibling) {
+        DomNode *cn = &dom_nodes[c];
+        int cw = 0;
+        if (cn->type == DOM_TEXT) {
+            const char *t = dom_text + cn->text_off;
+            int tl = (int)cn->text_len;
+            cw = dom_text_width_n(st, t, tl);
+        } else if (cn->type == DOM_ELEM) {
+            int vm = css_var_count;
+            Style cst;
+            dom_prep_style(c, st, wref, &cst);
+            if (dom_display(&cst, cn->tag) != 1) {
+                dom_push_ctx(c, &cst);
+                cw = dom_intrinsic_width(c, st, &cst, wref, depth + 1);
+                dom_pop_ctx();
+            }
+            css_var_count = vm;
+        }
+        if (cw <= 0)
+            continue;
+        if (row) {
+            sum += cw;
+            count++;
+        } else if (cw > maxw) {
+            maxw = cw;
+        }
+    }
+    if (row) {
+        int gap = (int)st->gap_col;
+        if (count > 1)
+            sum += gap * (count - 1);
+        return sum;
+    }
+    return maxw;
+}
+
+static int dom_img_width_dims(int idx, int *out_w, int *out_h)
+{
+    DomNode *n = &dom_nodes[idx];
+    const char *at = dom_attr + n->attr_off;
+    int an = (int)n->attr_len;
+    char src[HTML_URL_MAX], wa[16], ha[16];
+    src[0] = wa[0] = ha[0] = 0;
+    attr_get(at, an, "src", src, sizeof(src));
+    attr_get(at, an, "width", wa, sizeof(wa));
+    attr_get(at, an, "height", ha, sizeof(ha));
+    int ww = 0, wh = 0;
+    for (int i = 0; wa[i]; i++)
+        if (wa[i] >= '0' && wa[i] <= '9') ww = ww * 10 + (wa[i] - '0');
+    for (int i = 0; ha[i]; i++)
+        if (ha[i] >= '0' && ha[i] <= '9') wh = wh * 10 + (ha[i] - '0');
+    int iw = ww, ih = wh;
+    if ((!iw || !ih) && src[0]) {
+        char dec[HTML_URL_MAX], full[HTML_URL_MAX];
+        attr_decode(src, (int)strlen(src), dec, sizeof(dec));
+        if (!(dec[0] == 'd' && dec[1] == 'a' && dec[2] == 't' &&
+              dec[3] == 'a' && dec[4] == ':')) {
+            res_join(g_base, dec, full, sizeof(full));
+            int ix = res_image_index(full);
+            const Img *im = res_image_get(ix);
+            if (im && im->w > 0 && im->h > 0) {
+                if (!iw)
+                    iw = im->w;
+                if (!ih)
+                    ih = wh && ww ? wh : im->h;
+                if (iw == im->w && !ih)
+                    ih = im->h;
+            }
+        }
+    }
+    if (!iw)
+        iw = 16;
+    if (!ih)
+        ih = 16;
+    if (out_w) *out_w = iw;
+    if (out_h) *out_h = ih;
+    return iw > 0 && ih > 0;
+}
+
+static int dom_intrinsic_width(int idx, const Style *parent_st, const Style *st,
+                               int wref, int depth)
+{
+    (void)parent_st;
+    if (depth > 24)
+        return 0;
+    int exp = dom_explicit_outer_w(st);
+    if (exp)
+        return exp;
+    DomNode *n = &dom_nodes[idx];
+    if (str_eq(n->tag, "input") || str_eq(n->tag, "textarea")) {
+        int pads = st->pad_l + st->pad_r;
+        int w = str_eq(n->tag, "textarea") ? 200 : 180;
+        return w + pads;
+    }
+    if (str_eq(n->tag, "img")) {
+        int w, h;
+        dom_img_width_dims(idx, &w, &h);
+        return w + st->pad_l + st->pad_r;
+    }
+    int pads = (int)st->pad_l + (int)st->pad_r;
+    int cw = dom_intrinsic_children(idx, st, wref, depth);
+    if (cw <= 0)
+        cw = 0;
+    cw += pads;
+    if (st->min_w && cw < (int)st->min_w + (st->border_box ? 0 : pads))
+        cw = (int)st->min_w + (st->border_box ? 0 : pads);
+    return cw;
+}
+
+/* ---- box layout --------------------------------------------------------- */
+typedef struct { int w, h; } LayoutRes;
+typedef struct {
+    int cur_y, pending_gap, pending_space;
+    int line_first, line_runs, line_w, line_h, line_ascent;
+    int line_y, line_avail, line_x0, line_align, line_block;
+    int line_open, line_atom;
+    int flow_set, flow_x0, flow_w, flow_block;
+    int W_REF, cur_block;
+} LayState;
+
+static void lay_save(LayState *s)
+{
+    s->cur_y = cur_y; s->pending_gap = pending_gap;
+    s->pending_space = pending_space;
+    s->line_first = line_first; s->line_runs = line_runs;
+    s->line_w = line_w; s->line_h = line_h; s->line_ascent = line_ascent;
+    s->line_y = line_y; s->line_avail = line_avail; s->line_x0 = line_x0;
+    s->line_align = line_align; s->line_block = line_block;
+    s->line_open = line_open; s->line_atom = line_atom;
+    s->flow_set = flow_set; s->flow_x0 = flow_x0;
+    s->flow_w = flow_w; s->flow_block = flow_block;
+    s->W_REF = W_REF; s->cur_block = cur_block;
+}
+
+static void lay_restore(const LayState *s)
+{
+    cur_y = s->cur_y; pending_gap = s->pending_gap;
+    pending_space = s->pending_space;
+    line_first = s->line_first; line_runs = s->line_runs;
+    line_w = s->line_w; line_h = s->line_h; line_ascent = s->line_ascent;
+    line_y = s->line_y; line_avail = s->line_avail; line_x0 = s->line_x0;
+    line_align = s->line_align; line_block = s->line_block;
+    line_open = s->line_open; line_atom = s->line_atom;
+    flow_set = s->flow_set; flow_x0 = s->flow_x0;
+    flow_w = s->flow_w; flow_block = s->flow_block;
+    W_REF = s->W_REF; cur_block = s->cur_block;
+}
+
+static int dom_explicit_width(const Style *st)
+{
+    if (!st->w)
+        return 0;
+    int pads = (int)st->pad_l + (int)st->pad_r;
+    return (int)st->w + (st->border_box ? 0 : pads);
+}
+
+static int dom_explicit_height(const Style *st)
+{
+    if (!st->h)
+        return 0;
+    int pads = (int)st->pad_t + (int)st->pad_b;
+    return (int)st->h + (st->border_box ? 0 : pads);
+}
+
+static int dom_clamp_w(const Style *st, int w)
+{
+    int pads = (int)st->pad_l + (int)st->pad_r;
+    int extra = st->border_box ? 0 : pads;
+    if (st->max_w) {
+        int m = (int)st->max_w + extra;
+        if (m > 0 && w > m)
+            w = m;
+    }
+    if (st->min_w) {
+        int m = (int)st->min_w + extra;
+        if (w < m)
+            w = m;
+    }
+    return w;
+}
+
+static int dom_clamp_h(const Style *st, int h)
+{
+    int pads = (int)st->pad_t + (int)st->pad_b;
+    int extra = st->border_box ? 0 : pads;
+    if (st->max_h) {
+        int m = (int)st->max_h + extra;
+        if (m > 0 && h > m)
+            h = m;
+    }
+    if (st->min_h) {
+        int m = (int)st->min_h + extra;
+        if (h < m)
+            h = m;
+    }
+    return h;
+}
+typedef struct { int content_x, content_w, block_id, cursor_y; } FlowCtx;
+
+enum { F_BLOCK_FILL = 1, F_FLEX_ITEM = 2 };
+
+static void lay_box_style(int idx, const Style *st, int border_x, int border_y,
+                          int avail_w, int forced_w, int forced_h, int flags,
+                          LayoutRes *res);
+static void lay_emit_li_marker(int idx, const Style *st);
+static void lay_flow_children(int idx, const Style *st, FlowCtx *ctx);
+static int lay_flex_content(int idx, const Style *st, int cx, int cy, int cw,
+                            int bid, int *out_h);
+static int lay_grid_content(int idx, const Style *st, int cx, int cy, int cw,
+                            int bid, int *out_h);
+
+static void dom_block_metrics(const Style *st, int avail_w, int *off, int *w_out)
+{
+    int ind = (int)st->indent;
+    int avail = avail_w - ind - (int)st->margin_l - (int)st->margin_r;
+    if (avail < 1)
+        avail = 1;
+    int w = avail;
+    int pads = (int)st->pad_l + (int)st->pad_r;
+    int extra = st->border_box ? 0 : pads;
+    int lim = st->max_w ? (int)st->max_w + extra : 0;
+    if (lim && lim < w)
+        w = lim;
+    if (st->w) {
+        int ww = (int)st->w + extra;
+        if (ww < w)
+            w = ww;
+    }
+    int minw = st->min_w ? (int)st->min_w + extra : 0;
+    if (minw && w < minw) {
+        w = minw;
+        if (w > avail)
+            w = avail;
+    }
+    if (w < 1)
+        w = 1;
+    int o = ind + (int)st->margin_l;
+    if (st->center) {
+        int space = avail - w;
+        if (space > 0)
+            o += space / 2;
+    }
+    *off = o;
+    *w_out = w;
+}
+
+static int dom_add_block(const Style *st, int x, int y, int w, int h,
+                         u32 bg, u32 border, int has_bg, int has_border,
+                         int bsides, int radius, int pad_l, int pad_r, int bg_img)
+{
+    if (lay_dry || html_page.block_count >= HTML_BLOCKS_MAX)
+        return 0;
+    HtmlBlock *b = &html_page.blocks[html_page.block_count++];
+    b->x = (u16)(x < 0 ? 0 : x > 65535 ? 65535 : x);
+    b->y = y;
+    b->w = (u16)(w < 0 ? 0 : w > 65535 ? 65535 : w);
+    b->h = h;
+    b->bg = bg;
+    b->border = border;
+    b->pad_l = (u16)pad_l;
+    b->pad_r = (u16)pad_r;
+    b->has_bg = (u8)has_bg;
+    b->has_border = (u8)has_border;
+    b->bsides = (u8)bsides;
+    b->radius = (u16)radius;
+    b->bg_img = (u8)bg_img;
+    return html_page.block_count;
+}
+
+static int dom_has_box(const Style *st)
+{
+    return st->has_bg || st->has_border || st->pad_l || st->pad_r ||
+           st->pad_t || st->pad_b || st->w || st->h || st->bg_img ||
+           st->radius;
+}
+
+static int dom_form_action(int idx, char *out, int max)
+{
+    for (int p = dom_nodes[idx].parent; p > 0; p = dom_nodes[p].parent) {
+        if (!str_eq(dom_nodes[p].tag, "form"))
+            continue;
+        char v[HTML_URL_MAX];
+        v[0] = 0;
+        const char *at = dom_attr + dom_nodes[p].attr_off;
+        if (!attr_get(at, (int)dom_nodes[p].attr_len, "action", v, sizeof(v)))
+            return 0;
+        attr_decode(v, (int)strlen(v), out, max);
+        return out[0] != 0;
+    }
+    return 0;
+}
+
+static void lay_input(int idx, const Style *st, int border_x, int border_y,
+                      int avail_w, int forced_w, int forced_h,
+                      LayoutRes *res)
+{
+    DomNode *n = &dom_nodes[idx];
+    const char *at = dom_attr + n->attr_off;
+    int an = (int)n->attr_len;
+    char type[24];
+    type[0] = 0;
+    attr_get(at, an, "type", type, sizeof(type));
+    int tl = (int)strlen(type);
+    if (ci_has(type, tl, "hidden")) {
+        res->w = res->h = 0;
+        return;
+    }
+    int is_text = !type[0] || ci_eqn(type, tl, "text") ||
+                  ci_eqn(type, tl, "search") || ci_eqn(type, tl, "email") ||
+                  ci_eqn(type, tl, "url") || ci_eqn(type, tl, "tel") ||
+                  ci_eqn(type, tl, "number") || ci_eqn(type, tl, "password");
+    int is_textarea = str_eq(n->tag, "textarea");
+    if (is_textarea)
+        is_text = 1;
+    int is_button = ci_has(type, tl, "submit") || ci_has(type, tl, "button") ||
+                    ci_has(type, tl, "reset") || ci_has(type, tl, "image");
+    int pads = (int)st->pad_l + (int)st->pad_r;
+    int w = 0;
+    if (forced_w > 0)
+        w = forced_w;
+    else {
+        int exp = dom_explicit_outer_w(st);
+        if (exp)
+            w = exp;
+        else if (is_button) {
+            char val[96];
+            val[0] = 0;
+            attr_get(at, an, "value", val, sizeof(val));
+            if (!val[0]) {
+                const char *dv = str_eq(type, "reset") ? "Reset" : "Submit";
+                int di = 0;
+                while (dv[di] && di < (int)sizeof(val) - 1) {
+                    val[di] = dv[di];
+                    di++;
+                }
+                val[di] = 0;
+            }
+            w = dom_text_width_n(st, val, (int)strlen(val)) + 16 + pads;
+        } else {
+            w = 180 + pads;
+        }
+        if (w > avail_w)
+            w = avail_w;
+        if (w < 16)
+            w = 16;
+    }
+    int h = 0;
+    if (forced_h > 0)
+        h = forced_h;
+    else if (st->h) {
+        h = st->border_box ? (int)st->h : (int)st->h + st->pad_t + st->pad_b;
+    } else if (is_textarea) {
+        char rows[12];
+        rows[0] = 0;
+        attr_get(at, an, "rows", rows, sizeof(rows));
+        int r = 0;
+        for (int i = 0; rows[i]; i++)
+            if (rows[i] >= '0' && rows[i] <= '9') r = r * 10 + (rows[i] - '0');
+        if (r <= 0)
+            r = 3;
+        h = r * 18 + 5;
+    } else {
+        h = is_button ? 24 : 22;
+    }
+    if (h < 16)
+        h = 16;
+    if (h > forced_h && forced_h > 0)
+        h = forced_h;
+
+    Style f = *st;
+    if (!f.has_bg) {
+        f.bg = is_button ? 0xFFF1F4F8u : 0xFFFFFFFFu;
+        f.has_bg = 1;
+    }
+    if (!f.has_border) {
+        f.has_border = 1;
+        f.bsides = 15;
+        f.border = 0xFFC8D2E4u;
+    }
+    int bid = dom_add_block(&f, border_x, border_y, w, h, f.bg, f.border,
+                            f.has_bg, f.has_border, f.bsides, f.radius,
+                            st->pad_l, st->pad_r, 0);
+    (void)bid;
+    if (is_text) {
+        field_register(st, at, an, border_x, border_y, w, h);
+        if (!lay_dry && html_page.field_count > 0) {
+            HtmlField *fl = &html_page.fields[html_page.field_count - 1];
+            char act[HTML_URL_MAX];
+            act[0] = 0;
+            if (dom_form_action(idx, act, sizeof(act))) {
+                int k = 0;
+                while (act[k] && k < HTML_URL_MAX - 1) {
+                    fl->action[k] = act[k];
+                    k++;
+                }
+                fl->action[k] = 0;
+            }
+        }
+    } else if (is_button && !lay_dry) {
+        char val[96];
+        val[0] = 0;
+        attr_get(at, an, "value", val, sizeof(val));
+        if (!val[0]) {
+            const char *dv = ci_has(type, tl, "reset") ? "Reset" : "Submit";
+            int di = 0;
+            while (dv[di] && di < (int)sizeof(val) - 1) {
+                val[di] = dv[di];
+                di++;
+            }
+            val[di] = 0;
+        }
+        Style ts = *st;
+        if (!st->color || st->color == DEFAULT_INK)
+            ts.color = DEFAULT_INK;
+        ts.align = HTML_ALIGN_CENTER;
+        ts.hide_text = 0;
+        int prev_flow = flow_set;
+        int py = cur_y, pg = pending_gap, ps = pending_space;
+        int lr = line_runs, lw = line_w;
+        int plo = line_open, pla = line_atom;
+        flow_set = 1;
+        flow_x0 = border_x + st->pad_l;
+        flow_w = w - pads;
+        flow_block = 0;
+        cur_y = border_y;
+        pending_gap = 0;
+        pending_space = 0;
+        line_open = 0;
+        line_atom = 0;
+        line_runs = 0;
+        line_w = 0;
+        lay_emit_text(&ts, val, (int)strlen(val));
+        finish_line();
+        cur_y = py; pending_gap = pg; pending_space = ps;
+        line_runs = lr; line_w = lw; flow_set = prev_flow;
+        line_open = plo; line_atom = pla;
+    }
+    res->w = w;
+    res->h = h;
+}
+
+static void lay_draw_rule(int idx, const Style *st, int x, int y, int w,
+                          int *out_h)
+{
+    int xx = x + (int)st->margin_l;
+    int ww = w - (int)st->margin_l - (int)st->margin_r;
+    if (ww < 1) ww = 1;
+    if (!lay_dry && html_page.line_count < HTML_LINES_MAX) {
+        HtmlLine *l = &html_page.lines[html_page.line_count++];
+        int off = 0;
+        if (st->center) off = (ww - (st->indent ? ww : w)) / 2;
+        l->first = 0;
+        l->count = 0;
+        l->x = (u16)(xx + off);
+        l->y = y;
+        l->w = (u16)ww;
+        l->h = 10;
+        l->ascent = 0;
+        l->block = 0;
+        l->align = 0;
+        l->rule = 1;
+    }
+    *out_h = 10 + st->margin_top + st->margin_bottom;
+}
+
+/* Lay out an element box.  The node's context is already on the ancestor
+   stack and its computed style is active in css_vars. */
+static void lay_box_style(int idx, const Style *st, int border_x, int border_y,
+                          int avail_w, int forced_w, int forced_h, int flags,
+                          LayoutRes *res)
+{
+    DomNode *n = &dom_nodes[idx];
+    res->w = res->h = 0;
+    int disp = dom_display(st, n->tag);
+    if (disp == 1)
+        return;
+
+    if (str_eq(n->tag, "img")) {
+        int iw, ih;
+        dom_img_width_dims(idx, &iw, &ih);
+        int exp = dom_explicit_outer_w(st);
+        int w = forced_w > 0 ? forced_w : (exp ? exp : iw);
+        if (w > avail_w && !forced_w)
+            w = avail_w > 0 ? avail_w : w;
+        int h;
+        if (forced_h > 0)
+            h = forced_h;
+        else if (st->h)
+            h = st->border_box ? (int)st->h : (int)st->h + st->pad_t + st->pad_b;
+        else {
+            h = iw > 0 ? ih * w / iw : ih;
+            if (h < 1) h = 1;
+        }
+        int x = border_x;
+        if (!forced_w && st->align == HTML_ALIGN_CENTER)
+            x += (avail_w - w) / 2;
+        const char *at = dom_attr + n->attr_off;
+        char src[HTML_URL_MAX], alt[96];
+        src[0] = alt[0] = 0;
+        attr_get(at, (int)n->attr_len, "src", src, sizeof(src));
+        attr_get(at, (int)n->attr_len, "alt", alt, sizeof(alt));
+        const Img *im = 0;
+        int ix = -1;
+        if (src[0]) {
+            char dec[HTML_URL_MAX], full[HTML_URL_MAX];
+            attr_decode(src, (int)strlen(src), dec, sizeof(dec));
+            if (!(dec[0] == 'd' && dec[1] == 'a' && dec[2] == 't' &&
+                  dec[3] == 'a' && dec[4] == ':')) {
+                res_join(g_base, dec, full, sizeof(full));
+                ix = res_image_index(full);
+                im = res_image_get(ix);
+            }
+        }
+        if (im && im->w > 0 && im->h > 0) {
+            if (!lay_dry && html_page.image_count < HTML_IMAGES_MAX) {
+                HtmlImage *hi = &html_page.images[html_page.image_count++];
+                hi->x = x;
+                hi->y = border_y;
+                hi->w = (u16)(w > 65535 ? 65535 : w);
+                hi->h = (u16)(h > 65535 ? 65535 : h);
+                hi->img = (u16)ix;
+            }
+        } else if (alt[0] && !lay_dry) {
+            Style ts = *st;
+            ts.align = HTML_ALIGN_LEFT;
+            int pf = flow_set;
+            flow_set = 1;
+            flow_x0 = x;
+            flow_w = w;
+            flow_block = 0;
+            cur_y = border_y;
+            pending_gap = 0;
+            pending_space = 0;
+            line_runs = 0;
+            line_w = 0;
+            lay_emit_text(&ts, alt, (int)strlen(alt));
+            finish_line();
+            flow_set = pf;
+        }
+        res->w = w;
+        res->h = h;
+        dom_bx[idx] = x; dom_by[idx] = border_y;
+        dom_bw[idx] = w; dom_bh[idx] = h;
+        return;
+    }
+    if (str_eq(n->tag, "input") || str_eq(n->tag, "textarea")) {
+        lay_input(idx, st, border_x, border_y, avail_w, forced_w, forced_h, res);
+        dom_bx[idx] = border_x; dom_by[idx] = border_y;
+        dom_bw[idx] = res->w; dom_bh[idx] = res->h;
+        return;
+    }
+
+    int border_w = forced_w;
+    if (border_w <= 0) {
+        int exp = dom_explicit_outer_w(st);
+        if (exp && (flags & F_FLEX_ITEM)) {
+            border_w = exp;
+            if (border_w > avail_w && avail_w > 0)
+                border_w = avail_w;
+        } else if (disp == 4 || disp == 6 || disp == 8) {
+            border_w = dom_intrinsic_width(idx, st, st, avail_w, 0);
+            if (exp && exp < border_w)
+                border_w = exp;
+            if (border_w > avail_w && avail_w > 0)
+                border_w = avail_w;
+        } else {
+            int off = 0;
+            dom_block_metrics(st, avail_w, &off, &border_w);
+            (void)off;
+        }
+        if (border_w < 1)
+            border_w = 1;
+    }
+    int content_x = border_x + (int)st->pad_l;
+    int content_y = border_y + (int)st->pad_t;
+    int content_w = border_w - (int)st->pad_l - (int)st->pad_r;
+    if (content_w < 1)
+        content_w = 1;
+    int bid = 0;
+    if (dom_has_box(st)) {
+        int bg_img = st->h ? st->bg_img : 0;
+        bid = dom_add_block(st, border_x, border_y, border_w, 0, st->bg,
+                            st->border, st->has_bg, st->has_border,
+                            st->bsides, st->radius, st->pad_l, st->pad_r,
+                            bg_img);
+    }
+
+    int content_h = 0;
+    if (disp == 7) {
+        lay_grid_content(idx, st, content_x, content_y, content_w, bid,
+                         &content_h);
+    } else if (disp == 5 || disp == 6) {
+        lay_flex_content(idx, st, content_x, content_y, content_w, bid,
+                         &content_h);
+    } else {
+        FlowCtx ctx;
+        ctx.content_x = content_x;
+        ctx.content_w = content_w;
+        ctx.block_id = bid;
+        ctx.cursor_y = content_y;
+        flow_set = 1;
+        flow_x0 = content_x;
+        flow_w = content_w;
+        flow_block = bid;
+        cur_y = content_y;
+        pending_gap = 0;
+        pending_space = 0;
+        line_open = 0;
+        line_atom = 0;
+        line_runs = 0;
+        line_w = 0;
+        if (str_eq(n->tag, "li"))
+            lay_emit_li_marker(idx, st);
+        lay_flow_children(idx, st, &ctx);
+        if (line_open)
+            finish_line();
+        if (cur_y > ctx.cursor_y)
+            ctx.cursor_y = cur_y;
+        content_h = ctx.cursor_y - content_y;
+        if (content_h < 0)
+            content_h = 0;
+    }
+
+    int vpad = st->border_box ? 0 : (int)st->pad_t + (int)st->pad_b;
+    int h = content_h + (int)st->pad_t + (int)st->pad_b;
+    int fixed_h = 0;
+    if (st->h)
+        fixed_h = st->border_box ? (int)st->h : (int)st->h + (int)st->pad_t + (int)st->pad_b;
+    if (fixed_h > h)
+        h = fixed_h;
+    if (forced_h > h)
+        h = forced_h;
+    if (st->max_h) {
+        int mh = st->border_box ? (int)st->max_h : (int)st->max_h + vpad;
+        if (mh > 0 && h > mh)
+            h = mh;
+    }
+    if (st->min_h) {
+        int mh = st->border_box ? (int)st->min_h : (int)st->min_h + vpad;
+        if (h < mh)
+            h = mh;
+    }
+    if (h < 0)
+        h = 0;
+    if (bid > 0 && !lay_dry && html_page.blocks[bid - 1].y + html_page.blocks[bid - 1].h < border_y + h)
+        html_page.blocks[bid - 1].h = border_y + h - html_page.blocks[bid - 1].y;
+    res->w = border_w;
+    res->h = h;
+    dom_bx[idx] = border_x; dom_by[idx] = border_y;
+    dom_bw[idx] = border_w; dom_bh[idx] = h;
+}
+
+static void lay_flow_flush(FlowCtx *ctx, int content_x, int content_w, int bid)
+{
+    if (line_open)
+        finish_line();
+    int y = cur_y > ctx->cursor_y ? cur_y : ctx->cursor_y;
+    ctx->cursor_y = y;
+    cur_y = y;
+    pending_gap = 0;
+    pending_space = 0;
+    line_runs = 0;
+    line_w = 0;
+    flow_set = 1;
+    flow_x0 = content_x;
+    flow_w = content_w;
+    flow_block = bid;
+}
+
+static void lay_emit_li_marker(int idx, const Style *st)
+{
+    int parent = dom_nodes[idx].parent;
+    if (parent <= 0)
+        return;
+    const char *ptag = dom_nodes[parent].tag;
+    int ordered = str_eq(ptag, "ol");
+    int unordered = str_eq(ptag, "ul");
+    if (!ordered && !unordered)
+        return;
+    int ordinal = 0;
+    for (int c = dom_nodes[parent].first_child; c; c = dom_nodes[c].next_sibling) {
+        if (dom_nodes[c].type != DOM_ELEM || !str_eq(dom_nodes[c].tag, "li"))
+            continue;
+        ordinal++;
+        if (c == idx)
+            break;
+    }
+    if (ordered) {
+        char m[24];
+        int n = 0;
+        if (ordinal >= 100) m[n++] = (char)('0' + ordinal / 100);
+        if (ordinal >= 10) m[n++] = (char)('0' + (ordinal / 10) % 10);
+        m[n++] = (char)('0' + ordinal % 10);
+        m[n++] = '.';
+        m[n++] = ' ';
+        m[n] = 0;
+        lay_emit_text(st, m, n);
+    } else {
+        lay_emit_text(st, "* ", 2);
+    }
+}
+
+static void lay_emit_li_marker(int idx, const Style *st);
+
+/* Place an inline-block / inline-flex / replaced element on the current
+   line, measuring it first so the line reserves the right height. */
+static void lay_atomic(int c, const Style *parent_st, const Style *cst,
+                       FlowCtx *ctx)
+{
+    int vm = css_var_count;
+    dom_push_ctx(c, cst);
+    int avail = ctx->content_w - (int)cst->margin_l - (int)cst->margin_r;
+    if (avail < 1)
+        avail = 1;
+    int w = dom_explicit_width(cst);
+    if (!w) {
+        w = dom_intrinsic_width(c, parent_st, cst, avail, 0);
+        if (w < 1)
+            w = 1;
+    }
+    w = dom_clamp_w(cst, w);
+    if (w > avail)
+        w = avail;
+    if (w > ctx->content_w)
+        w = ctx->content_w;
+    if (w < 1)
+        w = 1;
+
+    LayState sv;
+    lay_save(&sv);
+    int old_dry = lay_dry;
+    lay_dry = 1;
+    LayoutRes mr;
+    lay_box_style(c, cst, 0, 0, ctx->content_w, w, 0, F_FLEX_ITEM, &mr);
+    lay_dry = old_dry;
+    lay_restore(&sv);
+
+    if (!line_open)
+        begin_line(cst);
+    int space = 0;
+    if (pending_space && line_w > 0)
+        space = eff_font(parent_st) == HTML_FONT_TITLE ? 6 : 4;
+    if (line_open && line_w > 0 && line_avail > 0 &&
+        line_w + space + w > line_avail) {
+        finish_line();
+        begin_line(cst);
+        space = 0;
+    }
+    pending_space = 0;
+    int bx = line_x0 + line_w + space;
+    int by = line_y;
+    if (mr.h < line_h)
+        by = line_y + (line_h - mr.h) / 2;
+    line_w += space + w;
+    if (mr.h > line_h)
+        line_h = mr.h;
+    line_atom = 1;
+    line_open = 1;
+
+    lay_save(&sv);
+    LayoutRes lr;
+    lay_box_style(c, cst, bx, by, ctx->content_w, w, 0, F_FLEX_ITEM, &lr);
+    lay_restore(&sv);
+    css_var_count = vm;
+    dom_pop_ctx();
+}
+
+static void lay_flow_children(int idx, const Style *st, FlowCtx *ctx)
+{
+    for (int c = dom_nodes[idx].first_child; c; c = dom_nodes[c].next_sibling) {
+        DomNode *cn = &dom_nodes[c];
+        if (cn->type == DOM_TEXT) {
+            if (!line_open)
+                cur_y = ctx->cursor_y;
+            lay_emit_text(st, dom_text + cn->text_off, (int)cn->text_len);
+            continue;
+        }
+        if (cn->type != DOM_ELEM)
+            continue;
+        const char *tag = cn->tag;
+
+        if (str_eq(tag, "br")) {
+            if (line_open)
+                finish_line();
+            int y = cur_y > ctx->cursor_y ? cur_y : ctx->cursor_y;
+            if (y <= ctx->cursor_y)
+                y += html_font_height(eff_font(st));
+            ctx->cursor_y = y;
+            cur_y = y;
+            pending_gap = 0;
+            pending_space = 0;
+            line_open = 0;
+            line_atom = 0;
+            line_runs = 0;
+            line_w = 0;
+            flow_set = 1;
+            flow_x0 = ctx->content_x;
+            flow_w = ctx->content_w;
+            flow_block = ctx->block_id;
+            continue;
+        }
+
+        int vm = css_var_count;
+        Style cst;
+        W_REF = ctx->content_w > 0 ? ctx->content_w : 1;
+        dom_prep_style(c, st, ctx->content_w, &cst);
+        int disp = dom_display(&cst, tag);
+        if (disp == 1) {
+            css_var_count = vm;
+            continue;
+        }
+
+        if (str_eq(tag, "hr")) {
+            lay_flow_flush(ctx, ctx->content_x, ctx->content_w, ctx->block_id);
+            int y = ctx->cursor_y + cst.margin_top;
+            int xx = ctx->content_x + (int)cst.indent + cst.margin_l;
+            int ww = ctx->content_w - (int)cst.indent - cst.margin_l - cst.margin_r;
+            if (ww < 1) ww = 1;
+            if (!lay_dry && html_page.line_count < HTML_LINES_MAX) {
+                HtmlLine *l = &html_page.lines[html_page.line_count++];
+                l->first = 0;
+                l->count = 0;
+                l->x = (u16)(xx < 0 ? 0 : xx);
+                l->w = (u16)(ww > 65535 ? 65535 : ww);
+                l->y = y;
+                l->h = 10;
+                l->ascent = 0;
+                l->block = 0;
+                l->align = 0;
+                l->rule = 1;
+            }
+            ctx->cursor_y = y + 10 + cst.margin_bottom;
+            cur_y = ctx->cursor_y;
+            pending_gap = 0;
+            pending_space = 0;
+            line_open = 0;
+            line_atom = 0;
+            line_runs = 0;
+            line_w = 0;
+            flow_set = 1;
+            flow_x0 = ctx->content_x;
+            flow_w = ctx->content_w;
+            flow_block = ctx->block_id;
+            css_var_count = vm;
+            continue;
+        }
+
+        if (disp == 3) {
+            if (!line_open)
+                cur_y = ctx->cursor_y;
+            dom_push_ctx(c, &cst);
+            lay_flow_children(c, &cst, ctx);
+            dom_pop_ctx();
+            css_var_count = vm;
+            continue;
+        }
+
+        if (disp == 4 || disp == 6 || disp == 8) {
+            lay_atomic(c, st, &cst, ctx);
+            css_var_count = vm;
+            continue;
+        }
+
+        /* Block, flex or grid container. */
+        lay_flow_flush(ctx, ctx->content_x, ctx->content_w, ctx->block_id);
+        int y = ctx->cursor_y + (int)cst.margin_top;
+        int off = 0, bw = 1;
+        dom_block_metrics(&cst, ctx->content_w, &off, &bw);
+        int x = ctx->content_x + off;
+        dom_push_ctx(c, &cst);
+        LayoutRes lr;
+        lay_box_style(c, &cst, x, y, ctx->content_w, bw, 0, F_BLOCK_FILL, &lr);
+        dom_pop_ctx();
+        css_var_count = vm;
+        ctx->cursor_y = y + lr.h + (int)cst.margin_bottom;
+        cur_y = ctx->cursor_y;
+        pending_gap = 0;
+        pending_space = 0;
+        line_open = 0;
+        line_atom = 0;
+        line_runs = 0;
+        line_w = 0;
+        flow_set = 1;
+        flow_x0 = ctx->content_x;
+        flow_w = ctx->content_w;
+        flow_block = ctx->block_id;
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/*  Flex layout                                                               */
+/* ------------------------------------------------------------------------- */
+#define FLEX_LEVELS     16
+#define FLEX_MAX_ITEMS  64
+#define FLEX_LINE_MAX   64
+
+typedef struct {
+    int node;
+    int ml, mr, mt, mb;
+    Style st;
+    int main_size;
+    int cross_size;
+    int outer_main;
+    int forced_w, forced_h;
+    int x, y;
+    u8  is_text;
+    u8  align;      /* 0 stretch, 1 start, 2 center, 3 end */
+    u8  placed;
+} FlexItem;
+
+typedef struct { int start, count, cross, used; } FlexLine;
+
+static FlexItem flex_pool[FLEX_LEVELS][FLEX_MAX_ITEMS];
+static FlexLine flex_lines[FLEX_LEVELS][FLEX_LINE_MAX];
+static int flex_level;
+
+static int dom_text_has_content(int node)
+{
+    DomNode *n = &dom_nodes[node];
+    const char *t = dom_text + n->text_off;
+    for (int i = 0; i < (int)n->text_len; i++)
+        if (!is_space(t[i]))
+            return 1;
+    return 0;
+}
+
+static int flex_item_intrinsic_w(FlexItem *it, const Style *parent_st, int cw)
+{
+    if (it->is_text) {
+        DomNode *tn = &dom_nodes[it->node];
+        return dom_text_width_n(&it->st, dom_text + tn->text_off,
+                                (int)tn->text_len);
+    }
+    int vm = css_var_count;
+    Style cst;
+    dom_prep_style(it->node, parent_st, cw, &cst);
+    dom_push_ctx(it->node, &cst);
+    int w = dom_intrinsic_width(it->node, parent_st, &cst, cw, 0);
+    dom_pop_ctx();
+    css_var_count = vm;
+    return w;
+}
+
+static void flex_item_measure(FlexItem *it, const Style *parent_st, int cw,
+                              int forced_w, int *out_h)
+{
+    LayState sv;
+    lay_save(&sv);
+    int old_dry = lay_dry;
+    lay_dry = 1;
+    int h = 0;
+    if (it->is_text) {
+        Style ts = it->st;
+        DomNode *tn = &dom_nodes[it->node];
+        flow_set = 1;
+        flow_x0 = 0;
+        flow_w = forced_w > 0 ? forced_w : it->main_size;
+        if (flow_w < 1) flow_w = 1;
+        flow_block = 0;
+        cur_y = 0;
+        pending_gap = 0;
+        pending_space = 0;
+        line_open = 0;
+        line_runs = 0;
+        line_w = 0;
+        line_atom = 0;
+        lay_emit_text(&ts, dom_text + tn->text_off, (int)tn->text_len);
+        if (line_open)
+            finish_line();
+        h = cur_y;
+    } else {
+        int vm = css_var_count;
+        Style cst;
+        dom_prep_style(it->node, parent_st, cw, &cst);
+        dom_push_ctx(it->node, &cst);
+        LayoutRes r;
+        lay_box_style(it->node, &cst, 0, 0, cw, forced_w, 0, F_FLEX_ITEM, &r);
+        dom_pop_ctx();
+        css_var_count = vm;
+        h = r.h;
+    }
+    lay_dry = old_dry;
+    lay_restore(&sv);
+    if (h < 0)
+        h = 0;
+    *out_h = h;
+}
+
+static void flex_layout_item(FlexItem *it, const Style *parent_st, int cw,
+                             int bid)
+{
+    LayState sv;
+    lay_save(&sv);
+    if (it->is_text) {
+        Style ts = it->st;
+        DomNode *tn = &dom_nodes[it->node];
+        flow_set = 1;
+        flow_x0 = it->x;
+        flow_w = it->forced_w > 0 ? it->forced_w : it->main_size;
+        if (flow_w < 1) flow_w = 1;
+        flow_block = bid;
+        cur_y = it->y;
+        pending_gap = 0;
+        pending_space = 0;
+        line_open = 0;
+        line_runs = 0;
+        line_w = 0;
+        line_atom = 0;
+        lay_emit_text(&ts, dom_text + tn->text_off, (int)tn->text_len);
+        if (line_open)
+            finish_line();
+    } else {
+        int vm = css_var_count;
+        Style cst;
+        dom_prep_style(it->node, parent_st, cw, &cst);
+        dom_push_ctx(it->node, &cst);
+        LayoutRes r;
+        lay_box_style(it->node, &cst, it->x, it->y, cw, it->forced_w,
+                      it->forced_h, F_FLEX_ITEM, &r);
+        dom_pop_ctx();
+        css_var_count = vm;
+    }
+    lay_restore(&sv);
+}
+
+static int lay_flex_content(int idx, const Style *st, int cx, int cy, int cw,
+                            int bid, int *out_h)
+{
+    *out_h = 0;
+    if (flex_level >= FLEX_LEVELS)
+        return 0;
+    int lvl = flex_level++;
+    FlexItem *items = flex_pool[lvl];
+    FlexLine *lines = flex_lines[lvl];
+    int n = 0;
+
+    for (int c = dom_nodes[idx].first_child; c; c = dom_nodes[c].next_sibling) {
+        DomNode *cn = &dom_nodes[c];
+        if (cn->type == DOM_TEXT) {
+            if (!dom_text_has_content(c))
+                continue;
+            if (n >= FLEX_MAX_ITEMS)
+                continue;
+            FlexItem *it = &items[n++];
+            memset(it, 0, sizeof(*it));
+            it->node = c;
+            it->is_text = 1;
+            it->st = *st;
+            it->st.margin_l = it->st.margin_r = 0;
+            it->st.margin_top = it->st.margin_bottom = 0;
+            it->st.pad_l = it->st.pad_r = it->st.pad_t = it->st.pad_b = 0;
+            it->st.w = it->st.h = 0;
+            it->st.min_w = it->st.max_w = 0;
+            it->st.min_h = it->st.max_h = 0;
+            it->st.has_bg = 0;
+            it->st.has_border = 0;
+            it->st.grow_f = 0;
+            it->st.shrink_f = 256;
+            it->st.basis_set = 0;
+            it->st.basis = 0;
+            it->st.align_self = 0;
+            it->st.order = 0;
+            it->st.display = 3;
+            it->st.hidden = 0;
+            it->st.iblock = 0;
+            it->st.bg_img = 0;
+            it->st.radius = 0;
+            continue;
+        }
+        if (cn->type != DOM_ELEM)
+            continue;
+        int vm = css_var_count;
+        Style cst;
+        dom_prep_style(c, st, cw, &cst);
+        css_var_count = vm;
+        if (dom_display(&cst, cn->tag) == 1)
+            continue;
+        if (n >= FLEX_MAX_ITEMS)
+            continue;
+        FlexItem *it = &items[n++];
+        memset(it, 0, sizeof(*it));
+        it->node = c;
+        it->is_text = 0;
+        it->st = cst;
+    }
+    if (n == 0) {
+        flex_level--;
+        return 0;
+    }
+
+    int ord[FLEX_MAX_ITEMS];
+    for (int i = 0; i < n; i++)
+        ord[i] = i;
+    for (int i = 1; i < n; i++) {
+        int v = ord[i];
+        int j = i;
+        while (j > 0 && items[ord[j - 1]].st.order > items[v].st.order) {
+            ord[j] = ord[j - 1];
+            j--;
+        }
+        ord[j] = v;
+    }
+
+    int column = (st->flex_dir == 1 || st->flex_dir == 3);
+    int reverse = (st->flex_dir == 2 || st->flex_dir == 3);
+    int gap_main = column ? st->gap_row : st->gap_col;
+    int gap_cross = column ? st->gap_col : st->gap_row;
+    int pads_h = (int)st->pad_t + (int)st->pad_b;
+    int container_h_inner = 0;
+    if (st->h)
+        container_h_inner = st->border_box ? (int)st->h - pads_h : (int)st->h;
+    else if (st->min_h)
+        container_h_inner = st->border_box ? (int)st->min_h - pads_h
+                                          : (int)st->min_h;
+    if (container_h_inner < 0)
+        container_h_inner = 0;
+
+    for (int ii = 0; ii < n; ii++) {
+        FlexItem *it = &items[ii];
+        Style *cst = &it->st;
+        it->ml = cst->margin_l;
+        it->mr = cst->margin_r;
+        it->mt = cst->margin_top;
+        it->mb = cst->margin_bottom;
+        if (cst->align_self) {
+            switch (cst->align_self) {
+            case 1: it->align = 1; break;
+            case 2: it->align = 2; break;
+            case 3: it->align = 3; break;
+            default: it->align = 0; break;
+            }
+        } else {
+            switch (st->align_items) {
+            case 1: it->align = 1; break;
+            case 2: it->align = 2; break;
+            case 3: it->align = 3; break;
+            default: it->align = 0; break;
+            }
+        }
+        int pads_w = (int)cst->pad_l + (int)cst->pad_r;
+        if (column) {
+            int avail_cross = cw - it->ml - it->mr;
+            if (avail_cross < 1)
+                avail_cross = 1;
+            int w = dom_explicit_width(cst);
+            if (!w) {
+                if (it->align == 0) {
+                    w = avail_cross;
+                } else {
+                    w = flex_item_intrinsic_w(it, st, cw);
+                    if (w > avail_cross)
+                        w = avail_cross;
+                }
+            }
+            w = dom_clamp_w(cst, w);
+            if (w > avail_cross)
+                w = avail_cross;
+            if (w < 1)
+                w = 1;
+            it->cross_size = w;
+            it->forced_w = w;
+            int h = 0;
+            if (cst->basis_set)
+                h = (int)cst->basis + (cst->border_box ? 0 : pads_h);
+            else if (cst->h)
+                h = dom_explicit_height(cst);
+            else
+                flex_item_measure(it, st, cw, w, &h);
+            h = dom_clamp_h(cst, h);
+            if (h < 0)
+                h = 0;
+            it->main_size = h;
+            it->outer_main = h + it->mt + it->mb;
+        } else {
+            int w = 0;
+            if (cst->basis_set)
+                w = (int)cst->basis + (cst->border_box ? 0 : pads_w);
+            else {
+                int ew = dom_explicit_width(cst);
+                if (ew)
+                    w = ew;
+                else
+                    w = flex_item_intrinsic_w(it, st, cw);
+            }
+            w = dom_clamp_w(cst, w);
+            if (w < 1)
+                w = 1;
+            it->main_size = w;
+            it->forced_w = w;
+            it->forced_h = 0;
+            it->outer_main = w + it->ml + it->mr;
+        }
+    }
+
+    int nl = 0;
+    if (!column && st->wrap) {
+        int p = 0;
+        while (p < n && nl < FLEX_LINE_MAX) {
+            int start = p;
+            int sum = 0, cnt = 0;
+            while (p < n) {
+                int outer = items[ord[p]].outer_main;
+                int add = (cnt ? gap_main : 0) + outer;
+                if (cnt > 0 && sum + add > cw)
+                    break;
+                sum += add;
+                cnt++;
+                p++;
+            }
+            lines[nl].start = start;
+            lines[nl].count = cnt;
+            lines[nl].used = sum;
+            lines[nl].cross = 0;
+            nl++;
+        }
+    } else {
+        lines[0].start = 0;
+        lines[0].count = n;
+        lines[0].used = 0;
+        lines[0].cross = 0;
+        nl = 1;
+    }
+
+    for (int l = 0; l < nl; l++) {
+        int start = lines[l].start;
+        int cnt = lines[l].count;
+        int line_avail = column ? container_h_inner : cw;
+        int used = gap_main * (cnt > 1 ? cnt - 1 : 0);
+        for (int k = 0; k < cnt; k++)
+            used += items[ord[start + k]].outer_main;
+        if (column && line_avail == 0)
+            line_avail = used;
+        int free_space = line_avail - used;
+        if (free_space > 0) {
+            long long total_grow = 0;
+            for (int k = 0; k < cnt; k++)
+                total_grow += items[ord[start + k]].st.grow_f;
+            if (total_grow > 0) {
+                int remain = free_space;
+                int last = -1;
+                for (int k = 0; k < cnt; k++) {
+                    FlexItem *it = &items[ord[start + k]];
+                    if (!it->st.grow_f)
+                        continue;
+                    int add = (int)((long long)free_space * it->st.grow_f /
+                                    total_grow);
+                    it->main_size += add;
+                    remain -= add;
+                    last = ord[start + k];
+                }
+                if (last >= 0 && remain > 0)
+                    items[last].main_size += remain;
+            }
+        } else if (free_space < 0 && (column ? container_h_inner > 0 : 1)) {
+            long long total_shrink = 0;
+            for (int k = 0; k < cnt; k++) {
+                FlexItem *it = &items[ord[start + k]];
+                if (!it->st.shrink_f || it->main_size <= 0)
+                    continue;
+                total_shrink += (long long)it->st.shrink_f * it->main_size;
+            }
+            if (total_shrink > 0) {
+                int need = -free_space;
+                for (int k = 0; k < cnt; k++) {
+                    FlexItem *it = &items[ord[start + k]];
+                    if (!it->st.shrink_f || it->main_size <= 0)
+                        continue;
+                    long long wgt = (long long)it->st.shrink_f * it->main_size;
+                    int cut = (int)((long long)need * wgt / total_shrink);
+                    int ns = it->main_size - cut;
+                    if (ns < 1)
+                        ns = 1;
+                    it->main_size = ns;
+                }
+            }
+        }
+        used = gap_main * (cnt > 1 ? cnt - 1 : 0);
+        for (int k = 0; k < cnt; k++) {
+            FlexItem *it = &items[ord[start + k]];
+            Style *cst = &it->st;
+            if (column) {
+                int nh = dom_clamp_h(cst, it->main_size);
+                if (nh < 0)
+                    nh = 0;
+                it->main_size = nh;
+                it->outer_main = nh + it->mt + it->mb;
+            } else {
+                int nw = dom_clamp_w(cst, it->main_size);
+                if (nw < 1)
+                    nw = 1;
+                it->main_size = nw;
+                it->forced_w = nw;
+                it->outer_main = nw + it->ml + it->mr;
+            }
+            used += it->outer_main;
+        }
+        lines[l].used = used;
+    }
+
+    if (!column) {
+        for (int ii = 0; ii < n; ii++) {
+            FlexItem *it = &items[ii];
+            int h = 0;
+            flex_item_measure(it, st, cw, it->main_size, &h);
+            it->cross_size = h;
+        }
+        for (int l = 0; l < nl; l++) {
+            int start = lines[l].start;
+            int cnt = lines[l].count;
+            int mc = 0;
+            for (int k = 0; k < cnt; k++) {
+                FlexItem *it = &items[ord[start + k]];
+                int oc = it->cross_size + it->mt + it->mb;
+                if (oc > mc)
+                    mc = oc;
+            }
+            lines[l].cross = mc;
+        }
+        int total_cross = gap_cross * (nl > 1 ? nl - 1 : 0);
+        for (int l = 0; l < nl; l++)
+            total_cross += lines[l].cross;
+        if (container_h_inner > total_cross && nl > 0) {
+            int extra = container_h_inner - total_cross;
+            if (nl == 1) {
+                lines[0].cross += extra;
+            } else {
+                for (int l = 0; l < nl; l++)
+                    lines[l].cross += extra / nl;
+                lines[nl - 1].cross += extra % nl;
+            }
+        }
+    }
+
+    int y_cursor = cy;
+    for (int l = 0; l < nl; l++) {
+        int start = lines[l].start;
+        int cnt = lines[l].count;
+        int main_start = column ? cy : cx;
+        int line_avail = column ? (container_h_inner > 0 ? container_h_inner
+                                                         : lines[l].used)
+                                : cw;
+        if (line_avail < lines[l].used && column)
+            line_avail = lines[l].used;
+        int used = lines[l].used;
+        int leftover = line_avail - used;
+        if (leftover < 0)
+            leftover = 0;
+        int off = 0, extra = 0;
+        switch (st->justify) {
+        case 1: off = leftover / 2; break;
+        case 2: off = leftover; break;
+        case 3:
+            if (cnt > 1)
+                extra = leftover / (cnt - 1);
+            break;
+        case 4:
+            if (cnt > 0) {
+                extra = leftover / cnt;
+                off = extra / 2;
+            }
+            break;
+        case 5:
+            if (cnt > 0) {
+                extra = leftover / (cnt + 1);
+                off = extra;
+            }
+            break;
+        default: break;
+        }
+        int cursor = reverse ? (main_start + line_avail - off)
+                             : (main_start + off);
+        for (int ki = 0; ki < cnt; ki++) {
+            FlexItem *it = &items[ord[start + ki]];
+            if (!reverse) {
+                if (column) {
+                    it->y = cursor + it->mt;
+                    cursor += it->outer_main + gap_main + extra;
+                } else {
+                    it->x = cursor + it->ml;
+                    cursor += it->outer_main + gap_main + extra;
+                }
+            } else {
+                cursor -= it->outer_main;
+                if (column) {
+                    it->y = cursor + it->mt;
+                    cursor -= gap_main + extra;
+                } else {
+                    it->x = cursor + it->ml;
+                    cursor -= gap_main + extra;
+                }
+            }
+            it->placed = 1;
+        }
+        if (!column) {
+            int line_cross = lines[l].cross;
+            for (int k = 0; k < cnt; k++) {
+                FlexItem *it = &items[ord[start + k]];
+                int h = it->cross_size;
+                int fh = 0;
+                int stretch = (it->align == 0 && it->st.h == 0);
+                if (stretch) {
+                    fh = line_cross - it->mt - it->mb;
+                    if (fh < h)
+                        fh = h;
+                    if (fh < 0)
+                        fh = 0;
+                }
+                int use_h = fh > 0 ? fh : h;
+                int outer_h = use_h + it->mt + it->mb;
+                int oc = 0;
+                if (it->align == 2)
+                    oc = (line_cross - outer_h) / 2;
+                else if (it->align == 3)
+                    oc = line_cross - outer_h;
+                if (oc < 0)
+                    oc = 0;
+                it->y = y_cursor + it->mt + oc;
+                it->forced_h = fh;
+                it->forced_w = it->main_size;
+            }
+            y_cursor += line_cross + gap_cross;
+        } else {
+            for (int k = 0; k < cnt; k++) {
+                FlexItem *it = &items[ord[start + k]];
+                int w = it->cross_size;
+                int outer_w = w + it->ml + it->mr;
+                int oc = 0;
+                if (it->align == 2)
+                    oc = (cw - outer_w) / 2;
+                else if (it->align == 3)
+                    oc = cw - outer_w;
+                if (oc < 0)
+                    oc = 0;
+                it->x = cx + it->ml + oc;
+                it->forced_w = w;
+                it->forced_h = it->main_size;
+            }
+        }
+    }
+
+    for (int k = 0; k < n; k++) {
+        FlexItem *it = &items[ord[k]];
+        if (it->placed)
+            flex_layout_item(it, st, cw, bid);
+    }
+
+    int content_h = 0;
+    if (column) {
+        content_h = lines[0].used;
+        if (container_h_inner > content_h)
+            content_h = container_h_inner;
+    } else {
+        for (int l = 0; l < nl; l++)
+            content_h += lines[l].cross + (l ? gap_cross : 0);
+        if (container_h_inner > content_h)
+            content_h = container_h_inner;
+    }
+    *out_h = content_h;
+    flex_level--;
+    return 0;
+}
+
+
+/* ------------------------------------------------------------------------- */
+/*  Grid layout (bounded approximation: explicit columns, spans, gaps)        */
+/* ------------------------------------------------------------------------- */
+#define GRID_LEVELS     8
+#define GRID_MAX_ITEMS  64
+#define GRID_MAX_COLS   16
+#define GRID_MAX_ROWS   64
+
+typedef struct {
+    int node;
+    int col, row, span;
+    int cell_w;
+    int ml, mr, mt, mb;
+    int width, height, forced_h;
+    int x, y;
+    Style st;
+    u8  is_text;
+    u8  align;
+} GridItem;
+
+static GridItem grid_pool[GRID_LEVELS][GRID_MAX_ITEMS];
+static int grid_level;
+
+static int lay_grid_content(int idx, const Style *st, int cx, int cy, int cw,
+                            int bid, int *out_h)
+{
+    *out_h = 0;
+    if (grid_level >= GRID_LEVELS)
+        return 0;
+    int lvl = grid_level++;
+    GridItem *items = grid_pool[lvl];
+    int n = 0;
+    int cols = 1;
+    int colw[GRID_MAX_COLS];
+    for (int i = 0; i < GRID_MAX_COLS; i++)
+        colw[i] = 0;
+    int gap_c = (int)st->gap_col;
+    int gap_r = (int)st->gap_row;
+
+    if (st->grid_cols == 255 && st->grid_minw) {
+        int minw = (int)st->grid_minw;
+        cols = (cw + gap_c) / (minw + gap_c);
+        if (cols < 1) cols = 1;
+        if (cols > GRID_MAX_COLS) cols = GRID_MAX_COLS;
+        int remain = cw - gap_c * (cols - 1);
+        if (remain < cols) remain = cols;
+        int base = remain / cols;
+        for (int i = 0; i < cols; i++)
+            colw[i] = base;
+        colw[cols - 1] += remain - base * cols;
+    } else if (st->grid_n > 0) {
+        cols = st->grid_n;
+        if (cols > GRID_MAX_COLS) cols = GRID_MAX_COLS;
+        int fixed = 0, fr = 0;
+        for (int i = 0; i < cols; i++) {
+            u16 t = st->grid_track[i];
+            if (t & 0x8000u) {
+                int px = (int)(t & 0x7fffu);
+                colw[i] = px;
+                fixed += px;
+            } else {
+                int w = t ? (int)t : 256;
+                colw[i] = -w; /* mark as weight until distributed */
+                fr += w;
+            }
+        }
+        int remain = cw - gap_c * (cols - 1) - fixed;
+        if (remain < 0) remain = 0;
+        if (fr > 0) {
+            int used = 0;
+            int last = -1;
+            for (int i = 0; i < cols; i++) {
+                if (colw[i] < 0) {
+                    int share = (int)((long long)remain * (-colw[i]) / fr);
+                    colw[i] = share < 1 ? 1 : share;
+                    used += colw[i];
+                    last = i;
+                }
+            }
+            if (last >= 0) {
+                int extra = remain - used;
+                if (extra > 0)
+                    colw[last] += extra;
+                /* If tracks overflow, shrink fractions gently. */
+                int total = gap_c * (cols - 1);
+                for (int i = 0; i < cols; i++)
+                    total += colw[i];
+                if (total > cw && cw > 0) {
+                    for (int i = 0; i < cols; i++) {
+                        if (!(st->grid_track[i] & 0x8000u) && colw[i] > 1) {
+                            int nw = colw[i] * cw / total;
+                            if (nw < 1) nw = 1;
+                            colw[i] = nw;
+                        }
+                    }
+                }
+            }
+        }
+    } else if (st->grid_cols > 0) {
+        cols = st->grid_cols;
+        if (cols > GRID_MAX_COLS) cols = GRID_MAX_COLS;
+        int remain = cw - gap_c * (cols - 1);
+        if (remain < cols) remain = cols;
+        int base = remain / cols;
+        for (int i = 0; i < cols; i++)
+            colw[i] = base;
+        colw[cols - 1] += remain - base * cols;
+    } else {
+        cols = 1;
+        colw[0] = cw > 0 ? cw : 1;
+    }
+
+    for (int c = dom_nodes[idx].first_child; c; c = dom_nodes[c].next_sibling) {
+        DomNode *cn = &dom_nodes[c];
+        if (cn->type == DOM_TEXT) {
+            if (!dom_text_has_content(c))
+                continue;
+            if (n >= GRID_MAX_ITEMS)
+                continue;
+            GridItem *it = &items[n++];
+            memset(it, 0, sizeof(*it));
+            it->node = c;
+            it->is_text = 1;
+            it->st = *st;
+            it->st.margin_l = it->st.margin_r = 0;
+            it->st.margin_top = it->st.margin_bottom = 0;
+            it->st.pad_l = it->st.pad_r = it->st.pad_t = it->st.pad_b = 0;
+            it->st.w = it->st.h = 0;
+            it->st.min_w = it->st.max_w = 0;
+            it->st.min_h = it->st.max_h = 0;
+            it->st.has_bg = 0;
+            it->st.has_border = 0;
+            it->st.bg_img = 0;
+            it->st.radius = 0;
+            it->st.display = 3;
+            it->st.hidden = 0;
+            it->st.iblock = 0;
+            it->st.grid_span = 0;
+            it->st.align_self = 0;
+            continue;
+        }
+        if (cn->type != DOM_ELEM)
+            continue;
+        if (n >= GRID_MAX_ITEMS)
+            continue;
+        int vm = css_var_count;
+        Style cst;
+        dom_prep_style(c, st, cw, &cst);
+        css_var_count = vm;
+        if (dom_display(&cst, cn->tag) == 1)
+            continue;
+        GridItem *it = &items[n++];
+        memset(it, 0, sizeof(*it));
+        it->node = c;
+        it->is_text = 0;
+        it->st = cst;
+    }
+    if (n == 0) {
+        grid_level--;
+        return 0;
+    }
+
+    int cur_col = 0, cur_row = 0;
+    int max_row = 0;
+    for (int i = 0; i < n; i++) {
+        GridItem *it = &items[i];
+        Style *cst = &it->st;
+        int span = cst->grid_span ? cols : 1;
+        if (span > cols) span = cols;
+        if (span < 1) span = 1;
+        if (span == cols && cur_col != 0) {
+            cur_row++;
+            cur_col = 0;
+        }
+        if (cur_col + span > cols) {
+            cur_row++;
+            cur_col = 0;
+        }
+        it->col = cur_col;
+        it->row = cur_row;
+        it->span = span;
+        cur_col += span;
+        if (cur_col >= cols) {
+            cur_col = 0;
+            cur_row++;
+        }
+        if (it->row > GRID_MAX_ROWS - 1)
+            it->row = GRID_MAX_ROWS - 1;
+        if (it->row + 1 > max_row)
+            max_row = it->row + 1;
+        it->ml = cst->margin_l;
+        it->mr = cst->margin_r;
+        it->mt = cst->margin_top;
+        it->mb = cst->margin_bottom;
+        int cell_w = 0;
+        for (int k = 0; k < span && it->col + k < cols; k++) {
+            cell_w += colw[it->col + k];
+            if (k > 0) cell_w += gap_c;
+        }
+        if (cell_w < 1) cell_w = 1;
+        it->cell_w = cell_w;
+        int inner = cell_w - it->ml - it->mr;
+        if (inner < 1) inner = 1;
+        int w = 0;
+        if (it->is_text)
+            w = inner;
+        else {
+            int exp = dom_explicit_outer_w(cst);
+            if (exp > 0 && exp < inner)
+                w = exp;
+            else
+                w = inner;
+        }
+        if (w < 1) w = 1;
+        it->width = w;
+        it->align = 2;
+        if (cst->align_self == 1) it->align = 1;
+        else if (cst->align_self == 2) it->align = 2;
+        else if (cst->align_self == 3) it->align = 3;
+        else if (cst->align_self == 4) it->align = 0;
+        else if (st->align_items == 1) it->align = 1;
+        else if (st->align_items == 2) it->align = 2;
+        else if (st->align_items == 3) it->align = 3;
+        else it->align = 0;
+    }
+
+    /* Measure items at their column width. */
+    int row_h[GRID_MAX_ROWS];
+    for (int i = 0; i < GRID_MAX_ROWS; i++)
+        row_h[i] = 0;
+    for (int i = 0; i < n; i++) {
+        GridItem *it = &items[i];
+        LayState sv;
+        lay_save(&sv);
+        int old_dry = lay_dry;
+        lay_dry = 1;
+        int h = 0;
+        if (it->is_text) {
+            DomNode *tn = &dom_nodes[it->node];
+            flow_set = 1;
+            flow_x0 = 0;
+            flow_w = it->width;
+            if (flow_w < 1) flow_w = 1;
+            flow_block = 0;
+            cur_y = 0;
+            pending_gap = 0;
+            pending_space = 0;
+            line_open = 0;
+            line_atom = 0;
+            line_runs = 0;
+            line_w = 0;
+            Style ts = it->st;
+            lay_emit_text(&ts, dom_text + tn->text_off, (int)tn->text_len);
+            if (line_open)
+                finish_line();
+            h = cur_y;
+        } else {
+            int vm = css_var_count;
+            Style cst;
+            dom_prep_style(it->node, st, cw, &cst);
+            dom_push_ctx(it->node, &cst);
+            LayoutRes r;
+            lay_box_style(it->node, &cst, 0, 0, cw, it->width, 0,
+                          F_FLEX_ITEM, &r);
+            dom_pop_ctx();
+            css_var_count = vm;
+            h = r.h;
+        }
+        lay_dry = old_dry;
+        lay_restore(&sv);
+        if (h < 0) h = 0;
+        it->height = h;
+        int outer = h + it->mt + it->mb;
+        if (it->row < GRID_MAX_ROWS && outer > row_h[it->row])
+            row_h[it->row] = outer;
+    }
+
+    int row_y[GRID_MAX_ROWS];
+    int total_h = 0;
+    for (int r = 0; r < max_row && r < GRID_MAX_ROWS; r++) {
+        row_y[r] = cy + total_h;
+        total_h += row_h[r] + (r + 1 < max_row ? gap_r : 0);
+    }
+
+    for (int i = 0; i < n; i++) {
+        GridItem *it = &items[i];
+        int cell_x = cx;
+        for (int k = 0; k < it->col && k < GRID_MAX_COLS; k++)
+            cell_x += colw[k] + gap_c;
+        int rh = it->row < GRID_MAX_ROWS ? row_h[it->row] : it->height;
+        int x = cell_x + it->ml;
+        int span_inner = it->cell_w - it->ml - it->mr;
+        if (it->width < span_inner) {
+            if (it->align == 2)
+                x += (span_inner - it->width) / 2;
+            else if (it->align == 3)
+                x += span_inner - it->width;
+        }
+        int y = (it->row < GRID_MAX_ROWS ? row_y[it->row] : cy) + it->mt;
+        int forced_h = 0;
+        if (it->align == 0 && !it->st.h) {
+            forced_h = rh - it->mt - it->mb;
+            if (forced_h < it->height)
+                forced_h = it->height;
+            if (forced_h < 0)
+                forced_h = 0;
+        } else if (it->align == 2) {
+            int extra = rh - it->mt - it->mb - it->height;
+            if (extra > 0)
+                y += extra / 2;
+        } else if (it->align == 3) {
+            int extra = rh - it->mt - it->mb - it->height;
+            if (extra > 0)
+                y += extra;
+        }
+        it->x = x;
+        it->y = y;
+        it->forced_h = forced_h;
+
+        LayState sv;
+        lay_save(&sv);
+        if (it->is_text) {
+            DomNode *tn = &dom_nodes[it->node];
+            flow_set = 1;
+            flow_x0 = x;
+            flow_w = it->width;
+            if (flow_w < 1) flow_w = 1;
+            flow_block = bid;
+            cur_y = y;
+            pending_gap = 0;
+            pending_space = 0;
+            line_open = 0;
+            line_atom = 0;
+            line_runs = 0;
+            line_w = 0;
+            Style ts = it->st;
+            lay_emit_text(&ts, dom_text + tn->text_off, (int)tn->text_len);
+            if (line_open)
+                finish_line();
+        } else {
+            int vm = css_var_count;
+            Style cst;
+            dom_prep_style(it->node, st, cw, &cst);
+            dom_push_ctx(it->node, &cst);
+            LayoutRes r;
+            lay_box_style(it->node, &cst, x, y, cw, it->width, forced_h,
+                          F_FLEX_ITEM, &r);
+            dom_pop_ctx();
+            css_var_count = vm;
+        }
+        lay_restore(&sv);
+    }
+
+    *out_h = total_h;
+    grid_level--;
+    return 0;
+}
+
+static void dom_layout(int width)
+{
+    sp = 0;
+    css_var_count = 0;
+    flex_level = 0;
+    g_src = dom_attr;
+    memset(html_page.links, 0, sizeof(html_page.links));
+    memset(dom_link, 0, sizeof(dom_link));
+    memset(dom_var_mark, 0, sizeof(dom_var_mark));
+    Style base;
+    style_base(&base);
+    memset(&stack[0], 0, sizeof(stack[0]));
+    stack[0].name[0] = 'b'; stack[0].name[1] = 'o'; stack[0].name[2] = 'd';
+    stack[0].name[3] = 'y'; stack[0].name[4] = 0;
+    stack[0].st = base;
+    stack[0].w_ref = width;
+    stack[0].var_mark = 0;
+    stack[0].attr_off = -1;
+    stack[0].attr_len = 0;
+    sp = 1;
+
+    FlowCtx ctx;
+    ctx.content_x = 0;
+    ctx.content_w = width;
+    ctx.block_id = 0;
+    ctx.cursor_y = 0;
+    flow_set = 1;
+    flow_x0 = 0;
+    flow_w = width;
+    flow_block = 0;
+    cur_y = 0;
+    pending_gap = 0;
+    pending_space = 0;
+    line_open = 0;
+    line_atom = 0;
+    line_runs = 0;
+    line_w = 0;
+    line_h = 0;
+    line_ascent = 0;
+    W_REF = width;
+    dom_depth = 1;
+    dom_open[0] = 0;
+    lay_flow_children(0, &base, &ctx);
+    if (line_open)
+        finish_line();
+    if (cur_y > ctx.cursor_y)
+        ctx.cursor_y = cur_y;
+    ensure_gap();
+    if (cur_y > ctx.cursor_y)
+        ctx.cursor_y = cur_y;
+    html_page.height = ctx.cursor_y;
+    sp = 0;
+}
+
 int html_layout(const char *src, int len, int width)
 {
     html_reset();
@@ -4006,162 +6853,8 @@ int html_layout(const char *src, int len, int width)
     if (!src || len <= 0)
         return 0;
 
-    g_src = src;
-    g_len = len;
-
-    int i = 0;
-    while (i < len && !overflow) {
-        if (g_skip_to > i) {
-            i = g_skip_to;
-            continue;
-        }
-        char c = src[i];
-        if (c == '<') {
-            if (i + 3 < len && src[i + 1] == '!' && src[i + 2] == '-' &&
-                src[i + 3] == '-') {
-                i += 4;
-                while (i + 2 < len && !(src[i] == '-' && src[i + 1] == '-' &&
-                                        src[i + 2] == '>'))
-                    i++;
-                i += 3;
-                continue;
-            }
-            if (i + 1 < len && src[i + 1] == '!') {
-                while (i < len && src[i] != '>') i++;
-                i++;
-                continue;
-            }
-            if (i + 1 < len && (src[i + 1] == '/' ||
-                                (lower_c(src[i + 1]) >= 'a' &&
-                                 lower_c(src[i + 1]) <= 'z'))) {
-                int close = src[i + 1] == '/';
-                int j = i + 1 + (close ? 1 : 0);
-                char name[16];
-                int nn = 0;
-                while (j < len && nn < 15 &&
-                       ((lower_c(src[j]) >= 'a' && lower_c(src[j]) <= 'z') ||
-                        is_digit(src[j]) || src[j] == '-' || src[j] == ':')) {
-                    name[nn++] = lower_c(src[j]);
-                    j++;
-                }
-                name[nn] = 0;
-                int gt = find_tag_end(src, j, len);
-                if (gt < 0 || gt >= len)
-                    gt = len - 1;
-
-                /* <style> and <script> need the content start; leave it
-                   set for them, and consume it as "resume here" either way. */
-                g_skip_to = gt + 1;
-                if (close) {
-                    handle_close(name);
-                    g_skip_to = gt + 1;
-                } else {
-                    handle_open(name, src + j, gt - j);
-                    if (g_skip_to < 0)
-                        g_skip_to = gt + 1;
-                }
-                i = g_skip_to;
-                g_skip_to = -1;
-                continue;
-            }
-            i++;
-            continue;
-        }
-
-        i++;
-        if (g_in_head || hidden_depth)
-            continue;
-
-        /* Raw UTF-8: fold the Latin range onto the 96 glyph font rather than
-           painting two garbage characters per accented letter. */
-        if ((unsigned char)c >= 0x80) {
-            int cp = -1;
-            unsigned int c0 = (unsigned char)c;
-            if ((c0 & 0xE0) == 0xC0 && i < len)
-                cp = (int)(((c0 & 0x1F) << 6) | ((unsigned char)src[i] & 0x3F)), i++;
-            else if ((c0 & 0xF0) == 0xE0 && i + 1 < len) {
-                cp = (int)(((c0 & 0x0F) << 12) |
-                           (((unsigned char)src[i] & 0x3F) << 6) |
-                           ((unsigned char)src[i + 1] & 0x3F));
-                i += 2;
-            } else if ((c0 & 0xF8) == 0xF0 && i + 2 < len) {
-                cp = 0x10000;
-                i += 3;
-            }
-            if (cp < 0)
-                continue;
-            c = cp >= 0x10000 ? '?' : latin_fold(cp);
-        }
-
-        Style *st = cur_style();
-        if (st->pre) {
-            if (c == '\r')
-                continue;
-            if (c == '\n') {
-                flush_word();
-                if (line_runs) finish_line();
-                else {
-                    ensure_gap();
-                    cur_y += html_font_height(eff_font(st));
-                }
-                pending_space = 0;
-                continue;
-            }
-            if (c == '\t') {
-                for (int k = 0; k < 4; k++) word_push(' ');
-                continue;
-            }
-            if (c == ' ') {
-                flush_word();
-                word_push(' ');
-                pending_space = 1;
-                continue;
-            }
-            if (c == '&') {
-                char eb[8];
-                int el = 0;
-                int used = entity_decode(src + i - 1, len - i + 1, eb, &el);
-                if (used > 0) {
-                    for (int k = 0; k < el; k++)
-                        word_push(eb[k]);
-                    i += used - 1;
-                    continue;
-                }
-            }
-            word_push(c);
-            continue;
-        }
-
-        if (c == '&') {
-            char eb[8];
-            int el = 0;
-            int used = entity_decode(src + i - 1, len - i + 1, eb, &el);
-            if (used > 0) {
-                if (el == 1 && eb[0] == ' ') {
-                    flush_word();
-                    pending_space = 1;
-                } else {
-                    for (int k = 0; k < el; k++)
-                        word_push(eb[k]);
-                }
-                i += used - 1;
-                continue;
-            }
-        }
-
-        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f') {
-            flush_word();
-            pending_space = 1;
-            continue;
-        }
-
-        word_push(c);
-    }
-
-    flush_word();
-    finish_line();
-    ensure_gap();
-    html_page.height = cur_y;
+    dom_build(src, len);
+    dom_layout(width);
     return html_page.line_count;
 }
 

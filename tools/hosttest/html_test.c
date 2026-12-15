@@ -222,6 +222,111 @@ static void test_inherit_and_reset(void)
     check("block margin after previous", p && html_page.line_count >= 2);
 }
 
+static const HtmlBlock *find_block_rgb(u32 rgb)
+{
+    for (int i = 0; i < html_page.block_count; i++) {
+        const HtmlBlock *b = &html_page.blocks[i];
+        if (b->has_bg && (b->bg & 0xFFFFFFu) == rgb)
+            return b;
+    }
+    return 0;
+}
+
+static void test_flex_layout(void)
+{
+    layout(
+        "<style>"
+        ".row{display:flex;gap:10px;background:#111}"
+        ".a{width:100px;background:#f00}"
+        ".b{flex:1;background:#0f0}"
+        ".c{width:100px;background:#00f}"
+        "</style><div class=\"row\"><div class=\"a\">A</div>"
+        "<div class=\"b\">B</div><div class=\"c\">C</div></div>", 600);
+    const HtmlBlock *a = find_block_rgb(0xFF0000);
+    const HtmlBlock *b = find_block_rgb(0x00FF00);
+    const HtmlBlock *c = find_block_rgb(0x0000FF);
+    check("flex row: fixed start", a && a->x == 0 && a->w == 100);
+    check("flex row: flex-grow fills", b && b->x == 110 && b->w == 380);
+    check("flex row: gap before fixed end", c && c->x == 500 && c->w == 100);
+
+    layout(
+        "<style>"
+        ".col{display:flex;flex-direction:column;gap:8px;"
+        "align-items:center;background:#111}"
+        ".a{height:20px;width:100px;background:#f00}"
+        ".b{height:30px;width:200px;background:#0f0}"
+        "</style><div class=\"col\"><div class=\"a\">A</div>"
+        "<div class=\"b\">B</div></div>", 600);
+    a = find_block_rgb(0xFF0000);
+    b = find_block_rgb(0x00FF00);
+    check("flex column: align center", a && a->x == 250 && a->y == 0);
+    check("flex column: row gap", b && b->x == 200 && b->y == 28);
+
+    layout(
+        "<style>"
+        ".r{display:flex;justify-content:space-between;align-items:center;"
+        "height:60px;background:#111}"
+        ".a{width:50px;height:20px;background:#f00}"
+        ".b{width:50px;height:40px;background:#0f0}"
+        "</style><div class=\"r\"><div class=\"a\">A</div>"
+        "<div class=\"b\">B</div></div>", 600);
+    a = find_block_rgb(0xFF0000);
+    b = find_block_rgb(0x00FF00);
+    check("flex space-between", a && a->x == 0 && b && b->x == 550);
+    check("flex align-items center", a && a->y == 20 && b && b->y == 10);
+
+    layout(
+        "<style>"
+        ".r{display:flex;flex-direction:row-reverse;background:#111}"
+        ".a{width:50px;height:20px;background:#f00}"
+        ".b{width:50px;height:20px;background:#0f0}"
+        "</style><div class=\"r\"><div class=\"a\">A</div>"
+        "<div class=\"b\">B</div></div>", 600);
+    a = find_block_rgb(0xFF0000);
+    b = find_block_rgb(0x00FF00);
+    check("flex row-reverse order", a && a->x == 550 && b && b->x == 500);
+}
+
+static void test_grid_layout(void)
+{
+    layout(
+        "<style>"
+        ".g{display:grid;grid-template-columns:100px 1fr 50px;gap:10px;"
+        "background:#111}"
+        ".a{height:20px;background:#f00}"
+        ".b{height:40px;background:#0f0}"
+        ".c{height:10px;background:#00f}"
+        ".full{grid-column:1 / -1;height:15px;background:#ff0}"
+        "</style><div class=\"g\"><div class=\"a\">A</div>"
+        "<div class=\"b\">B</div><div class=\"c\">C</div>"
+        "<div class=\"full\">F</div></div>", 600);
+    const HtmlBlock *a = find_block_rgb(0xFF0000);
+    const HtmlBlock *b = find_block_rgb(0x00FF00);
+    const HtmlBlock *c = find_block_rgb(0x0000FF);
+    const HtmlBlock *f = find_block_rgb(0xFFFF00);
+    check("grid: fixed column", a && a->x == 0 && a->w == 100);
+    check("grid: 1fr column", b && b->x == 110 && b->w == 430);
+    check("grid: third column", c && c->x == 550 && c->w == 50);
+    check("grid: row gap + span", f && f->x == 0 && f->y == 50 && f->w == 600);
+
+    layout(
+        "<style>"
+        ".g{display:grid;grid-template-columns:repeat(auto-fill,minmax(100px,1fr));"
+        "gap:10px;background:#111}"
+        ".i{height:20px;background:#f00}"
+        "</style><div class=\"g\"><div class=\"i\">1</div>"
+        "<div class=\"i\">2</div><div class=\"i\">3</div>"
+        "<div class=\"i\">4</div></div>", 450);
+    const HtmlBlock *i4 = 0;
+    int seen = 0;
+    for (int k = 0; k < html_page.block_count; k++) {
+        const HtmlBlock *blk = &html_page.blocks[k];
+        if (blk->has_bg && (blk->bg & 0xFFFFFFu) == 0xFF0000u && ++seen == 4)
+            i4 = blk;
+    }
+    check("grid auto-fill: four columns", i4 && i4->x == 345 && i4->w == 105);
+}
+
 int main(void)
 {
     test_vars_and_calc();
@@ -230,6 +335,8 @@ int main(void)
     test_media();
     test_line_height_nowrap();
     test_inherit_and_reset();
+    test_flex_layout();
+    test_grid_layout();
     printf("%s (%d failures)\n", failures ? "FAILED" : "all tests passed",
            failures);
     return failures ? 1 : 0;

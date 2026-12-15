@@ -14,9 +14,9 @@
    exhaust memory. */
 
 #define HTML_TEXT_MAX   49152
-#define HTML_RUNS_MAX    8192
-#define HTML_LINES_MAX   2048
-#define HTML_BLOCKS_MAX   192
+#define HTML_RUNS_MAX   16384
+#define HTML_LINES_MAX   4096
+#define HTML_BLOCKS_MAX   640
 #define HTML_LINKS_MAX     96
 #define HTML_IMAGES_MAX    24
 #define HTML_FIELDS_MAX     8

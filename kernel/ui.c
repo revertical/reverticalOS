@@ -662,7 +662,7 @@ static void draw_badge(int x, int y, u32 color, int radius)
 /* ------------------------------------------------------------------------- */
 #define URL_MAX 120
 #define PAGE_MAX 8192
-#define BODY_MAX 524288
+#define BODY_MAX 2097152
 #define PAGE_LINES 240
 #define PAGE_COLS 96
 #define PAGE_LINKS 8

@@ -1065,6 +1065,12 @@ toolbar has back, forward and home buttons plus an editable address bar.
 HTML and CSS are rendered by a layout engine in `kernel/html.c` rather than
 flattened to text:
 
+- the document is parsed into a bounded DOM tree first, styles are computed
+  down it with the ancestor chain available to selectors, then a box layout
+  pass emits the display list; block, inline, inline-block, flex (row/column,
+  reverse, wrap, gap, grow/shrink/basis, justify-content, align-items/self,
+  order) and grid (explicit tracks, fr/px tracks, auto-fill minmax, spans,
+  gaps, place-items) layouts are supported
 - block and inline boxes, whitespace collapsing, word wrapping, left, centred
   and right alignment, `<pre>`, `<br>`, `<hr>`, list markers, tables as rows,
   images drawn inline (scaled to the available width) and text fields as white
@@ -1077,11 +1083,13 @@ flattened to text:
 - `background-image` and `background` `url()`s are downloaded and painted behind
   the box that names them, resolved against the stylesheet's own URL; SVG,
   WOFF and TTF targets are skipped
-- a CSS cascade over tag, `.class` and `#id` selectors applied in those three
-  bands so a class always beats a tag, descendant selectors included, with
-  `style=` attributes winning, covering colour, backgrounds, font size and
-  weight, alignment, margins, padding, per-side borders, line height,
-  `display:flex` rows and `display:none`
+- a CSS cascade with specificity and `!important`, tag/class/id/attribute/
+  pseudo-class selectors (including combinators, `:nth-child`, `:not`, `:is`),
+  custom properties and `var()`, fixed-point `calc`/`min`/`max`/`clamp`, many
+  length units, all colour forms, per-side margins and padding, min/max sizes,
+  `box-sizing:border-box`, line-height, text-transform, nowrap, visibility,
+  border-radius, recursive `@media`/`@supports`, backgrounds, borders and
+  `display:none`/flex/grid
 - `position:absolute/fixed` elements are kept out of the flow; an icon inside a
   form field is painted at the field's edge, and pseudo-class rules
   (`:hover`, `::placeholder`) never match, so a hover colour cannot win
@@ -1110,9 +1118,9 @@ flattened to text:
   at 8 KiB, and reading stops as soon as `Content-Length` or the chunk
   terminator is satisfied
 
-Every table is capped (48 KiB of visible text, 8,192 runs, 2,048 lines, 192
-block boxes, 24 images and 144 CSS rules of up to 768 bytes of declarations),
-so a hostile page cannot exhaust memory. `about:` pages keep the simple text
+Every table is capped (160 KiB DOM text, 8,192 DOM nodes, 16,384 runs,
+4,096 lines, 640 block boxes, 192 images and 3,072 CSS rules), so a hostile
+page cannot exhaust memory. `about:` pages keep the simple text
 renderer. `https://` addresses use the TLS 1.2 client described above.
 
 ### JavaScript and WebSocket
