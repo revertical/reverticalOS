@@ -1489,8 +1489,42 @@ void app_browser_body(int x, int y, int w, int h)
             if (by > content_y + content_h || by + (int)b->h < content_y)
                 continue;
             int bx = ox + b->x;
-            if (b->has_bg)
-                gfx_fill_rect(bx, by, b->w, b->h, b->bg);
+            u32 bg_rgb = b->bg & 0xFFFFFFu;
+            u8 bg_a = (u8)(b->bg >> 24);
+            u32 bd_rgb = b->border & 0xFFFFFFu;
+            u8 bd_a = (u8)(b->border >> 24);
+            int brad = b->radius;
+            if (brad == 0xFFFF)
+                brad = (b->w < b->h ? (int)b->w : (int)b->h) / 2;
+            if (brad > (int)b->w / 2) brad = (int)b->w / 2;
+            if (brad > (int)b->h / 2) brad = (int)b->h / 2;
+            if (brad > 0) {
+                if (b->has_bg)
+                    gfx_fill_round(bx, by, b->w, b->h, brad, bg_rgb, bg_a);
+                if (b->has_border) {
+                    int sd = b->bsides ? b->bsides : 15;
+                    if (sd == 15)
+                        gfx_panel(bx, by, b->w, b->h, brad,
+                                  b->has_bg ? bg_rgb : 0,
+                                  b->has_bg ? bg_a : 0, bd_rgb, bd_a);
+                    else {
+                        if (sd & 1) gfx_fill_rect_a(bx, by, b->w, 1, bd_rgb, bd_a);
+                        if (sd & 2) gfx_fill_rect_a(bx, by + b->h - 1, b->w, 1, bd_rgb, bd_a);
+                        if (sd & 4) gfx_fill_rect_a(bx, by, 1, b->h, bd_rgb, bd_a);
+                        if (sd & 8) gfx_fill_rect_a(bx + b->w - 1, by, 1, b->h, bd_rgb, bd_a);
+                    }
+                }
+            } else {
+                if (b->has_bg)
+                    gfx_fill_rect_a(bx, by, b->w, b->h, bg_rgb, bg_a);
+                if (b->has_border) {
+                    int sd = b->bsides ? b->bsides : 15;
+                    if (sd & 1) gfx_fill_rect_a(bx, by, b->w, 1, bd_rgb, bd_a);
+                    if (sd & 2) gfx_fill_rect_a(bx, by + b->h - 1, b->w, 1, bd_rgb, bd_a);
+                    if (sd & 4) gfx_fill_rect_a(bx, by, 1, b->h, bd_rgb, bd_a);
+                    if (sd & 8) gfx_fill_rect_a(bx + b->w - 1, by, 1, b->h, bd_rgb, bd_a);
+                }
+            }
             if (b->bg_img && b->w && b->h) {
                 /* background-image, stretched over the box: a logo is a
                    picture in CSS, not an <img> */
@@ -1502,13 +1536,6 @@ void app_browser_body(int x, int y, int w, int h)
                     rv.pixels = (u32 *)pic->px;
                     gfx_blit_scaled(&rv, bx, by, (int)b->w, (int)b->h);
                 }
-            }
-            if (b->has_border) {
-                int sd = b->bsides ? b->bsides : 15;
-                if (sd & 1) gfx_fill_rect(bx, by, b->w, 1, b->border);
-                if (sd & 2) gfx_fill_rect(bx, by + b->h - 1, b->w, 1, b->border);
-                if (sd & 4) gfx_fill_rect(bx, by, 1, b->h, b->border);
-                if (sd & 8) gfx_fill_rect(bx + b->w - 1, by, 1, b->h, b->border);
             }
         }
 
@@ -1579,8 +1606,9 @@ void app_browser_body(int x, int y, int w, int h)
                 int rw = gfx_text_width(f, t, 0);
                 if (r->bits & 8) {
                     int by = baseline - (int)f->ascent;
-                    gfx_fill_rect(px - S(3), by, rw + S(6),
-                                  (int)f->line_height, r->bg);
+                    gfx_fill_rect_a(px - S(3), by, rw + S(6),
+                                    (int)f->line_height, r->bg & 0xFFFFFFu,
+                                    (u8)(r->bg >> 24));
                 }
                 if (r->bits & 4) {
                     int by = baseline - (int)f->ascent - S(2);
@@ -1590,9 +1618,13 @@ void app_browser_body(int x, int y, int w, int h)
                     gfx_panel(px - S(4), by, rw + S(8), bh, S(4),
                               0xFFFFFF, 0, 0xB9C6DE, 255);
                 }
-                text_at(f, px, baseline, t, r->color, 240);
+                u8 ta = (u8)(r->color >> 24);
+                ta = (u8)((int)ta * 240 / 255);
+                text_at(f, px, baseline, t, r->color & 0xFFFFFFu, ta);
                 if (r->bits & 1)
-                    gfx_fill_rect(px, baseline + 2, rw, 1, r->color);
+                    gfx_fill_rect_a(px, baseline + 2, rw, 1,
+                                    r->color & 0xFFFFFFu,
+                                    (u8)(r->color >> 24));
                 px += rw;
             }
         }

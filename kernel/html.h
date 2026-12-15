@@ -71,6 +71,7 @@ typedef struct {
     u8  has_border;
     u8  bsides;    /* 1 top, 2 bottom, 4 left, 8 right */
     u8  bg_img;    /* 1-based resource image painted behind the block */
+    u16 radius;    /* corner radius in px, 0xFFFF = pill/percentage */
 } HtmlBlock;
 
 typedef struct {

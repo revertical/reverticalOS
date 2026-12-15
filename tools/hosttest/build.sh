@@ -15,6 +15,11 @@ $CC -O1 -std=gnu11 -Ikernel -o build/js_test \
     tools/hosttest/js_test.c kernel/js.c
 ./build/js_test
 
+# The HTML + CSS engine runs the same way: display and resources are stubbed.
+$CC -O1 -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Ikernel -Ilibs/gfx \
+    -o build/html_test tools/hosttest/html_test.c kernel/html.c
+./build/html_test
+
 # The AI module runs on the host too: the display list is stubbed and the
 # HTTPS call is replaced by a canned Groq reply, which covers the request
 # JSON, the reply decoder and the 200-character limit.
