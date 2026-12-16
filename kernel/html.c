@@ -3691,7 +3691,10 @@ static void open_style_tag(void)
     }
 }
 
-#define JS_SRC_MAX 24576
+/* Large single-page apps put the whole program in inline scripts; one
+   megabyte covers the pages this browser opens, and the size is capped so
+   the arena stays bounded. */
+#define JS_SRC_MAX (1024 * 1024)
 static char js_src[JS_SRC_MAX];
 static int js_src_len;
 
@@ -3699,7 +3702,20 @@ const char *html_scripts(void) { return js_src; }
 int html_script_len(void) { return js_src_len; }
 void html_script_reset(void) { js_src_len = 0; if (JS_SRC_MAX) js_src[0] = 0; }
 
-static void open_script_tag(void)
+static int script_type_ok(const char *at, int an)
+{
+    char type[40];
+    if (!at || an <= 0 || !attr_get(at, an, "type", type, sizeof(type)))
+        return 1;
+    if (!type[0])
+        return 1;
+    /* Classic JavaScript only.  JSON data islands and text/plain blocks
+       (e.g. embedded libraries parsed by the page itself) are not code. */
+    return ci_has(type, (int)strlen(type), "javascript") ||
+           ci_eqn(type, (int)strlen(type), "module");
+}
+
+static void open_script_at(const char *at, int an)
 {
     int start = g_skip_to;
     int close = find_ci(g_src, start, g_len, "</script");
@@ -3713,19 +3729,25 @@ static void open_script_tag(void)
     /* Keep the body for the interpreter.  External scripts are skipped:
        fetching them needs another round trip through the network stack and
        the pages this browser opens put their code inline. */
-    if (close > start) {
-        int room = JS_SRC_MAX - 1 - js_src_len;
+    if (close > start && script_type_ok(at, an)) {
+        int room = JS_SRC_MAX - 2 - js_src_len;
         int n = close - start;
         if (n > room)
             n = room;
-        for (int i = 0; i < n; i++) {
-            char c = g_src[start + i];
-            js_src[js_src_len++] = c;
-        }
-        if (js_src_len < JS_SRC_MAX - 1)
+        if (n > 0) {
+            for (int i = 0; i < n; i++) {
+                char c = g_src[start + i];
+                js_src[js_src_len++] = c;
+            }
             js_src[js_src_len++] = '\n';
-        js_src[js_src_len] = 0;
+            js_src[js_src_len] = 0;
+        }
     }
+}
+
+static void open_script_tag(void)
+{
+    open_script_at(0, 0);
 }
 
 /* An empty text field still has to be visible: draw the box its CSS asks
@@ -3982,7 +4004,7 @@ static void handle_open(const char *name, const char *at, int an)
         return;
     }
     if (str_eq(name, "script")) {
-        open_script_tag();
+        open_script_at(at, an);
         return;
     }
     if (str_eq(name, "head")) {
@@ -4377,10 +4399,11 @@ static void html_reset(void)
    the way down (with the ancestor chain available to selectors), then a box
    layout pass walks the tree and produces the same display list. */
 
-#define DOM_MAX        8192
-#define DOM_TEXT_MAX  (160 * 1024)
-#define DOM_ATTR_MAX  (192 * 1024)
+#define DOM_MAX        12288
+#define DOM_TEXT_MAX  (320 * 1024)
+#define DOM_ATTR_MAX  (320 * 1024)
 #define DOM_DEPTH       96
+#define DOM_NO_PARENT  0xFFFFu
 
 enum { DOM_DOC = 0, DOM_ELEM = 1, DOM_TEXT = 2 };
 
@@ -4388,8 +4411,8 @@ typedef struct {
     u16 parent;
     u16 first_child, last_child;
     u16 next_sibling, prev_sibling;
-    u32 attr_off, attr_len;
-    u32 text_off, text_len;
+    u32 attr_off, attr_len, attr_cap;
+    u32 text_off, text_len, text_cap;
     u8  type;
     char tag[12];
 } DomNode;
@@ -4400,9 +4423,56 @@ static char dom_text[DOM_TEXT_MAX];
 static int dom_text_len;
 static char dom_attr[DOM_ATTR_MAX];
 static int dom_attr_len;
-static Style dom_styles[DOM_MAX];
 static u16 dom_link[DOM_MAX];
 static u16 dom_var_mark[DOM_MAX];
+static int dom_dirty;
+
+/* Live values of form controls, kept across relayouts and shared with JS. */
+#define DOM_VAL_MAX 128
+typedef struct { u32 node; u8 len; char val[72]; } DomVal;
+static DomVal dom_vals[DOM_VAL_MAX];
+static int dom_val_count;
+
+static int dom_val_find(u32 node)
+{
+    for (int i = 0; i < dom_val_count; i++)
+        if (dom_vals[i].node == node)
+            return i;
+    return -1;
+}
+
+static int dom_val_get(u32 node, char *out, int max)
+{
+    int i = dom_val_find(node);
+    if (i < 0)
+        return 0;
+    int n = dom_vals[i].len;
+    if (n > max - 1)
+        n = max - 1;
+    for (int k = 0; k < n; k++)
+        out[k] = dom_vals[i].val[k];
+    out[n] = 0;
+    return 1;
+}
+
+static void dom_val_set(u32 node, const char *s, int len)
+{
+    if (len < 0)
+        len = 0;
+    if (len > 71)
+        len = 71;
+    int i = dom_val_find(node);
+    if (i < 0) {
+        if (dom_val_count >= DOM_VAL_MAX)
+            return;
+        i = dom_val_count++;
+        dom_vals[i].node = node;
+    }
+    for (int k = 0; k < len; k++)
+        dom_vals[i].val[k] = s ? s[k] : 0;
+    dom_vals[i].val[len] = 0;
+    dom_vals[i].len = (u8)len;
+}
 static i32 dom_bx[DOM_MAX], dom_by[DOM_MAX];
 static i32 dom_bw[DOM_MAX], dom_bh[DOM_MAX];
 
@@ -4451,6 +4521,7 @@ static void dom_add_text(int parent, const char *s, int len)
                     dom_text[dom_text_len++] = s[i];
                 dom_text[dom_text_len] = 0;
                 prev->text_len += (u32)len;
+                prev->text_cap = prev->text_len;
                 return;
             }
         }
@@ -4463,6 +4534,7 @@ static void dom_add_text(int parent, const char *s, int len)
     if (idx) {
         dom_nodes[idx].text_off = (u32)off;
         dom_nodes[idx].text_len = (u32)len;
+        dom_nodes[idx].text_cap = (u32)len;
     } else {
         dom_text_len = off;
     }
@@ -4531,6 +4603,7 @@ static void dom_copy_attrs(DomNode *n, const char *at, int an)
         an = 0;
     n->attr_off = (u32)dom_attr_len;
     n->attr_len = (u32)an;
+    n->attr_cap = (u32)an;
     for (int i = 0; i < an; i++)
         dom_attr[dom_attr_len++] = at[i];
     dom_attr[dom_attr_len] = 0;
@@ -4548,6 +4621,8 @@ static int dom_skip_tag(const char *tag)
 static void dom_build(const char *src, int len)
 {
     dom_count = 1;
+    dom_val_count = 0;
+    dom_dirty = 0;
     memset(&dom_nodes[0], 0, sizeof(dom_nodes[0]));
     dom_text_len = 0;
     dom_attr_len = 0;
@@ -4629,7 +4704,7 @@ static void dom_build(const char *src, int len)
                 continue;
             }
             if (str_eq(name, "script")) {
-                open_script_tag();
+                open_script_at(src + j, gt - j);
                 i = g_skip_to;
                 g_skip_to = -1;
                 continue;
@@ -4756,7 +4831,6 @@ static void dom_prep_style(int idx, const Style *parent, int wref, Style *out)
         }
     }
     *out = st;
-    dom_styles[idx] = st;
 }
 
 static void dom_push_ctx(int idx, const Style *st)
@@ -5351,9 +5425,21 @@ static void lay_input(int idx, const Style *st, int border_x, int border_y,
                             st->pad_l, st->pad_r, 0);
     (void)bid;
     if (is_text) {
+        int prev_fields = html_page.field_count;
         field_register(st, at, an, border_x, border_y, w, h);
-        if (!lay_dry && html_page.field_count > 0) {
+        if (!lay_dry && html_page.field_count > prev_fields) {
             HtmlField *fl = &html_page.fields[html_page.field_count - 1];
+            fl->node = (u32)idx;
+            char live[72];
+            if (dom_val_get((u32)idx, live, sizeof(live))) {
+                int k = 0;
+                while (live[k] && k < (int)sizeof(fl->value) - 1) {
+                    fl->value[k] = live[k];
+                    k++;
+                }
+                fl->value[k] = 0;
+                fl->len = (u8)k;
+            }
             char act[HTML_URL_MAX];
             act[0] = 0;
             if (dom_form_action(idx, act, sizeof(act))) {
@@ -6900,4 +6986,1232 @@ int html_hit_link(int px, int py)
         return -1;
     }
     return -1;
+}
+
+/* ========================================================================= */
+/*  Stage 3: live DOM API for the JavaScript engine                          */
+/* ========================================================================= */
+
+static void dom_mark_dirty(void)
+{
+    dom_dirty = 1;
+}
+
+int html_dom_dirty(void) { return dom_dirty; }
+void html_dom_clear_dirty(void) { dom_dirty = 0; }
+
+int html_dom_count(void) { return dom_count; }
+
+int html_dom_type(int node)
+{
+    if (node < 0 || node >= dom_count)
+        return -1;
+    return (int)dom_nodes[node].type;
+}
+
+int html_dom_parent(int node)
+{
+    if (node <= 0 || node >= dom_count)
+        return -1;
+    u16 p = dom_nodes[node].parent;
+    return p == DOM_NO_PARENT ? -1 : (int)p;
+}
+
+int html_dom_first_child(int node)
+{
+    if (node < 0 || node >= dom_count)
+        return -1;
+    int c = dom_nodes[node].first_child;
+    return c ? c : -1;
+}
+
+int html_dom_last_child(int node)
+{
+    if (node < 0 || node >= dom_count)
+        return -1;
+    int c = dom_nodes[node].last_child;
+    return c ? c : -1;
+}
+
+int html_dom_next(int node)
+{
+    if (node < 0 || node >= dom_count)
+        return -1;
+    int c = dom_nodes[node].next_sibling;
+    return c ? c : -1;
+}
+
+int html_dom_prev(int node)
+{
+    if (node < 0 || node >= dom_count)
+        return -1;
+    int c = dom_nodes[node].prev_sibling;
+    return c ? c : -1;
+}
+
+const char *html_dom_tag(int node)
+{
+    if (node < 0 || node >= dom_count || dom_nodes[node].type != DOM_ELEM)
+        return "";
+    return dom_nodes[node].tag;
+}
+
+int html_dom_child_count(int node)
+{
+    if (node < 0 || node >= dom_count)
+        return 0;
+    int n = 0;
+    for (int c = dom_nodes[node].first_child; c; c = dom_nodes[c].next_sibling)
+        n++;
+    return n;
+}
+
+int html_dom_elem_children(int node, int *out, int max)
+{
+    if (node < 0 || node >= dom_count)
+        return 0;
+    int n = 0;
+    for (int c = dom_nodes[node].first_child; c; c = dom_nodes[c].next_sibling) {
+        if (dom_nodes[c].type != DOM_ELEM)
+            continue;
+        if (out && n < max)
+            out[n] = c;
+        n++;
+    }
+    return n;
+}
+
+int html_dom_text(int node, char *out, int max)
+{
+    if (!out || max <= 0)
+        return 0;
+    out[0] = 0;
+    if (node < 0 || node >= dom_count || dom_nodes[node].type != DOM_TEXT)
+        return 0;
+    DomNode *n = &dom_nodes[node];
+    int len = (int)n->text_len;
+    if (len > max - 1)
+        len = max - 1;
+    for (int i = 0; i < len; i++)
+        out[i] = dom_text[n->text_off + (u32)i];
+    out[len] = 0;
+    return len;
+}
+
+static int dom_all_text_rec(int node, char *out, int n, int max, int depth)
+{
+    if (depth > 128 || n >= max)
+        return n;
+    if (node >= dom_count)
+        return n;
+    DomNode *nd = &dom_nodes[node];
+    if (nd->type == DOM_TEXT) {
+        for (u32 i = 0; i < nd->text_len && n < max; i++)
+            out[n++] = dom_text[nd->text_off + i];
+        return n;
+    }
+    for (int c = nd->first_child; c && n < max; c = dom_nodes[c].next_sibling)
+        n = dom_all_text_rec(c, out, n, max, depth + 1);
+    return n;
+}
+
+int html_dom_all_text(int node, char *out, int max)
+{
+    if (!out || max <= 0)
+        return 0;
+    out[0] = 0;
+    if (node < 0 || node >= dom_count)
+        return 0;
+    int n = dom_all_text_rec(node, out, 0, max - 1, 0);
+    out[n] = 0;
+    return n;
+}
+
+/* ---- attributes --------------------------------------------------------- */
+
+static int dom_attr_one(const char *t, int n, int *pos,
+                        char *name, int name_max,
+                        char *val, int val_max, int *has_val)
+{
+    int i = *pos;
+    while (i < n && is_space(t[i]))
+        i++;
+    if (i >= n) {
+        *pos = i;
+        return 0;
+    }
+    int ns = i;
+    while (i < n && !is_space(t[i]) && t[i] != '=' && t[i] != '>')
+        i++;
+    int ne = i;
+    while (i < n && is_space(t[i]))
+        i++;
+    int hv = 0;
+    int vs = i, ve = i;
+    if (i < n && t[i] == '=') {
+        i++;
+        hv = 1;
+        while (i < n && is_space(t[i]))
+            i++;
+        if (i < n && (t[i] == '"' || t[i] == '\'')) {
+            char q = t[i++];
+            vs = i;
+            while (i < n && t[i] != q)
+                i++;
+            ve = i;
+            if (i < n)
+                i++;
+        } else {
+            vs = i;
+            while (i < n && !is_space(t[i]) && t[i] != '>')
+                i++;
+            ve = i;
+        }
+    }
+    if (ne <= ns) {
+        *pos = ns + 1;
+        return 0;
+    }
+    int nl = ne - ns;
+    if (nl > name_max - 1)
+        nl = name_max - 1;
+    for (int k = 0; k < nl; k++)
+        name[k] = t[ns + k];
+    name[nl] = 0;
+    int vl = ve - vs;
+    if (vl < 0)
+        vl = 0;
+    if (vl > val_max - 1)
+        vl = val_max - 1;
+    for (int k = 0; k < vl; k++)
+        val[k] = t[vs + k];
+    val[vl] = 0;
+    if (has_val)
+        *has_val = hv;
+    *pos = i;
+    return 1;
+}
+
+static int dom_attr_put(int node, const char *set_name, const char *set_val,
+                        const char *del_name)
+{
+    if (node <= 0 || node >= dom_count)
+        return 0;
+    DomNode *nd = &dom_nodes[node];
+    if (nd->type != DOM_ELEM)
+        return 0;
+    static char buf[4096];
+    static char vl[1024];
+    int bl = 0;
+    const char *old = dom_attr + nd->attr_off;
+    int olen = (int)nd->attr_len;
+    int pos = 0;
+    char nm[96];
+    for (;;) {
+        int hv = 0;
+        if (!dom_attr_one(old, olen, &pos, nm, sizeof(nm), vl, sizeof(vl), &hv))
+            break;
+        if (del_name && del_name[0] && ci_eqn(nm, (int)strlen(nm), del_name))
+            continue;
+        if (set_name && set_name[0] && ci_eqn(nm, (int)strlen(nm), set_name))
+            continue;
+        if (bl > 0 && bl < (int)sizeof(buf) - 1)
+            buf[bl++] = ' ';
+        int nl = (int)strlen(nm);
+        for (int k = 0; k < nl && bl < (int)sizeof(buf) - 1; k++)
+            buf[bl++] = nm[k];
+        if (hv) {
+            if (bl < (int)sizeof(buf) - 2) { buf[bl++] = '='; buf[bl++] = '"'; }
+            for (int k = 0; vl[k] && bl < (int)sizeof(buf) - 6; k++) {
+                if (vl[k] == '"') {
+                    buf[bl++] = '&'; buf[bl++] = 'q'; buf[bl++] = 'u';
+                    buf[bl++] = 'o'; buf[bl++] = 't'; buf[bl++] = ';';
+                } else {
+                    buf[bl++] = vl[k];
+                }
+            }
+            if (bl < (int)sizeof(buf) - 1) { buf[bl++] = '"'; }
+        }
+    }
+    if (set_name && set_name[0]) {
+        if (bl > 0 && bl < (int)sizeof(buf) - 1)
+            buf[bl++] = ' ';
+        for (int k = 0; set_name[k] && bl < (int)sizeof(buf) - 1; k++)
+            buf[bl++] = set_name[k];
+        if (bl < (int)sizeof(buf) - 2) { buf[bl++] = '='; buf[bl++] = '"'; }
+        if (set_val) {
+            for (int k = 0; set_val[k] && bl < (int)sizeof(buf) - 6; k++) {
+                if (set_val[k] == '"') {
+                    buf[bl++] = '&'; buf[bl++] = 'q'; buf[bl++] = 'u';
+                    buf[bl++] = 'o'; buf[bl++] = 't'; buf[bl++] = ';';
+                } else {
+                    buf[bl++] = set_val[k];
+                }
+            }
+        }
+        if (bl < (int)sizeof(buf) - 1)
+            buf[bl++] = '"';
+    }
+    buf[bl] = 0;
+
+    if ((u32)bl <= nd->attr_cap) {
+        for (int k = 0; k < bl; k++)
+            dom_attr[nd->attr_off + (u32)k] = buf[k];
+        nd->attr_len = (u32)bl;
+    } else {
+        u32 cap = (u32)bl + 24;
+        if (dom_attr_len + (int)cap + 1 >= DOM_ATTR_MAX)
+            return 0;
+        u32 off = (u32)dom_attr_len;
+        for (int k = 0; k < bl; k++)
+            dom_attr[off + (u32)k] = buf[k];
+        dom_attr_len += (int)cap;
+        dom_attr[dom_attr_len] = 0;
+        nd->attr_off = off;
+        nd->attr_len = (u32)bl;
+        nd->attr_cap = cap;
+    }
+    dom_mark_dirty();
+    return 1;
+}
+
+int html_dom_get_attr(int node, const char *name, char *out, int max)
+{
+    if (!out || max <= 0)
+        return 0;
+    out[0] = 0;
+    if (node < 0 || node >= dom_count || !name)
+        return 0;
+    DomNode *nd = &dom_nodes[node];
+    const char *t = dom_attr + nd->attr_off;
+    int n = (int)nd->attr_len, pos = 0;
+    char nm[96], vl[1024];
+    for (;;) {
+        int hv = 0;
+        if (!dom_attr_one(t, n, &pos, nm, sizeof(nm), vl, sizeof(vl), &hv))
+            break;
+        if (ci_eqn(nm, (int)strlen(nm), name)) {
+            if (max > 1)
+                attr_decode(vl, (int)strlen(vl), out, max);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int html_dom_has_attr(int node, const char *name)
+{
+    char tmp[4];
+    return html_dom_get_attr(node, name, tmp, 1);
+}
+
+int html_dom_set_attr(int node, const char *name, const char *value)
+{
+    return dom_attr_put(node, name, value ? value : "", 0);
+}
+
+int html_dom_remove_attr(int node, const char *name)
+{
+    return dom_attr_put(node, 0, 0, name);
+}
+
+int html_dom_attr_count(int node)
+{
+    if (node < 0 || node >= dom_count)
+        return 0;
+    DomNode *nd = &dom_nodes[node];
+    const char *t = dom_attr + nd->attr_off;
+    int n = (int)nd->attr_len, pos = 0, count = 0;
+    char nm[96], vl[160];
+    while (dom_attr_one(t, n, &pos, nm, sizeof(nm), vl, sizeof(vl), 0))
+        count++;
+    return count;
+}
+
+int html_dom_attr_at(int node, int index, char *name, int name_max,
+                     char *value, int value_max)
+{
+    if (node < 0 || node >= dom_count)
+        return 0;
+    DomNode *nd = &dom_nodes[node];
+    const char *t = dom_attr + nd->attr_off;
+    int n = (int)nd->attr_len, pos = 0, count = 0;
+    char nm[96], vl[160];
+    for (;;) {
+        int hv = 0;
+        if (!dom_attr_one(t, n, &pos, nm, sizeof(nm), vl, sizeof(vl), &hv))
+            return 0;
+        if (count == index) {
+            int nl = (int)strlen(nm);
+            if (nl > name_max - 1) nl = name_max - 1;
+            for (int k = 0; k < nl; k++) name[k] = nm[k];
+            name[nl] = 0;
+            int dec_n = 0;
+            char dec[256];
+            attr_decode(vl, (int)strlen(vl), dec, sizeof(dec));
+            dec_n = (int)strlen(dec);
+            if (dec_n > value_max - 1) dec_n = value_max - 1;
+            for (int k = 0; k < dec_n; k++) value[k] = dec[k];
+            value[dec_n] = 0;
+            return 1;
+        }
+        count++;
+    }
+}
+
+/* ---- text nodes --------------------------------------------------------- */
+
+static int dom_text_store(int node, const char *s, int len)
+{
+    if (node <= 0 || node >= dom_count || dom_nodes[node].type != DOM_TEXT)
+        return 0;
+    if (len < 0)
+        len = 0;
+    DomNode *nd = &dom_nodes[node];
+    if (nd->text_cap >= (u32)len && nd->text_cap > 0) {
+        for (int i = 0; i < len; i++)
+            dom_text[nd->text_off + (u32)i] = s ? s[i] : 0;
+        nd->text_len = (u32)len;
+        if ((u32)len < nd->text_cap)
+            dom_text[nd->text_off + (u32)len] = 0;
+    } else {
+        if (dom_text_len + len + 1 >= DOM_TEXT_MAX)
+            return 0;
+        u32 off = (u32)dom_text_len;
+        for (int i = 0; i < len; i++)
+            dom_text[dom_text_len++] = s ? s[i] : 0;
+        dom_text[dom_text_len] = 0;
+        nd->text_off = off;
+        nd->text_len = (u32)len;
+        nd->text_cap = (u32)len;
+    }
+    dom_mark_dirty();
+    return 1;
+}
+
+int html_dom_set_text(int node, const char *text, int len)
+{
+    return dom_text_store(node, text, len);
+}
+
+/* ---- tree mutation ------------------------------------------------------ */
+
+static int dom_new_node(int type, const char *tag)
+{
+    if (dom_count >= DOM_MAX)
+        return -1;
+    int idx = dom_count++;
+    DomNode *n = &dom_nodes[idx];
+    memset(n, 0, sizeof(*n));
+    n->parent = DOM_NO_PARENT;
+    n->type = (u8)type;
+    if (type == DOM_ELEM && tag) {
+        int k = 0;
+        while (tag[k] && k < 11) {
+            n->tag[k] = lower_c(tag[k]);
+            k++;
+        }
+        n->tag[k] = 0;
+    }
+    return idx;
+}
+
+static void dom_unlink_node(int node)
+{
+    if (node <= 0 || node >= dom_count)
+        return;
+    DomNode *n = &dom_nodes[node];
+    if (n->parent == DOM_NO_PARENT || n->parent >= dom_count)
+        return;
+    DomNode *p = &dom_nodes[n->parent];
+    if (n->prev_sibling)
+        dom_nodes[n->prev_sibling].next_sibling = n->next_sibling;
+    else if (p->first_child == (u16)node)
+        p->first_child = n->next_sibling;
+    if (n->next_sibling)
+        dom_nodes[n->next_sibling].prev_sibling = n->prev_sibling;
+    else if (p->last_child == (u16)node)
+        p->last_child = n->prev_sibling;
+    n->parent = DOM_NO_PARENT;
+    n->prev_sibling = 0;
+    n->next_sibling = 0;
+}
+
+int html_dom_create(int type, const char *tag)
+{
+    if (type != DOM_ELEM && type != DOM_TEXT)
+        return -1;
+    return dom_new_node(type, tag);
+}
+
+int html_dom_append(int parent, int node)
+{
+    if (parent < 0 || parent >= dom_count || node <= 0 || node >= dom_count)
+        return 0;
+    if (parent == node)
+        return 0;
+    for (int p = parent; p >= 0; ) {
+        if (p == node)
+            return 0;
+        int np = html_dom_parent(p);
+        p = np;
+    }
+    dom_unlink_node(node);
+    DomNode *p = &dom_nodes[parent];
+    DomNode *n = &dom_nodes[node];
+    n->parent = (u16)parent;
+    n->prev_sibling = p->last_child;
+    n->next_sibling = 0;
+    if (p->last_child)
+        dom_nodes[p->last_child].next_sibling = (u16)node;
+    else
+        p->first_child = (u16)node;
+    p->last_child = (u16)node;
+    dom_mark_dirty();
+    return 1;
+}
+
+int html_dom_insert(int parent, int node, int before)
+{
+    if (parent < 0 || parent >= dom_count || node <= 0 || node >= dom_count)
+        return 0;
+    if (before < 0)
+        return html_dom_append(parent, node);
+    if (before == node)
+        return 1;
+    if (before >= dom_count || html_dom_parent(before) != parent)
+        return html_dom_append(parent, node);
+    for (int p = parent; p >= 0; ) {
+        if (p == node)
+            return 0;
+        p = html_dom_parent(p);
+    }
+    dom_unlink_node(node);
+    DomNode *p = &dom_nodes[parent];
+    DomNode *n = &dom_nodes[node];
+    DomNode *b = &dom_nodes[before];
+    n->parent = (u16)parent;
+    n->next_sibling = (u16)before;
+    n->prev_sibling = b->prev_sibling;
+    if (b->prev_sibling)
+        dom_nodes[b->prev_sibling].next_sibling = (u16)node;
+    else
+        p->first_child = (u16)node;
+    b->prev_sibling = (u16)node;
+    dom_mark_dirty();
+    return 1;
+}
+
+int html_dom_remove(int node)
+{
+    if (node <= 0 || node >= dom_count)
+        return 0;
+    dom_unlink_node(node);
+    dom_mark_dirty();
+    return 1;
+}
+
+/* ---- selector matching over the live tree ------------------------------- */
+
+static int dom_child_elem_index(int node)
+{
+    int parent = html_dom_parent(node);
+    if (parent < 0)
+        return 1;
+    int k = 0;
+    for (int c = dom_nodes[parent].first_child; c; c = dom_nodes[c].next_sibling) {
+        if (dom_nodes[c].type != DOM_ELEM)
+            continue;
+        k++;
+        if (c == node)
+            break;
+    }
+    return k > 0 ? k : 1;
+}
+
+static int dom_compound(int node, const char *sel, int n)
+{
+    if (node <= 0 || node >= dom_count || dom_nodes[node].type != DOM_ELEM)
+        return 0;
+    DomNode *nd = &dom_nodes[node];
+    char cls[192], id[64];
+    cls[0] = id[0] = 0;
+    const char *at = dom_attr + nd->attr_off;
+    int an = (int)nd->attr_len;
+    attr_get(at, an, "class", cls, sizeof(cls));
+    attr_get(at, an, "id", id, sizeof(id));
+    return compound_match(sel, n, nd->tag, cls, id, at, an,
+                          dom_child_elem_index(node));
+}
+
+static int dom_prev_elem(int node)
+{
+    int p = html_dom_prev(node);
+    while (p > 0) {
+        if (dom_nodes[p].type == DOM_ELEM)
+            return p;
+        p = html_dom_prev(p);
+    }
+    return -1;
+}
+
+static int dom_next_elem(int node)
+{
+    int p = html_dom_next(node);
+    while (p > 0) {
+        if (dom_nodes[p].type == DOM_ELEM)
+            return p;
+        p = html_dom_next(p);
+    }
+    return -1;
+}
+
+static int dom_sel_one(int node, const char *sel, int n, int depth)
+{
+    if (depth > 128)
+        return 0;
+    int cs[16], cl[16], nc = 0, i = 0;
+    char comb[16];
+    while (i < n && nc < 16) {
+        int had_space = 0;
+        while (i < n && is_space(sel[i])) { i++; had_space = 1; }
+        if (i >= n)
+            break;
+        char c = 0;
+        if (nc > 0) {
+            if (sel[i] == '>' || sel[i] == '+' || sel[i] == '~') {
+                c = sel[i++];
+                while (i < n && is_space(sel[i])) i++;
+            } else {
+                c = had_space ? ' ' : 0;
+            }
+        }
+        if (i >= n)
+            break;
+        int s0 = i, dp = 0;
+        char q = 0;
+        while (i < n) {
+            char ch = sel[i];
+            if (q) {
+                if (ch == q) q = 0;
+                i++;
+                continue;
+            }
+            if (ch == '"' || ch == '\'') { q = ch; i++; continue; }
+            if (ch == '[' || ch == '(') { dp++; i++; continue; }
+            if ((ch == ']' || ch == ')') && dp > 0) { dp--; i++; continue; }
+            if (dp == 0 && (is_space(ch) || ch == '>' || ch == '+' || ch == '~'))
+                break;
+            i++;
+        }
+        comb[nc] = c;
+        cs[nc] = s0;
+        cl[nc] = i - s0;
+        nc++;
+    }
+    if (nc == 0)
+        return 0;
+    if (!dom_compound(node, sel + cs[nc - 1], cl[nc - 1]))
+        return 0;
+    int cur = node;
+    for (int k = nc - 2; k >= 0; k--) {
+        char rel = comb[k + 1];
+        int found = -1;
+        if (rel == '>') {
+            int p = html_dom_parent(cur);
+            if (p > 0 && dom_compound(p, sel + cs[k], cl[k]))
+                found = p;
+        } else if (rel == '+') {
+            int p = dom_prev_elem(cur);
+            if (p > 0 && dom_compound(p, sel + cs[k], cl[k]))
+                found = p;
+        } else if (rel == '~') {
+            for (int p = dom_prev_elem(cur); p > 0; p = dom_prev_elem(p)) {
+                if (dom_compound(p, sel + cs[k], cl[k])) {
+                    found = p;
+                    break;
+                }
+            }
+        } else {
+            for (int p = html_dom_parent(cur); p > 0; p = html_dom_parent(p)) {
+                if (dom_compound(p, sel + cs[k], cl[k])) {
+                    found = p;
+                    break;
+                }
+            }
+        }
+        if (found < 0)
+            return 0;
+        cur = found;
+    }
+    return 1;
+}
+
+int html_dom_matches(int node, const char *sel)
+{
+    if (!sel)
+        return 0;
+    int n = (int)strlen(sel), s = 0, depth = 0;
+    for (int i = 0; i <= n; i++) {
+        if (i < n) {
+            if (sel[i] == '(' || sel[i] == '[') depth++;
+            else if ((sel[i] == ')' || sel[i] == ']') && depth > 0) depth--;
+        }
+        if (i == n || (sel[i] == ',' && depth == 0)) {
+            if (dom_sel_one(node, sel + s, i - s, 0))
+                return 1;
+            s = i + 1;
+        }
+    }
+    return 0;
+}
+
+static void dom_query_rec(int node, const char *sel, int *out, int max,
+                          int *count, int depth)
+{
+    if (depth > 128 || node < 0 || node >= dom_count)
+        return;
+    for (int c = dom_nodes[node].first_child; c; c = dom_nodes[c].next_sibling) {
+        if (dom_nodes[c].type != DOM_ELEM)
+            continue;
+        if (html_dom_matches(c, sel)) {
+            if (out && *count < max)
+                out[*count] = c;
+            (*count)++;
+        }
+        dom_query_rec(c, sel, out, max, count, depth + 1);
+    }
+}
+
+int html_dom_query_list(int root, const char *sel, int *out, int max)
+{
+    if (!sel || !sel[0])
+        return 0;
+    if (root < 0)
+        root = 0;
+    if (root >= dom_count)
+        return 0;
+    int count = 0;
+    dom_query_rec(root, sel, out, max, &count, 0);
+    return count;
+}
+
+int html_dom_query(int root, const char *sel)
+{
+    int out[1];
+    int n = html_dom_query_list(root, sel, out, 1);
+    return n > 0 ? out[0] : -1;
+}
+
+static int dom_attached(int node)
+{
+    for (int p = node; p >= 0; p = dom_nodes[p].parent == DOM_NO_PARENT
+                                    ? -1 : dom_nodes[p].parent)
+        if (p == 0)
+            return 1;
+    return 0;
+}
+
+int html_dom_find_id(const char *id)
+{
+    if (!id || !id[0])
+        return -1;
+    for (int i = 1; i < dom_count; i++) {
+        if (dom_nodes[i].type != DOM_ELEM || !dom_attached(i))
+            continue;
+        char v[256];
+        if (html_dom_get_attr(i, "id", v, sizeof(v)) && str_eq(v, id))
+            return i;
+    }
+    return -1;
+}
+
+int html_dom_find_tag(const char *tag, int nth)
+{
+    if (!tag)
+        return -1;
+    int seen = 0;
+    for (int i = 1; i < dom_count; i++) {
+        if (dom_nodes[i].type != DOM_ELEM || !dom_attached(i))
+            continue;
+        int eq = 1;
+        for (int k = 0; ; k++) {
+            char a = lower_c(tag[k]);
+            char b = dom_nodes[i].tag[k];
+            if (a != b) { eq = 0; break; }
+            if (!a) break;
+        }
+        if (eq) {
+            if (seen == nth || nth < 0)
+                return i;
+            seen++;
+        }
+    }
+    return -1;
+}
+
+int html_dom_find_class(const char *cls, int nth)
+{
+    if (!cls || !cls[0])
+        return -1;
+    int seen = 0;
+    int cl = (int)strlen(cls);
+    for (int i = 1; i < dom_count; i++) {
+        if (dom_nodes[i].type != DOM_ELEM || !dom_attached(i))
+            continue;
+        char v[192];
+        if (html_dom_get_attr(i, "class", v, sizeof(v)) &&
+            class_has(v, cls, cl)) {
+            if (seen == nth || nth < 0)
+                return i;
+            seen++;
+        }
+    }
+    return -1;
+}
+
+/* ---- innerHTML and fragments -------------------------------------------- */
+
+static int dom_html_emit(int node, char *out, int n, int max, int depth)
+{
+    if (depth > 128 || node < 0 || node >= dom_count)
+        return n;
+    DomNode *nd = &dom_nodes[node];
+    if (nd->type == DOM_TEXT) {
+        for (u32 i = 0; i < nd->text_len && n < max - 1; i++) {
+            char c = dom_text[nd->text_off + i];
+            if (c == '&') {
+                if (n + 5 < max) { out[n++]='&'; out[n++]='a'; out[n++]='m'; out[n++]='p'; out[n++]=';'; }
+            } else if (c == '<') {
+                if (n + 4 < max) { out[n++]='&'; out[n++]='l'; out[n++]='t'; out[n++]=';'; }
+            } else if (c == '>') {
+                if (n + 4 < max) { out[n++]='&'; out[n++]='g'; out[n++]='t'; out[n++]=';'; }
+            } else {
+                out[n++] = c;
+            }
+        }
+        return n;
+    }
+    if (nd->type != DOM_ELEM)
+        return n;
+    if (n < max - 1) out[n++] = '<';
+    for (int k = 0; nd->tag[k] && n < max - 1; k++)
+        out[n++] = nd->tag[k];
+    const char *at = dom_attr + nd->attr_off;
+    int al = (int)nd->attr_len;
+    if (al > 0 && n < max - 1) {
+        if (at[0] != ' ')
+            out[n++] = ' ';
+        for (int k = 0; k < al && n < max - 1; k++)
+            out[n++] = at[k];
+    }
+    if (n < max - 1) out[n++] = '>';
+    int is_void = is_void_tag(nd->tag) || str_eq(nd->tag, "input") ||
+                  str_eq(nd->tag, "img") || str_eq(nd->tag, "br") ||
+                  str_eq(nd->tag, "hr");
+    if (!is_void) {
+        for (int c = nd->first_child; c && n < max - 1;
+             c = dom_nodes[c].next_sibling)
+            n = dom_html_emit(c, out, n, max, depth + 1);
+        if (n + 3 < max) {
+            out[n++] = '<'; out[n++] = '/';
+            for (int k = 0; nd->tag[k] && n < max - 1; k++)
+                out[n++] = nd->tag[k];
+            out[n++] = '>';
+        }
+    }
+    return n;
+}
+
+int html_dom_get_html(int node, char *out, int max)
+{
+    if (!out || max <= 0)
+        return 0;
+    out[0] = 0;
+    if (node < 0 || node >= dom_count)
+        return 0;
+    int n = dom_html_emit(node, out, 0, max - 1, 0);
+    out[n] = 0;
+    return n;
+}
+
+int html_dom_get_inner_html(int node, char *out, int max)
+{
+    if (!out || max <= 0)
+        return 0;
+    out[0] = 0;
+    if (node < 0 || node >= dom_count)
+        return 0;
+    int n = 0;
+    for (int c = dom_nodes[node].first_child; c && n < max - 1;
+         c = dom_nodes[c].next_sibling)
+        n = dom_html_emit(c, out, n, max - 1, 0);
+    out[n] = 0;
+    return n;
+}
+
+static void dom_parse_fragment(int parent, const char *src, int len)
+{
+    u16 stk[DOM_DEPTH];
+    int depth = 1;
+    stk[0] = (u16)parent;
+    int i = 0;
+    while (i < len && dom_count < DOM_MAX) {
+        char c = src[i];
+        if (c != '<') {
+            int j = i;
+            while (j < len && src[j] != '<')
+                j++;
+            dom_add_text_chunk(stk[depth - 1], src + i, j - i);
+            i = j;
+            continue;
+        }
+        if (i + 3 < len && src[i + 1] == '!' && src[i + 2] == '-' &&
+            src[i + 3] == '-') {
+            i += 4;
+            while (i + 2 < len && !(src[i] == '-' && src[i + 1] == '-' &&
+                                    src[i + 2] == '>'))
+                i++;
+            i = i + 3 < len ? i + 3 : len;
+            continue;
+        }
+        if (i + 1 < len && src[i + 1] == '!') {
+            while (i < len && src[i] != '>') i++;
+            i++;
+            continue;
+        }
+        if (i + 1 < len && (src[i + 1] == '/' ||
+                            (lower_c(src[i + 1]) >= 'a' &&
+                             lower_c(src[i + 1]) <= 'z'))) {
+            int close = src[i + 1] == '/';
+            int j = i + 1 + (close ? 1 : 0);
+            char name[16];
+            int nn = 0;
+            while (j < len && nn < 15 &&
+                   ((lower_c(src[j]) >= 'a' && lower_c(src[j]) <= 'z') ||
+                    is_digit(src[j]) || src[j] == '-' || src[j] == ':')) {
+                name[nn++] = lower_c(src[j]);
+                j++;
+            }
+            name[nn] = 0;
+            int gt = find_tag_end(src, j, len);
+            if (gt < 0 || gt >= len)
+                gt = len - 1;
+            if (close) {
+                if (nn > 0) {
+                    for (int k = depth - 1; k >= 1; k--) {
+                        if (str_eq(dom_nodes[stk[k]].tag, name)) {
+                            depth = k;
+                            break;
+                        }
+                    }
+                }
+                i = gt + 1;
+                continue;
+            }
+            int selfclose = gt > j && src[gt - 1] == '/';
+            int is_void = is_void_tag(name) || selfclose;
+            if (str_eq(name, "script") || str_eq(name, "style")) {
+                int end = gt + 1;
+                while (end + 2 < len && !(src[end] == '<' && src[end + 1] == '/'))
+                    end++;
+                if (end + 2 < len) {
+                    int g2 = find_tag_end(src, end + 2, len);
+                    i = g2 >= 0 ? g2 + 1 : len;
+                } else {
+                    i = len;
+                }
+                continue;
+            }
+            if (!is_void && is_block_tag(name) && depth > 1) {
+                const char *top = dom_nodes[stk[depth - 1]].tag;
+                if (str_eq(top, "p") || str_eq(top, "li"))
+                    depth--;
+            }
+            int idx = dom_add_node(stk[depth - 1], DOM_ELEM, name, nn);
+            if (idx) {
+                dom_copy_attrs(&dom_nodes[idx], src + j, gt - j);
+                if (!is_void && !str_eq(name, "input") &&
+                    !str_eq(name, "img") && !str_eq(name, "br") &&
+                    !str_eq(name, "hr") && !str_eq(name, "meta") &&
+                    !str_eq(name, "link") && !str_eq(name, "base")) {
+                    if (depth < DOM_DEPTH)
+                        stk[depth++] = (u16)idx;
+                }
+            }
+            i = gt + 1;
+            continue;
+        }
+        i++;
+    }
+}
+
+static void dom_remove_children(int parent)
+{
+    if (parent < 0 || parent >= dom_count)
+        return;
+    int c = dom_nodes[parent].first_child;
+    while (c) {
+        int nxt = dom_nodes[c].next_sibling;
+        dom_unlink_node(c);
+        c = nxt;
+    }
+    dom_nodes[parent].first_child = 0;
+    dom_nodes[parent].last_child = 0;
+}
+
+int html_dom_clear_children(int node)
+{
+    if (node < 0 || node >= dom_count)
+        return 0;
+    dom_remove_children(node);
+    dom_mark_dirty();
+    return 1;
+}
+
+int html_dom_set_html(int node, const char *html, int len)
+{
+    if (node <= 0 || node >= dom_count || dom_nodes[node].type != DOM_ELEM)
+        return 0;
+    dom_remove_children(node);
+    if (html && len > 0)
+        dom_parse_fragment(node, html, len);
+    dom_mark_dirty();
+    return 1;
+}
+
+static int dom_clone_rec(int src, int depth)
+{
+    if (depth > 128 || src < 0 || src >= dom_count)
+        return -1;
+    DomNode *sn = &dom_nodes[src];
+    int copy = dom_new_node(sn->type, sn->tag);
+    if (copy < 0)
+        return -1;
+    DomNode *dn = &dom_nodes[copy];
+    dn->attr_len = sn->attr_len;
+    dn->attr_cap = sn->attr_len;
+    if (sn->attr_len > 0 && dom_attr_len + (int)sn->attr_len + 1 < DOM_ATTR_MAX) {
+        dn->attr_off = (u32)dom_attr_len;
+        for (u32 i = 0; i < sn->attr_len; i++)
+            dom_attr[dom_attr_len++] = dom_attr[sn->attr_off + i];
+        dom_attr[dom_attr_len] = 0;
+    }
+    if (sn->type == DOM_TEXT && sn->text_len > 0) {
+        if (dom_text_len + (int)sn->text_len + 1 < DOM_TEXT_MAX) {
+            dn->text_off = (u32)dom_text_len;
+            dn->text_len = sn->text_len;
+            dn->text_cap = sn->text_len;
+            for (u32 i = 0; i < sn->text_len; i++)
+                dom_text[dom_text_len++] = dom_text[sn->text_off + i];
+            dom_text[dom_text_len] = 0;
+        }
+    }
+    if (sn->type == DOM_ELEM) {
+        for (int c = sn->first_child; c; c = dom_nodes[c].next_sibling) {
+            int cc = dom_clone_rec(c, depth + 1);
+            if (cc > 0) {
+                /* attach directly without the cycle check cost */
+                DomNode *p = &dom_nodes[copy];
+                DomNode *n = &dom_nodes[cc];
+                n->parent = (u16)copy;
+                n->prev_sibling = p->last_child;
+                n->next_sibling = 0;
+                if (p->last_child)
+                    dom_nodes[p->last_child].next_sibling = (u16)cc;
+                else
+                    p->first_child = (u16)cc;
+                p->last_child = (u16)cc;
+            }
+        }
+    }
+    return copy;
+}
+
+int html_dom_clone(int node, int deep)
+{
+    if (node <= 0 || node >= dom_count)
+        return -1;
+    DomNode *sn = &dom_nodes[node];
+    if (!deep) {
+        int copy = dom_new_node(sn->type, sn->tag);
+        if (copy < 0)
+            return -1;
+        DomNode *dn = &dom_nodes[copy];
+        dn->attr_len = sn->attr_len;
+        dn->attr_cap = sn->attr_len;
+        if (sn->attr_len > 0 && dom_attr_len + (int)sn->attr_len + 1 < DOM_ATTR_MAX) {
+            dn->attr_off = (u32)dom_attr_len;
+            for (u32 i = 0; i < sn->attr_len; i++)
+                dom_attr[dom_attr_len++] = dom_attr[sn->attr_off + i];
+            dom_attr[dom_attr_len] = 0;
+        }
+        if (sn->type == DOM_TEXT && sn->text_len > 0 &&
+            dom_text_len + (int)sn->text_len + 1 < DOM_TEXT_MAX) {
+            dn->text_off = (u32)dom_text_len;
+            dn->text_len = sn->text_len;
+            dn->text_cap = sn->text_len;
+            for (u32 i = 0; i < sn->text_len; i++)
+                dom_text[dom_text_len++] = dom_text[sn->text_off + i];
+            dom_text[dom_text_len] = 0;
+        }
+        dom_mark_dirty();
+        return copy;
+    }
+    int copy = dom_clone_rec(node, 0);
+    if (copy >= 0)
+        dom_mark_dirty();
+    return copy;
+}
+
+/* ---- form values -------------------------------------------------------- */
+
+int html_dom_get_value(int node, char *out, int max)
+{
+    if (!out || max <= 0)
+        return 0;
+    out[0] = 0;
+    if (node < 0 || node >= dom_count)
+        return 0;
+    if (dom_val_get((u32)node, out, max))
+        return 1;
+    if (dom_nodes[node].type == DOM_ELEM) {
+        if (html_dom_get_attr(node, "value", out, max))
+            return 1;
+        if (str_eq(dom_nodes[node].tag, "textarea")) {
+            html_dom_all_text(node, out, max);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int html_dom_set_value(int node, const char *value)
+{
+    if (node <= 0 || node >= dom_count)
+        return 0;
+    int len = value ? (int)strlen(value) : 0;
+    dom_val_set((u32)node, value ? value : "", len);
+    for (int i = 0; i < html_page.field_count; i++) {
+        HtmlField *f = &html_page.fields[i];
+        if ((int)f->node != node)
+            continue;
+        int n = len;
+        if (n > (int)sizeof(f->value) - 1)
+            n = (int)sizeof(f->value) - 1;
+        for (int k = 0; k < n; k++)
+            f->value[k] = value[k];
+        f->value[n] = 0;
+        f->len = (u8)n;
+    }
+    return 1;
+}
+
+int html_dom_field_node(int field_index)
+{
+    if (field_index < 0 || field_index >= html_page.field_count)
+        return -1;
+    return (int)html_page.fields[field_index].node;
+}
+
+int html_dom_box(int node, int *x, int *y, int *w, int *h)
+{
+    if (dom_dirty)
+        html_relayout(html_page.width);
+    if (node < 0 || node >= dom_count)
+        return 0;
+    if (dom_bw[node] <= 0 || dom_bh[node] <= 0)
+        return 0;
+    if (x) *x = (int)dom_bx[node];
+    if (y) *y = (int)dom_by[node];
+    if (w) *w = (int)dom_bw[node];
+    if (h) *h = (int)dom_bh[node];
+    return 1;
+}
+
+static int dom_node_connected(int node)
+{
+    int p = node;
+    for (int guard = 0; guard < 256; guard++) {
+        if (p == 0)
+            return 1;
+        p = html_dom_parent(p);
+        if (p < 0)
+            return 0;
+    }
+    return 0;
+}
+
+int html_dom_hit(int px, int py)
+{
+    if (dom_dirty)
+        html_relayout(html_page.width);
+    int best = -1, best_area = 0x7fffffff, best_depth = -1;
+    for (int i = 1; i < dom_count; i++) {
+        if (dom_nodes[i].type != DOM_ELEM)
+            continue;
+        if (dom_bw[i] <= 0 || dom_bh[i] <= 0)
+            continue;
+        if (px < dom_bx[i] || py < dom_by[i] ||
+            px >= dom_bx[i] + dom_bw[i] || py >= dom_by[i] + dom_bh[i])
+            continue;
+        if (!dom_node_connected(i))
+            continue;
+        int depth = 0;
+        for (int p = html_dom_parent(i); p > 0; p = html_dom_parent(p))
+            depth++;
+        int area = (int)dom_bw[i] * (int)dom_bh[i];
+        if (depth > best_depth || (depth == best_depth && area < best_area)) {
+            best_depth = depth;
+            best_area = area;
+            best = i;
+        }
+    }
+    return best;
+}
+
+void html_relayout(int width)
+{
+    if (width < 1)
+        width = 1;
+    memset(&html_page, 0, sizeof(html_page));
+    sp = 0;
+    cur_y = 0;
+    pending_gap = 0;
+    cur_block = 0;
+    word_len = 0;
+    pending_space = 0;
+    line_runs = 0;
+    line_w = 0;
+    line_h = 0;
+    line_ascent = 0;
+    line_first = 0;
+    line_y = 0;
+    line_avail = 0;
+    line_x0 = 0;
+    line_align = 0;
+    line_block = 0;
+    overflow = 0;
+    g_in_head = 0;
+    hidden_depth = 0;
+    g_skip_to = -1;
+    css_var_count = 0;
+    g_new_attr_off = -1;
+    g_new_attr_len = 0;
+    g_new_child_idx = 1;
+    g_new_var_mark = 0;
+    flow_set = 0;
+    flow_x0 = flow_w = flow_block = 0;
+    lay_dry = 0;
+    line_open = 0;
+    line_atom = 0;
+    dom_dirty = 0;
+    for (int i = 0; i < dom_count; i++) {
+        dom_bx[i] = 0; dom_by[i] = 0; dom_bw[i] = 0; dom_bh[i] = 0;
+    }
+    html_page.width = width;
+    W_REF = width;
+    VW_REF = width;
+    VH_REF = 800;
+    dom_layout(width);
 }

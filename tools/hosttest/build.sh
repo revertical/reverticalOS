@@ -11,8 +11,8 @@ $CC -O2 -std=gnu11 -Wall -Wextra -Wno-unused-parameter \
 
 # The JavaScript engine is pure C apart from a few kernel calls, so it runs
 # against stubs on the host as well.
-$CC -O1 -std=gnu11 -Ikernel -o build/js_test \
-    tools/hosttest/js_test.c kernel/js.c
+$CC -O1 -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Ikernel -Ilibs/gfx \
+    -o build/js_test tools/hosttest/js_test.c kernel/js.c kernel/html.c -lm
 ./build/js_test
 
 # The HTML + CSS engine runs the same way: display and resources are stubbed.

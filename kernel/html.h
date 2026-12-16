@@ -91,6 +91,7 @@ typedef struct {
     char name[32];
     char value[72];
     char action[HTML_URL_MAX];   /* the form's action, as written */
+    u32 node;                    /* owning DOM node, 0 = none */
 } HtmlField;
 
 typedef struct {
@@ -141,5 +142,63 @@ int  html_hit_link(int px, int py);
 const char *html_link_url(int index);
 /* 0-based index of the text field under a point, or -1. */
 int  html_field_at(int px, int py);
+
+/* ---- live DOM (Stage 3) -------------------------------------------------
+   The document parsed by html_layout() stays available to the JavaScript
+   engine.  Nodes are small integer handles; -1 means "none".  Every mutator
+   marks the layout dirty so the browser repaints on the next pass. */
+
+#define HTML_DOM_DOC      0
+#define HTML_DOM_ELEMENT  1
+#define HTML_DOM_TEXT     2
+
+int  html_dom_count(void);
+int  html_dom_type(int node);
+int  html_dom_parent(int node);          /* -1 for document or detached */
+int  html_dom_first_child(int node);
+int  html_dom_last_child(int node);
+int  html_dom_next(int node);
+int  html_dom_prev(int node);
+const char *html_dom_tag(int node);      /* element tag, "" otherwise */
+int  html_dom_text(int node, char *out, int max);
+int  html_dom_all_text(int node, char *out, int max);
+int  html_dom_child_count(int node);
+int  html_dom_elem_children(int node, int *out, int max);
+
+int  html_dom_get_attr(int node, const char *name, char *out, int max);
+int  html_dom_has_attr(int node, const char *name);
+int  html_dom_set_attr(int node, const char *name, const char *value);
+int  html_dom_remove_attr(int node, const char *name);
+int  html_dom_attr_count(int node);
+int  html_dom_attr_at(int node, int index, char *name, int name_max,
+                      char *value, int value_max);
+
+int  html_dom_find_id(const char *id);
+int  html_dom_find_tag(const char *tag, int nth);
+int  html_dom_find_class(const char *cls, int nth);
+int  html_dom_query(int root, const char *selector);
+int  html_dom_query_list(int root, const char *selector, int *out, int max);
+int  html_dom_matches(int node, const char *selector);
+
+int  html_dom_create(int type, const char *tag);      /* detached node */
+int  html_dom_append(int parent, int node);
+int  html_dom_insert(int parent, int node, int before);
+int  html_dom_remove(int node);
+int  html_dom_set_text(int node, const char *text, int len);
+int  html_dom_set_html(int node, const char *html, int len);
+int  html_dom_get_html(int node, char *out, int max);
+int  html_dom_get_inner_html(int node, char *out, int max);
+int  html_dom_clear_children(int node);
+int  html_dom_clone(int node, int deep);
+
+int  html_dom_get_value(int node, char *out, int max);
+int  html_dom_set_value(int node, const char *value);
+int  html_dom_field_node(int field_index);
+int  html_dom_box(int node, int *x, int *y, int *w, int *h);
+int  html_dom_hit(int px, int py);
+
+void html_relayout(int width);
+int  html_dom_dirty(void);
+void html_dom_clear_dirty(void);
 
 #endif

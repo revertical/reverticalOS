@@ -1118,9 +1118,9 @@ flattened to text:
   at 8 KiB, and reading stops as soon as `Content-Length` or the chunk
   terminator is satisfied
 
-Every table is capped (160 KiB DOM text, 8,192 DOM nodes, 16,384 runs,
-4,096 lines, 640 block boxes, 192 images and 3,072 CSS rules), so a hostile
-page cannot exhaust memory. `about:` pages keep the simple text
+Every table is capped (320 KiB DOM text and attributes, 12,288 DOM nodes,
+16,384 runs, 4,096 lines, 640 block boxes, 192 images and 3,072 CSS rules),
+so a hostile page cannot exhaust memory. `about:` pages keep the simple text
 renderer. `https://` addresses use the TLS 1.2 client described above.
 
 ### JavaScript and WebSocket
@@ -1147,11 +1147,23 @@ navigation frees the whole page's objects, environments and closures at once.
   `forEach`, `map`), `Math` (`abs`, `floor`, `ceil`, `round`, `sqrt`, `pow`,
   `min`, `max`, `random`), `JSON.stringify`, `parseInt`, `isNaN`,
   `setTimeout`, `setInterval`, `clearTimeout`/`clearInterval` and `console`
-- DOM-lite: `document.getElementById` (by id or name), `querySelector('#id')`,
-  `createElement`, and on an element `value`, `textContent`, `innerHTML`,
-  `id`, `name`, `style` and `addEventListener`. A text field's `value` reads
-  and writes the box the browser paints, and `click`, `input` and `submit`
-  listeners fire when the user types in it, presses Enter or tabs into it.
+- a live DOM binding over the page's document tree: `document.documentElement`,
+  `head`, `body`, `title`, `activeElement`, `createElement`/`createElementNS`,
+  `createTextNode`, `createDocumentFragment`, `querySelector`/`All`,
+  `getElementById`, `getElementsByClassName`/`TagName`/`Name`, and on every
+  node `parentNode`/`Element`, `children`/`childNodes`, sibling and first/last
+  getters, `textContent`, `innerHTML`/`outerHTML`, attributes, `classList`,
+  `dataset`, inline `style` (including `setProperty`), `value`, `checked`,
+  `disabled`, `getBoundingClientRect`, `offset*`/`client*` sizes, tree
+  mutation (`append`/`prepend`/`before`/`after`/`replaceWith`/`replaceChildren`/
+  `insertBefore`/`cloneNode`/`remove`), selector matching (`matches`/`closest`,
+  including combinators, `:nth-child`, `:not`, `:is` and attribute selectors)
+  and focus/click/submit helpers
+- events bubble through the tree to `document` and `window`, with capture and
+  `once` listener options, `on<type>` handler properties, `preventDefault`,
+  `stopPropagation`, and `DOMContentLoaded`/`load` fired after page scripts
+- inline scripts marked as non-JavaScript (`text/plain` data islands, JSON)
+  are skipped; script text is collected up to 1 MiB per page
 
 Timers and sockets are pumped from the desktop loop (`js_pump`), never from an
 interrupt, so a script cannot stall the pointer. Loops are capped at a million

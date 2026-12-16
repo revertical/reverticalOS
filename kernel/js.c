@@ -124,7 +124,11 @@ enum {
     KJ_FUNC,
     KJ_ELEMENT,
     KJ_WS,
-    KJ_DOC
+    KJ_DOC,
+    KJ_STYLE,
+    KJ_CLASSLIST,
+    KJ_DATASET,
+    KJ_WINDOW
 };
 
 typedef JsVal (*JsNative)(JsVal thisv, JsVal *args, int argc);
@@ -1760,8 +1764,13 @@ static void json_emit(JsVal v, char *out, int *n, int max, int depth)
         } else {
             out[(*n)++] = '{';
             out[*n] = 0;
+            JsProp *plist[128];
+            int pn = 0;
+            for (JsProp *p = o->props; p && pn < 128; p = p->next)
+                plist[pn++] = p;
             int first = 1;
-            for (JsProp *p = o->props; p && *n < max - 2; p = p->next) {
+            for (int pi = pn - 1; pi >= 0 && *n < max - 2; pi--) {
+                JsProp *p = plist[pi];
                 if (!first) out[(*n)++] = ',';
                 first = 0;
                 json_str(p->name, (int)strlen(p->name), out, n, max);
@@ -1788,13 +1797,2394 @@ static JsVal n_json_stringify(JsVal t, JsVal *a, int c)
     return v_str(buf);
 }
 
-/* ---- property access ---------------------------------------------------- */
+/* ---- host state shared with the DOM section ---------------------------- */
 static JsVal n_ws_send(JsVal thisv, JsVal *args, int argc);
 static JsVal n_ws_close(JsVal thisv, JsVal *args, int argc);
-static JsVal n_elem_add_event(JsVal thisv, JsVal *args, int argc);
-static JsVal n_doc_getbyid(JsVal thisv, JsVal *args, int argc);
-static JsVal n_doc_create(JsVal thisv, JsVal *args, int argc);
-static JsVal n_doc_query(JsVal thisv, JsVal *args, int argc);
+
+/* ========================================================================= */
+/*  Stage 3: live DOM binding to the document tree in html.c                 */
+/* ========================================================================= */
+static int node_tag_is_frag(int node);
+static JsVal n_elem_get_attr(JsVal, JsVal *, int);
+static JsVal n_elem_set_attr(JsVal, JsVal *, int);
+static JsVal n_elem_remove_attr(JsVal, JsVal *, int);
+static JsVal n_elem_has_attr(JsVal, JsVal *, int);
+static JsVal n_elem_toggle_attr(JsVal, JsVal *, int);
+static JsVal n_elem_attr_names(JsVal, JsVal *, int);
+static JsVal n_elem_append_child(JsVal, JsVal *, int);
+static JsVal n_elem_insert_before(JsVal, JsVal *, int);
+static JsVal n_elem_remove_child(JsVal, JsVal *, int);
+static JsVal n_elem_replace_child(JsVal, JsVal *, int);
+static JsVal n_elem_clone(JsVal, JsVal *, int);
+static JsVal n_elem_contains(JsVal, JsVal *, int);
+static JsVal n_elem_append_many(JsVal, JsVal *, int);
+static JsVal n_elem_prepend_many(JsVal, JsVal *, int);
+static JsVal n_elem_remove(JsVal, JsVal *, int);
+static JsVal n_elem_replace_with(JsVal, JsVal *, int);
+static JsVal n_elem_before(JsVal, JsVal *, int);
+static JsVal n_elem_after(JsVal, JsVal *, int);
+static JsVal n_elem_replace_children(JsVal, JsVal *, int);
+static JsVal n_elem_query(JsVal, JsVal *, int);
+static JsVal n_elem_query_all(JsVal, JsVal *, int);
+static JsVal n_elem_get_by_class(JsVal, JsVal *, int);
+static JsVal n_elem_get_by_tag(JsVal, JsVal *, int);
+static JsVal n_elem_closest(JsVal, JsVal *, int);
+static JsVal n_elem_matches(JsVal, JsVal *, int);
+static JsVal n_elem_rect(JsVal, JsVal *, int);
+static JsVal n_elem_add_event(JsVal, JsVal *, int);
+static JsVal n_elem_remove_event(JsVal, JsVal *, int);
+static JsVal n_elem_dispatch_event(JsVal, JsVal *, int);
+static JsVal n_elem_click(JsVal, JsVal *, int);
+static JsVal n_elem_focus(JsVal, JsVal *, int);
+static JsVal n_elem_blur(JsVal, JsVal *, int);
+static JsVal n_elem_noop(JsVal, JsVal *, int);
+static JsVal n_elem_submit(JsVal, JsVal *, int);
+static JsVal n_elem_get_context(JsVal, JsVal *, int);
+static JsVal n_elem_to_data_url(JsVal, JsVal *, int);
+static JsVal n_elem_null_method(JsVal, JsVal *, int);
+static JsVal n_doc_getbyid(JsVal, JsVal *, int);
+static JsVal n_doc_create(JsVal, JsVal *, int);
+static JsVal n_doc_create_ns(JsVal, JsVal *, int);
+static JsVal n_doc_create_text(JsVal, JsVal *, int);
+static JsVal n_doc_create_frag(JsVal, JsVal *, int);
+static JsVal n_doc_create_comment(JsVal, JsVal *, int);
+static JsVal n_doc_query(JsVal, JsVal *, int);
+static JsVal n_doc_query_all(JsVal, JsVal *, int);
+static JsVal n_doc_get_by_class(JsVal, JsVal *, int);
+static JsVal n_doc_get_by_tag(JsVal, JsVal *, int);
+static JsVal n_doc_get_by_name(JsVal, JsVal *, int);
+static JsVal n_style_set_property(JsVal, JsVal *, int);
+static JsVal n_style_get_property(JsVal, JsVal *, int);
+static JsVal n_style_remove_property(JsVal, JsVal *, int);
+static JsVal n_cls_add(JsVal, JsVal *, int);
+static JsVal n_cls_remove(JsVal, JsVal *, int);
+static JsVal n_cls_contains(JsVal, JsVal *, int);
+static JsVal n_cls_toggle(JsVal, JsVal *, int);
+static JsVal n_cls_replace(JsVal, JsVal *, int);
+static JsVal n_cls_item(JsVal, JsVal *, int);
+static JsVal n_true_method(JsVal, JsVal *, int);
+static JsVal n_false_method(JsVal, JsVal *, int);
+static JsVal n_perf_now(JsVal, JsVal *, int);
+static JsVal n_event_prevent(JsVal, JsVal *, int);
+static JsVal n_event_stop(JsVal, JsVal *, int);
+static JsVal n_event_stop_imm(JsVal, JsVal *, int);
+static JsVal n_event_path(JsVal, JsVal *, int);
+static void dispatch_event(int node, const char *type, int bubbles);
+static void dispatch_event_obj(int node, const char *type, JsVal ev, int bubbles);
+
+#define JS_DOM_CACHE_MAX 16384
+
+typedef struct JsListener {
+    int node;
+    char type[32];
+    u8 capture;
+    u8 once;
+    JsVal fn;
+    struct JsListener *next;
+} JsListener;
+
+static JsListener *listeners;
+static JsEnv *globals;
+
+static JsObj *dom_cache[JS_DOM_CACHE_MAX];
+static JsObj *dom_doc_obj;
+static JsObj *dom_win_obj;
+static int dom_focus_node;
+
+static char dom_tmp[8192];
+static char dom_html_buf[32768];
+static char dom_style_buf[4096];
+static char dom_cls_buf[1024];
+static int dom_qbuf[1024];
+
+static int dom_ws(char c)
+{
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
+}
+
+static char dom_lower(char c)
+{
+    return c >= 'A' && c <= 'Z' ? (char)(c + 32) : c;
+}
+
+static char dom_upper(char c)
+{
+    return c >= 'a' && c <= 'z' ? (char)(c - 32) : c;
+}
+
+static int dom_streq(const char *a, const char *b)
+{
+    return strcmp(a, b) == 0;
+}
+
+static int dom_ci_eq(const char *a, const char *b)
+{
+    while (*a && dom_lower(*a) == dom_lower(*b)) {
+        a++;
+        b++;
+    }
+    return dom_lower(*a) == dom_lower(*b);
+}
+
+static void dom_copy_n(char *dst, const char *src, int n)
+{
+    int i = 0;
+    if (!dst || n <= 0)
+        return;
+    if (src)
+        while (src[i] && i < n - 1) {
+            dst[i] = src[i];
+            i++;
+        }
+    dst[i] = 0;
+}
+
+static int dom_type_of(int node)
+{
+    int t = html_dom_type(node);
+    if (t < 0)
+        return -1;
+    if (t == 0)
+        return 9;
+    if (t == 2)
+        return 3;
+    if (node_tag_is_frag(node))
+        return 11;
+    return 1;
+}
+
+static int node_tag_is_frag(int node)
+{
+    return html_dom_type(node) == 1 && dom_streq(html_dom_tag(node), "#fragment");
+}
+
+static void dom_attr_str(int node, const char *name, char *out, int max)
+{
+    if (!out || max <= 0)
+        return;
+    out[0] = 0;
+    if (html_dom_type(node) == 1)
+        html_dom_get_attr(node, name, out, max);
+}
+
+static JsVal make_array_val(void)
+{
+    JsObj *a = mk_obj(KJ_ARRAY);
+    return v_obj(a);
+}
+
+static void array_put(JsVal a, JsVal v)
+{
+    if (a.t != JV_OBJ || !a.u.o || a.u.o->kind != KJ_ARRAY)
+        return;
+    int idx = a.u.o->arr_len;
+    set_index(a, idx, v);
+}
+
+static JsVal dom_mk_node(int node)
+{
+    if (node < 0 || html_dom_type(node) < 0)
+        return v_null();
+    if (node == 0)
+        return dom_doc_obj ? v_obj(dom_doc_obj) : v_null();
+    if (node >= JS_DOM_CACHE_MAX)
+        return v_null();
+    JsObj *o = dom_cache[node];
+    if (!o) {
+        o = mk_obj(KJ_ELEMENT);
+        if (!o)
+            return v_null();
+        o->index = node;
+        dom_cache[node] = o;
+    }
+    return v_obj(o);
+}
+
+static JsVal dom_self_value(int node)
+{
+    if (node < 0)
+        return dom_win_obj ? v_obj(dom_win_obj) : v_null();
+    return dom_mk_node(node);
+}
+
+/* ---- inline style helpers ------------------------------------------------- */
+
+static int dom_camel_to_kebab(const char *in, char *out, int max)
+{
+    int n = 0;
+    if (!in || !in[0] || max < 2)
+        return 0;
+    if (in[0] == '-' && in[1] == '-') {
+        while (in[n] && n < max - 1) {
+            out[n] = in[n];
+            n++;
+        }
+        out[n] = 0;
+        return n;
+    }
+    if (strcmp(in, "cssFloat") == 0) {
+        dom_copy_n(out, "float", max);
+        return 5;
+    }
+    for (int i = 0; in[i] && n < max - 2; i++) {
+        char c = in[i];
+        if (c >= 'A' && c <= 'Z') {
+            if (n > 0)
+                out[n++] = '-';
+            out[n++] = (char)(c + 32);
+        } else if (c == '_') {
+            out[n++] = '-';
+        } else {
+            out[n++] = c;
+        }
+    }
+    out[n] = 0;
+    return n;
+}
+
+static void dom_trim_range(const char *s, int *a, int *b)
+{
+    while (*a < *b && dom_ws(s[*a]))
+        (*a)++;
+    while (*b > *a && dom_ws(s[*b - 1]))
+        (*b)--;
+}
+
+static int dom_style_get(int node, const char *prop, char *out, int max)
+{
+    if (!out || max <= 0)
+        return 0;
+    out[0] = 0;
+    if (html_dom_type(node) != 1)
+        return 0;
+    char css[2048];
+    if (!html_dom_get_attr(node, "style", css, sizeof(css)))
+        return 0;
+    int len = (int)strlen(css);
+    int i = 0;
+    while (i < len) {
+        int s = i;
+        while (i < len && css[i] != ';')
+            i++;
+        int e = i;
+        if (i < len && css[i] == ';')
+            i++;
+        int c = s;
+        while (c < e && css[c] != ':')
+            c++;
+        if (c >= e)
+            continue;
+        int na = s, nb = c;
+        dom_trim_range(css, &na, &nb);
+        int pn = nb - na;
+        if (pn != (int)strlen(prop))
+            continue;
+        int eq = 1;
+        for (int k = 0; k < pn; k++)
+            if (dom_lower(css[na + k]) != dom_lower(prop[k])) {
+                eq = 0;
+                break;
+            }
+        if (!eq)
+            continue;
+        int va = c + 1, vb = e;
+        dom_trim_range(css, &va, &vb);
+        int vn = vb - va;
+        if (vn > max - 1)
+            vn = max - 1;
+        for (int k = 0; k < vn; k++)
+            out[k] = css[va + k];
+        out[vn] = 0;
+        return 1;
+    }
+    return 0;
+}
+
+static int dom_style_remove(int node, const char *prop);
+
+static int dom_style_set(int node, const char *prop, const char *value)
+{
+    if (html_dom_type(node) != 1 || !prop || !prop[0])
+        return 0;
+    int vl = value ? (int)strlen(value) : 0;
+    if (vl == 0)
+        return dom_style_remove(node, prop);
+    char old[2048];
+    if (!html_dom_get_attr(node, "style", old, sizeof(old)))
+        old[0] = 0;
+    int on = (int)strlen(old);
+    int outn = 0;
+    int i = 0;
+    int replaced = 0;
+    dom_style_buf[0] = 0;
+    while (i < on) {
+        int s = i;
+        while (i < on && old[i] != ';')
+            i++;
+        int e = i;
+        if (i < on && old[i] == ';')
+            i++;
+        int c = s;
+        while (c < e && old[c] != ':')
+            c++;
+        if (c < e) {
+            int na = s, nb = c;
+            dom_trim_range(old, &na, &nb);
+            int pn = nb - na;
+            int eq = pn == (int)strlen(prop);
+            for (int k = 0; eq && k < pn; k++)
+                if (dom_lower(old[na + k]) != dom_lower(prop[k]))
+                    eq = 0;
+            if (eq) {
+                replaced = 1;
+                continue;
+            }
+        } else {
+            int na = s, nb = e;
+            dom_trim_range(old, &na, &nb);
+            if (na >= nb)
+                continue;
+        }
+        if (outn > 0 && outn < (int)sizeof(dom_style_buf) - 1)
+            dom_style_buf[outn++] = ';';
+        for (int k = s; k < e && outn < (int)sizeof(dom_style_buf) - 1; k++)
+            dom_style_buf[outn++] = old[k];
+    }
+    (void)replaced;
+    if (outn > 0 && outn < (int)sizeof(dom_style_buf) - 1)
+        dom_style_buf[outn++] = ';';
+    int pl = (int)strlen(prop);
+    for (int k = 0; k < pl && outn < (int)sizeof(dom_style_buf) - 2; k++)
+        dom_style_buf[outn++] = prop[k];
+    if (outn < (int)sizeof(dom_style_buf) - 2)
+        dom_style_buf[outn++] = ':';
+    for (int k = 0; k < vl && outn < (int)sizeof(dom_style_buf) - 2; k++)
+        dom_style_buf[outn++] = value[k];
+    dom_style_buf[outn] = 0;
+    html_dom_set_attr(node, "style", dom_style_buf);
+    return 1;
+}
+
+static int dom_style_remove(int node, const char *prop)
+{
+    if (html_dom_type(node) != 1 || !prop)
+        return 0;
+    char old[2048];
+    if (!html_dom_get_attr(node, "style", old, sizeof(old)))
+        return 0;
+    int on = (int)strlen(old);
+    int outn = 0, i = 0;
+    dom_style_buf[0] = 0;
+    while (i < on) {
+        int s = i;
+        while (i < on && old[i] != ';')
+            i++;
+        int e = i;
+        if (i < on && old[i] == ';')
+            i++;
+        int c = s;
+        while (c < e && old[c] != ':')
+            c++;
+        if (c < e) {
+            int na = s, nb = c;
+            dom_trim_range(old, &na, &nb);
+            int pn = nb - na;
+            int eq = pn == (int)strlen(prop);
+            for (int k = 0; eq && k < pn; k++)
+                if (dom_lower(old[na + k]) != dom_lower(prop[k]))
+                    eq = 0;
+            if (eq)
+                continue;
+        } else {
+            int na = s, nb = e;
+            dom_trim_range(old, &na, &nb);
+            if (na >= nb)
+                continue;
+        }
+        if (outn > 0 && outn < (int)sizeof(dom_style_buf) - 1)
+            dom_style_buf[outn++] = ';';
+        for (int k = s; k < e && outn < (int)sizeof(dom_style_buf) - 1; k++)
+            dom_style_buf[outn++] = old[k];
+    }
+    dom_style_buf[outn] = 0;
+    html_dom_set_attr(node, "style", dom_style_buf);
+    return 1;
+}
+
+/* ---- classList helpers ---------------------------------------------------- */
+
+static int dom_cls_has(const char *list, const char *cls)
+{
+    if (!list || !cls || !cls[0])
+        return 0;
+    int cl = (int)strlen(cls);
+    int i = 0;
+    while (list[i]) {
+        while (list[i] && dom_ws(list[i]))
+            i++;
+        int s = i;
+        while (list[i] && !dom_ws(list[i]))
+            i++;
+        int n = i - s;
+        if (n == cl) {
+            int eq = 1;
+            for (int k = 0; k < n; k++)
+                if (list[s + k] != cls[k]) {
+                    eq = 0;
+                    break;
+                }
+            if (eq)
+                return 1;
+        }
+    }
+    return 0;
+}
+
+static int dom_cls_add(int node, const char *cls)
+{
+    if (!cls || !cls[0])
+        return 0;
+    dom_attr_str(node, "class", dom_cls_buf, sizeof(dom_cls_buf));
+    if (dom_cls_has(dom_cls_buf, cls))
+        return 0;
+    int n = (int)strlen(dom_cls_buf);
+    if (n > 0 && n < (int)sizeof(dom_cls_buf) - 2)
+        dom_cls_buf[n++] = ' ';
+    int cl = (int)strlen(cls);
+    for (int i = 0; i < cl && n < (int)sizeof(dom_cls_buf) - 1; i++)
+        dom_cls_buf[n++] = cls[i];
+    dom_cls_buf[n] = 0;
+    html_dom_set_attr(node, "class", dom_cls_buf);
+    return 1;
+}
+
+static int dom_cls_remove(int node, const char *cls)
+{
+    if (!cls || !cls[0])
+        return 0;
+    dom_attr_str(node, "class", dom_cls_buf, sizeof(dom_cls_buf));
+    if (!dom_cls_has(dom_cls_buf, cls))
+        return 0;
+    char src[1024];
+    dom_copy_n(src, dom_cls_buf, sizeof(src));
+    int outn = 0;
+    int i = 0;
+    while (src[i]) {
+        while (src[i] && dom_ws(src[i]))
+            i++;
+        int s = i;
+        while (src[i] && !dom_ws(src[i]))
+            i++;
+        int n = i - s;
+        if (n <= 0)
+            break;
+        if (n == (int)strlen(cls)) {
+            int eq = 1;
+            for (int k = 0; k < n; k++)
+                if (src[s + k] != cls[k]) {
+                    eq = 0;
+                    break;
+                }
+            if (eq)
+                continue;
+        }
+        if (outn > 0)
+            dom_cls_buf[outn++] = ' ';
+        for (int k = 0; k < n; k++)
+            dom_cls_buf[outn++] = src[s + k];
+    }
+    dom_cls_buf[outn] = 0;
+    html_dom_set_attr(node, "class", dom_cls_buf);
+    return 1;
+}
+
+static JsVal n_cls_add(JsVal thisv, JsVal *args, int argc)
+{
+    if (thisv.t != JV_OBJ || !thisv.u.o)
+        return v_undef();
+    int node = thisv.u.o->index;
+    for (int i = 0; i < argc; i++) {
+        JsVal s = to_strv(args[i]);
+        if (s.t == JV_STR && s.u.s)
+            dom_cls_add(node, s.u.s->s);
+    }
+    return v_undef();
+}
+
+static JsVal n_cls_remove(JsVal thisv, JsVal *args, int argc)
+{
+    if (thisv.t != JV_OBJ || !thisv.u.o)
+        return v_undef();
+    int node = thisv.u.o->index;
+    for (int i = 0; i < argc; i++) {
+        JsVal s = to_strv(args[i]);
+        if (s.t == JV_STR && s.u.s)
+            dom_cls_remove(node, s.u.s->s);
+    }
+    return v_undef();
+}
+
+static JsVal n_cls_contains(JsVal thisv, JsVal *args, int argc)
+{
+    if (thisv.t != JV_OBJ || !thisv.u.o)
+        return v_bool(0);
+    int node = thisv.u.o->index;
+    JsVal s = to_strv(arg(args, argc, 0));
+    if (s.t != JV_STR || !s.u.s)
+        return v_bool(0);
+    dom_attr_str(node, "class", dom_cls_buf, sizeof(dom_cls_buf));
+    return v_bool(dom_cls_has(dom_cls_buf, s.u.s->s));
+}
+
+static JsVal n_cls_toggle(JsVal thisv, JsVal *args, int argc)
+{
+    if (thisv.t != JV_OBJ || !thisv.u.o)
+        return v_bool(0);
+    int node = thisv.u.o->index;
+    JsVal s = to_strv(arg(args, argc, 0));
+    if (s.t != JV_STR || !s.u.s)
+        return v_bool(0);
+    dom_attr_str(node, "class", dom_cls_buf, sizeof(dom_cls_buf));
+    int has = dom_cls_has(dom_cls_buf, s.u.s->s);
+    if (argc > 1) {
+        int want = truthy(args[1]);
+        if (want && !has) dom_cls_add(node, s.u.s->s);
+        else if (!want && has) dom_cls_remove(node, s.u.s->s);
+        return v_bool(want);
+    }
+    if (has) {
+        dom_cls_remove(node, s.u.s->s);
+        return v_bool(0);
+    }
+    dom_cls_add(node, s.u.s->s);
+    return v_bool(1);
+}
+
+static JsVal n_cls_replace(JsVal thisv, JsVal *args, int argc)
+{
+    if (thisv.t != JV_OBJ || !thisv.u.o)
+        return v_bool(0);
+    int node = thisv.u.o->index;
+    JsVal a = to_strv(arg(args, argc, 0));
+    JsVal b = to_strv(arg(args, argc, 1));
+    if (a.t != JV_STR || !a.u.s || b.t != JV_STR || !b.u.s)
+        return v_bool(0);
+    dom_attr_str(node, "class", dom_cls_buf, sizeof(dom_cls_buf));
+    if (!dom_cls_has(dom_cls_buf, a.u.s->s))
+        return v_bool(0);
+    dom_cls_remove(node, a.u.s->s);
+    dom_cls_add(node, b.u.s->s);
+    return v_bool(1);
+}
+
+static JsVal n_cls_item(JsVal thisv, JsVal *args, int argc)
+{
+    if (thisv.t != JV_OBJ || !thisv.u.o)
+        return v_null();
+    int node = thisv.u.o->index;
+    int want = (int)to_num(arg(args, argc, 0));
+    dom_attr_str(node, "class", dom_cls_buf, sizeof(dom_cls_buf));
+    int i = 0, idx = 0;
+    while (dom_cls_buf[i]) {
+        while (dom_cls_buf[i] && dom_ws(dom_cls_buf[i]))
+            i++;
+        int s = i;
+        while (dom_cls_buf[i] && !dom_ws(dom_cls_buf[i]))
+            i++;
+        int n = i - s;
+        if (n <= 0)
+            break;
+        if (idx == want)
+            return v_str_len(dom_cls_buf + s, n);
+        idx++;
+    }
+    return v_null();
+}
+
+/* ---- element property access ---------------------------------------------- */
+
+static const char *const dom_attr_props[] = {
+    "href", "src", "alt", "title", "name", "type", "placeholder",
+    "min", "max", "step", "pattern", "action", "method", "target",
+    "rel", "download", "accept", "autocomplete", "dir", "lang", "role",
+    "slot", "label", "list", "form", "for", "htmlFor", "colSpan",
+    "rowSpan", "tabIndex", "spellcheck", "inputMode", "enterKeyHint",
+    "xmlns", "viewBox", "d", "fill", "stroke", "strokeWidth",
+    0
+};
+
+static const char *const dom_bool_props[] = {
+    "checked", "disabled", "selected", "multiple", "required", "readOnly",
+    "autofocus", "hidden", "open", "controls", "loop", "muted", "autoplay",
+    "playsInline", "defaultChecked", "defaultSelected", "noValidate",
+    "draggable", "contentEditable",
+    0
+};
+
+static const char *dom_attr_for_prop(const char *name)
+{
+    if (strcmp(name, "htmlFor") == 0) return "for";
+    if (strcmp(name, "readOnly") == 0) return "readonly";
+    if (strcmp(name, "tabIndex") == 0) return "tabindex";
+    if (strcmp(name, "colSpan") == 0) return "colspan";
+    if (strcmp(name, "rowSpan") == 0) return "rowspan";
+    if (strcmp(name, "inputMode") == 0) return "inputmode";
+    if (strcmp(name, "enterKeyHint") == 0) return "enterkeyhint";
+    if (strcmp(name, "playsInline") == 0) return "playsinline";
+    if (strcmp(name, "noValidate") == 0) return "novalidate";
+    if (strcmp(name, "contentEditable") == 0) return "contenteditable";
+    return name;
+}
+
+static int dom_prop_is_bool(const char *name)
+{
+    for (int i = 0; dom_bool_props[i]; i++)
+        if (strcmp(dom_bool_props[i], name) == 0)
+            return 1;
+    return 0;
+}
+
+static JsVal dom_make_array_children(int node, int elements_only)
+{
+    JsVal arr = make_array_val();
+    if (arr.t != JV_OBJ || !arr.u.o)
+        return arr;
+    for (int c = html_dom_first_child(node); c >= 0; c = html_dom_next(c)) {
+        if (elements_only && html_dom_type(c) != 1)
+            continue;
+        array_put(arr, dom_mk_node(c));
+        if (arr.u.o->arr_len >= 4096)
+            break;
+    }
+    return arr;
+}
+
+static int dom_next_elem_node(int node)
+{
+    for (int c = html_dom_next(node); c >= 0; c = html_dom_next(c))
+        if (html_dom_type(c) == 1)
+            return c;
+    return -1;
+}
+
+static int dom_prev_elem_node(int node)
+{
+    for (int c = html_dom_prev(node); c >= 0; c = html_dom_prev(c))
+        if (html_dom_type(c) == 1)
+            return c;
+    return -1;
+}
+
+static int dom_first_elem_node(int node)
+{
+    for (int c = html_dom_first_child(node); c >= 0; c = html_dom_next(c))
+        if (html_dom_type(c) == 1)
+            return c;
+    return -1;
+}
+
+static int dom_last_elem_node(int node)
+{
+    for (int c = html_dom_last_child(node); c >= 0; c = html_dom_prev(c))
+        if (html_dom_type(c) == 1)
+            return c;
+    return -1;
+}
+
+static int dom_count_children(int node, int elements_only)
+{
+    int n = 0;
+    for (int c = html_dom_first_child(node); c >= 0; c = html_dom_next(c))
+        if (!elements_only || html_dom_type(c) == 1)
+            n++;
+    return n;
+}
+
+/* All mutation/query natives for nodes come before this point's callers. */
+static JsVal dom_elem_get(JsObj *o, const char *name, int *handled)
+{
+    *handled = 1;
+    int node = o->index;
+    int ntype = html_dom_type(node);
+    if (ntype < 0)
+        return v_null();
+    int domkind = dom_type_of(node);
+
+    if (strcmp(name, "nodeType") == 0)
+        return v_num(domkind);
+    if (strcmp(name, "tagName") == 0 || strcmp(name, "nodeName") == 0) {
+        if (ntype == 2)
+            return v_str("#text");
+        if (ntype == 0)
+            return v_str("#document");
+        if (domkind == 11)
+            return v_str("#document-fragment");
+        dom_copy_n(dom_tmp, html_dom_tag(node), sizeof(dom_tmp));
+        for (int i = 0; dom_tmp[i]; i++)
+            dom_tmp[i] = dom_upper(dom_tmp[i]);
+        return v_str(dom_tmp);
+    }
+    if (strcmp(name, "localName") == 0) {
+        if (ntype == 1)
+            return v_str(html_dom_tag(node));
+        return v_null();
+    }
+    if (strcmp(name, "ownerDocument") == 0)
+        return dom_doc_obj ? v_obj(dom_doc_obj) : v_null();
+    if (strcmp(name, "id") == 0) {
+        dom_attr_str(node, "id", dom_tmp, sizeof(dom_tmp));
+        return v_str(dom_tmp);
+    }
+    if (strcmp(name, "className") == 0) {
+        dom_attr_str(node, "class", dom_tmp, sizeof(dom_tmp));
+        return v_str(dom_tmp);
+    }
+    if (strcmp(name, "classList") == 0) {
+        JsObj *cl = mk_obj(KJ_CLASSLIST);
+        if (!cl)
+            return v_undef();
+        cl->index = node;
+        return v_obj(cl);
+    }
+    if (strcmp(name, "style") == 0) {
+        JsObj *st = mk_obj(KJ_STYLE);
+        if (!st)
+            return v_undef();
+        st->index = node;
+        return v_obj(st);
+    }
+    if (strcmp(name, "dataset") == 0) {
+        JsObj *ds = mk_obj(KJ_DATASET);
+        if (!ds)
+            return v_undef();
+        ds->index = node;
+        return v_obj(ds);
+    }
+    if (strcmp(name, "children") == 0)
+        return dom_make_array_children(node, 1);
+    if (strcmp(name, "childNodes") == 0)
+        return dom_make_array_children(node, 0);
+    if (strcmp(name, "childElementCount") == 0 ||
+        strcmp(name, "childrenLength") == 0)
+        return v_num(dom_count_children(node, 1));
+    if (strcmp(name, "firstChild") == 0)
+        return dom_mk_node(html_dom_first_child(node));
+    if (strcmp(name, "lastChild") == 0)
+        return dom_mk_node(html_dom_last_child(node));
+    if (strcmp(name, "firstElementChild") == 0)
+        return dom_mk_node(dom_first_elem_node(node));
+    if (strcmp(name, "lastElementChild") == 0)
+        return dom_mk_node(dom_last_elem_node(node));
+    if (strcmp(name, "nextSibling") == 0)
+        return dom_mk_node(html_dom_next(node));
+    if (strcmp(name, "previousSibling") == 0)
+        return dom_mk_node(html_dom_prev(node));
+    if (strcmp(name, "nextElementSibling") == 0)
+        return dom_mk_node(dom_next_elem_node(node));
+    if (strcmp(name, "previousElementSibling") == 0)
+        return dom_mk_node(dom_prev_elem_node(node));
+    if (strcmp(name, "parentNode") == 0)
+        return dom_mk_node(html_dom_parent(node));
+    if (strcmp(name, "parentElement") == 0) {
+        int p = html_dom_parent(node);
+        return dom_mk_node(p > 0 ? p : -1);
+    }
+    if (strcmp(name, "textContent") == 0 || strcmp(name, "innerText") == 0) {
+        if (ntype == 2) {
+            html_dom_text(node, dom_tmp, sizeof(dom_tmp));
+            return v_str(dom_tmp);
+        }
+        html_dom_all_text(node, dom_tmp, sizeof(dom_tmp));
+        return v_str(dom_tmp);
+    }
+    if (strcmp(name, "nodeValue") == 0 || strcmp(name, "data") == 0) {
+        if (ntype == 2) {
+            html_dom_text(node, dom_tmp, sizeof(dom_tmp));
+            return v_str(dom_tmp);
+        }
+        return v_null();
+    }
+    if (strcmp(name, "innerHTML") == 0) {
+        if (ntype == 1) {
+            html_dom_get_inner_html(node, dom_html_buf, sizeof(dom_html_buf));
+            return v_str(dom_html_buf);
+        }
+        return v_str("");
+    }
+    if (strcmp(name, "outerHTML") == 0) {
+        html_dom_get_html(node, dom_html_buf, sizeof(dom_html_buf));
+        return v_str(dom_html_buf);
+    }
+    if (strcmp(name, "value") == 0) {
+        html_dom_get_value(node, dom_tmp, sizeof(dom_tmp));
+        return v_str(dom_tmp);
+    }
+    if (strcmp(name, "defaultValue") == 0) {
+        dom_attr_str(node, "value", dom_tmp, sizeof(dom_tmp));
+        return v_str(dom_tmp);
+    }
+    if (strcmp(name, "width") == 0 || strcmp(name, "height") == 0) {
+        int is_w = name[0] == 'w';
+        dom_attr_str(node, is_w ? "width" : "height", dom_tmp, sizeof(dom_tmp));
+        if (dom_tmp[0]) {
+            i64 v = 0;
+            int neg = 0, i = 0;
+            if (dom_tmp[0] == '-') { neg = 1; i = 1; }
+            while (dom_tmp[i] >= '0' && dom_tmp[i] <= '9')
+                v = v * 10 + (dom_tmp[i++] - '0');
+            return v_num(neg ? -v : v);
+        }
+        if (dom_streq(html_dom_tag(node), "canvas"))
+            return v_num(is_w ? 300 : 150);
+        return v_num(0);
+    }
+    if (strcmp(name, "offsetWidth") == 0 || strcmp(name, "clientWidth") == 0 ||
+        strcmp(name, "scrollWidth") == 0) {
+        int x, y, w, h;
+        if (!html_dom_box(node, &x, &y, &w, &h)) return v_num(0);
+        return v_num(w);
+    }
+    if (strcmp(name, "offsetHeight") == 0 || strcmp(name, "clientHeight") == 0 ||
+        strcmp(name, "scrollHeight") == 0) {
+        int x, y, w, h;
+        if (!html_dom_box(node, &x, &y, &w, &h)) return v_num(0);
+        return v_num(h);
+    }
+    if (strcmp(name, "offsetTop") == 0 || strcmp(name, "clientTop") == 0) {
+        int x, y, w, h;
+        if (!html_dom_box(node, &x, &y, &w, &h)) return v_num(0);
+        return v_num(y);
+    }
+    if (strcmp(name, "offsetLeft") == 0 || strcmp(name, "clientLeft") == 0) {
+        int x, y, w, h;
+        if (!html_dom_box(node, &x, &y, &w, &h)) return v_num(0);
+        return v_num(x);
+    }
+    if (strcmp(name, "scrollTop") == 0 || strcmp(name, "scrollLeft") == 0) {
+        JsProp *p = find_prop(o, name);
+        return p ? p->val : v_num(0);
+    }
+    if (strcmp(name, "files") == 0)
+        return make_array_val();
+    if (strcmp(name, "selectedIndex") == 0)
+        return v_num(-1);
+    if (strcmp(name, "form") == 0) {
+        for (int p = html_dom_parent(node); p > 0; p = html_dom_parent(p))
+            if (dom_streq(html_dom_tag(p), "form"))
+                return dom_mk_node(p);
+        return v_null();
+    }
+    /* reflected boolean attributes */
+    if (dom_prop_is_bool(name)) {
+        const char *an = dom_attr_for_prop(name);
+        if (strcmp(name, "defaultChecked") == 0) an = "checked";
+        if (strcmp(name, "defaultSelected") == 0) an = "selected";
+        return v_bool(html_dom_has_attr(node, an));
+    }
+    /* reflected string attributes */
+    for (int i = 0; dom_attr_props[i]; i++) {
+        if (strcmp(dom_attr_props[i], name) == 0) {
+            const char *an = dom_attr_for_prop(name);
+            if (strcmp(name, "for") == 0) an = "for";
+            if (strcmp(name, "form") == 0) an = "form";
+            dom_attr_str(node, an, dom_tmp, sizeof(dom_tmp));
+            return v_str(dom_tmp);
+        }
+    }
+
+    if (strcmp(name, "getAttribute") == 0)
+        return mk_native("getAttribute", n_elem_get_attr);
+    if (strcmp(name, "setAttribute") == 0)
+        return mk_native("setAttribute", n_elem_set_attr);
+    if (strcmp(name, "removeAttribute") == 0)
+        return mk_native("removeAttribute", n_elem_remove_attr);
+    if (strcmp(name, "hasAttribute") == 0)
+        return mk_native("hasAttribute", n_elem_has_attr);
+    if (strcmp(name, "toggleAttribute") == 0)
+        return mk_native("toggleAttribute", n_elem_toggle_attr);
+    if (strcmp(name, "getAttributeNames") == 0)
+        return mk_native("getAttributeNames", n_elem_attr_names);
+    if (strcmp(name, "appendChild") == 0)
+        return mk_native("appendChild", n_elem_append_child);
+    if (strcmp(name, "insertBefore") == 0)
+        return mk_native("insertBefore", n_elem_insert_before);
+    if (strcmp(name, "removeChild") == 0)
+        return mk_native("removeChild", n_elem_remove_child);
+    if (strcmp(name, "replaceChild") == 0)
+        return mk_native("replaceChild", n_elem_replace_child);
+    if (strcmp(name, "cloneNode") == 0)
+        return mk_native("cloneNode", n_elem_clone);
+    if (strcmp(name, "contains") == 0)
+        return mk_native("contains", n_elem_contains);
+    if (strcmp(name, "append") == 0)
+        return mk_native("append", n_elem_append_many);
+    if (strcmp(name, "prepend") == 0)
+        return mk_native("prepend", n_elem_prepend_many);
+    if (strcmp(name, "remove") == 0)
+        return mk_native("remove", n_elem_remove);
+    if (strcmp(name, "replaceWith") == 0)
+        return mk_native("replaceWith", n_elem_replace_with);
+    if (strcmp(name, "before") == 0)
+        return mk_native("before", n_elem_before);
+    if (strcmp(name, "after") == 0)
+        return mk_native("after", n_elem_after);
+    if (strcmp(name, "replaceChildren") == 0)
+        return mk_native("replaceChildren", n_elem_replace_children);
+    if (strcmp(name, "querySelector") == 0)
+        return mk_native("querySelector", n_elem_query);
+    if (strcmp(name, "querySelectorAll") == 0)
+        return mk_native("querySelectorAll", n_elem_query_all);
+    if (strcmp(name, "getElementsByClassName") == 0)
+        return mk_native("getElementsByClassName", n_elem_get_by_class);
+    if (strcmp(name, "getElementsByTagName") == 0)
+        return mk_native("getElementsByTagName", n_elem_get_by_tag);
+    if (strcmp(name, "closest") == 0)
+        return mk_native("closest", n_elem_closest);
+    if (strcmp(name, "matches") == 0)
+        return mk_native("matches", n_elem_matches);
+    if (strcmp(name, "getBoundingClientRect") == 0)
+        return mk_native("getBoundingClientRect", n_elem_rect);
+    if (strcmp(name, "addEventListener") == 0)
+        return mk_native("addEventListener", n_elem_add_event);
+    if (strcmp(name, "removeEventListener") == 0)
+        return mk_native("removeEventListener", n_elem_remove_event);
+    if (strcmp(name, "dispatchEvent") == 0)
+        return mk_native("dispatchEvent", n_elem_dispatch_event);
+    if (strcmp(name, "click") == 0)
+        return mk_native("click", n_elem_click);
+    if (strcmp(name, "focus") == 0)
+        return mk_native("focus", n_elem_focus);
+    if (strcmp(name, "blur") == 0)
+        return mk_native("blur", n_elem_blur);
+    if (strcmp(name, "select") == 0)
+        return mk_native("select", n_elem_noop);
+    if (strcmp(name, "submit") == 0)
+        return mk_native("submit", n_elem_submit);
+    if (strcmp(name, "reset") == 0)
+        return mk_native("reset", n_elem_noop);
+    if (strcmp(name, "scrollIntoView") == 0)
+        return mk_native("scrollIntoView", n_elem_noop);
+    if (strcmp(name, "scrollTo") == 0)
+        return mk_native("scrollTo", n_elem_noop);
+    if (strcmp(name, "setSelectionRange") == 0)
+        return mk_native("setSelectionRange", n_elem_noop);
+    if (strcmp(name, "setPointerCapture") == 0 ||
+        strcmp(name, "releasePointerCapture") == 0 ||
+        strcmp(name, "animate") == 0 ||
+        strcmp(name, "showModal") == 0 || strcmp(name, "close") == 0)
+        return mk_native(name, n_elem_noop);
+    if (strcmp(name, "getContext") == 0)
+        return mk_native("getContext", n_elem_get_context);
+    if (strcmp(name, "toDataURL") == 0)
+        return mk_native("toDataURL", n_elem_to_data_url);
+    if (strcmp(name, "captureStream") == 0)
+        return mk_native("captureStream", n_elem_null_method);
+
+    *handled = 0;
+    return v_undef();
+}
+
+static int dom_elem_set(JsObj *o, const char *name, JsVal val)
+{
+    int node = o->index;
+    if (node <= 0 && node != 0)
+        return 0;
+    JsVal s = to_strv(val);
+    const char *sv = (s.t == JV_STR && s.u.s) ? s.u.s->s : "";
+    int sl = (s.t == JV_STR && s.u.s) ? s.u.s->len : 0;
+
+    if (strcmp(name, "textContent") == 0 || strcmp(name, "innerText") == 0 ||
+        strcmp(name, "nodeValue") == 0 || strcmp(name, "data") == 0) {
+        if (html_dom_type(node) == 2) {
+            html_dom_set_text(node, sv, sl);
+            return 1;
+        }
+        html_dom_clear_children(node);
+        if (sl > 0) {
+            int t = html_dom_create(2, 0);
+            if (t >= 0) {
+                html_dom_set_text(t, sv, sl);
+                html_dom_append(node, t);
+            }
+        }
+        return 1;
+    }
+    if (strcmp(name, "innerHTML") == 0) {
+        html_dom_set_html(node, sv, sl);
+        return 1;
+    }
+    if (strcmp(name, "outerHTML") == 0) {
+        /* Replace the node in its parent with the parsed fragment. */
+        int parent = html_dom_parent(node);
+        if (parent < 0)
+            return 1;
+        int frag = html_dom_create(1, "#fragment");
+        if (frag < 0)
+            return 1;
+        html_dom_set_html(frag, sv, sl);
+        html_dom_insert(parent, frag, node);
+        int c = html_dom_first_child(frag);
+        while (c >= 0) {
+            int nxt = html_dom_next(c);
+            html_dom_insert(parent, c, node);
+            c = nxt;
+        }
+        html_dom_remove(node);
+        return 1;
+    }
+    if (strcmp(name, "id") == 0) {
+        html_dom_set_attr(node, "id", sv);
+        return 1;
+    }
+    if (strcmp(name, "className") == 0) {
+        if (sl > 0) html_dom_set_attr(node, "class", sv);
+        else html_dom_remove_attr(node, "class");
+        return 1;
+    }
+    if (strcmp(name, "style") == 0) {
+        if (val.t == JV_STR || val.t == JV_NUM) {
+            html_dom_set_attr(node, "style", sv);
+            return 1;
+        }
+        return 1;
+    }
+    if (strcmp(name, "value") == 0) {
+        html_dom_set_value(node, sv);
+        return 1;
+    }
+    if (strcmp(name, "width") == 0 || strcmp(name, "height") == 0) {
+        char nb[24];
+        i64_text(to_num(val), nb);
+        html_dom_set_attr(node, name, nb);
+        return 1;
+    }
+    if (strcmp(name, "scrollTop") == 0 || strcmp(name, "scrollLeft") == 0) {
+        raw_set(o, name, val);
+        return 1;
+    }
+    if (dom_prop_is_bool(name)) {
+        const char *an = dom_attr_for_prop(name);
+        if (strcmp(name, "defaultChecked") == 0) an = "checked";
+        if (strcmp(name, "defaultSelected") == 0) an = "selected";
+        if (truthy(val)) html_dom_set_attr(node, an, "");
+        else html_dom_remove_attr(node, an);
+        return 1;
+    }
+    for (int i = 0; dom_attr_props[i]; i++) {
+        if (strcmp(dom_attr_props[i], name) == 0) {
+            const char *an = dom_attr_for_prop(name);
+            if (strcmp(name, "for") == 0) an = "for";
+            if (strcmp(name, "form") == 0) an = "form";
+            html_dom_set_attr(node, an, sv);
+            return 1;
+        }
+    }
+    if (strcmp(name, "dataset") == 0)
+        return 1;
+    if (strcmp(name, "files") == 0)
+        return 1;
+    return 0;
+}
+
+static JsVal dom_style_get_prop(JsObj *o, const char *name)
+{
+    if (strcmp(name, "setProperty") == 0)
+        return mk_native("setProperty", n_style_set_property);
+    if (strcmp(name, "getPropertyValue") == 0)
+        return mk_native("getPropertyValue", n_style_get_property);
+    if (strcmp(name, "removeProperty") == 0)
+        return mk_native("removeProperty", n_style_remove_property);
+    if (strcmp(name, "cssText") == 0) {
+        dom_attr_str(o->index, "style", dom_tmp, sizeof(dom_tmp));
+        return v_str(dom_tmp);
+    }
+    char prop[96];
+    if (!dom_camel_to_kebab(name, prop, sizeof(prop)))
+        return v_str("");
+    dom_style_get(o->index, prop, dom_tmp, sizeof(dom_tmp));
+    return v_str(dom_tmp);
+}
+
+static int dom_style_set_prop(JsObj *o, const char *name, JsVal val)
+{
+    if (strcmp(name, "cssText") == 0) {
+        JsVal s = to_strv(val);
+        const char *sv = (s.t == JV_STR && s.u.s) ? s.u.s->s : "";
+        if (sv[0]) html_dom_set_attr(o->index, "style", sv);
+        else html_dom_remove_attr(o->index, "style");
+        return 1;
+    }
+    char prop[96];
+    if (!dom_camel_to_kebab(name, prop, sizeof(prop)))
+        return 1;
+    JsVal s = to_strv(val);
+    const char *sv = (s.t == JV_STR && s.u.s) ? s.u.s->s : "";
+    if (val.t == JV_NULL || val.t == JV_UNDEF)
+        sv = "";
+    dom_style_set(o->index, prop, sv);
+    return 1;
+}
+
+static JsVal dom_classlist_get(JsObj *o, const char *name)
+{
+    int node = o->index;
+    if (strcmp(name, "add") == 0) return mk_native("add", n_cls_add);
+    if (strcmp(name, "remove") == 0) return mk_native("remove", n_cls_remove);
+    if (strcmp(name, "toggle") == 0) return mk_native("toggle", n_cls_toggle);
+    if (strcmp(name, "contains") == 0) return mk_native("contains", n_cls_contains);
+    if (strcmp(name, "replace") == 0) return mk_native("replace", n_cls_replace);
+    if (strcmp(name, "item") == 0) return mk_native("item", n_cls_item);
+    if (strcmp(name, "toString") == 0) {
+        dom_attr_str(node, "class", dom_tmp, sizeof(dom_tmp));
+        return v_str(dom_tmp);
+    }
+    if (strcmp(name, "value") == 0) {
+        dom_attr_str(node, "class", dom_tmp, sizeof(dom_tmp));
+        return v_str(dom_tmp);
+    }
+    if (strcmp(name, "length") == 0) {
+        dom_attr_str(node, "class", dom_cls_buf, sizeof(dom_cls_buf));
+        int i = 0, n = 0;
+        while (dom_cls_buf[i]) {
+            while (dom_cls_buf[i] && dom_ws(dom_cls_buf[i]))
+                i++;
+            if (!dom_cls_buf[i])
+                break;
+            while (dom_cls_buf[i] && !dom_ws(dom_cls_buf[i]))
+                i++;
+            n++;
+        }
+        return v_num(n);
+    }
+    return v_undef();
+}
+
+static void dom_dataset_key(const char *name, char *out, int max)
+{
+    int n = 0;
+    const char *pre = "data-";
+    while (*pre && n < max - 1)
+        out[n++] = *pre++;
+    for (int i = 0; name[i] && n < max - 2; i++) {
+        char c = name[i];
+        if (c >= 'A' && c <= 'Z') {
+            out[n++] = '-';
+            out[n++] = (char)(c + 32);
+        } else {
+            out[n++] = c;
+        }
+    }
+    out[n] = 0;
+}
+
+static JsVal dom_dataset_get(JsObj *o, const char *name)
+{
+    char key[128];
+    dom_dataset_key(name, key, sizeof(key));
+    dom_attr_str(o->index, key, dom_tmp, sizeof(dom_tmp));
+    if (html_dom_has_attr(o->index, key))
+        return v_str(dom_tmp);
+    return v_undef();
+}
+
+static void dom_dataset_set(JsObj *o, const char *name, JsVal val)
+{
+    char key[128];
+    dom_dataset_key(name, key, sizeof(key));
+    if (val.t == JV_NULL || val.t == JV_UNDEF)
+        html_dom_remove_attr(o->index, key);
+    else {
+        JsVal s = to_strv(val);
+        html_dom_set_attr(o->index, key,
+                          (s.t == JV_STR && s.u.s) ? s.u.s->s : "");
+    }
+}
+
+/* ---- document and window property access ---------------------------------- */
+
+static JsVal dom_doc_title_get(void)
+{
+    int t = html_dom_query(0, "title");
+    if (t < 0)
+        return v_str("");
+    html_dom_all_text(t, dom_tmp, sizeof(dom_tmp));
+    return v_str(dom_tmp);
+}
+
+static void dom_doc_title_set(const char *s, int n)
+{
+    int t = html_dom_query(0, "title");
+    if (t < 0) {
+        int head = html_dom_query(0, "head");
+        if (head < 0)
+            head = html_dom_query(0, "html");
+        if (head < 0)
+            return;
+        t = html_dom_create(1, "title");
+        if (t < 0)
+            return;
+        html_dom_append(head, t);
+    }
+    html_dom_clear_children(t);
+    if (n > 0) {
+        int tx = html_dom_create(2, 0);
+        if (tx >= 0) {
+            html_dom_set_text(tx, s, n);
+            html_dom_append(t, tx);
+        }
+    }
+}
+
+static JsVal dom_query_build(int root, const char *sel)
+{
+    JsVal arr = make_array_val();
+    int n = html_dom_query_list(root, sel, dom_qbuf, 1024);
+    for (int i = 0; i < n; i++)
+        array_put(arr, dom_mk_node(dom_qbuf[i]));
+    return arr;
+}
+
+static void dispatch_event(int node, const char *type, int bubbles);
+
+static JsVal dom_doc_get(const char *name, int *handled)
+{
+    *handled = 1;
+    if (strcmp(name, "getElementById") == 0)
+        return mk_native("getElementById", n_doc_getbyid);
+    if (strcmp(name, "createElement") == 0)
+        return mk_native("createElement", n_doc_create);
+    if (strcmp(name, "createElementNS") == 0)
+        return mk_native("createElementNS", n_doc_create_ns);
+    if (strcmp(name, "createTextNode") == 0)
+        return mk_native("createTextNode", n_doc_create_text);
+    if (strcmp(name, "createDocumentFragment") == 0)
+        return mk_native("createDocumentFragment", n_doc_create_frag);
+    if (strcmp(name, "createComment") == 0)
+        return mk_native("createComment", n_doc_create_comment);
+    if (strcmp(name, "querySelector") == 0)
+        return mk_native("querySelector", n_doc_query);
+    if (strcmp(name, "querySelectorAll") == 0)
+        return mk_native("querySelectorAll", n_doc_query_all);
+    if (strcmp(name, "getElementsByClassName") == 0)
+        return mk_native("getElementsByClassName", n_doc_get_by_class);
+    if (strcmp(name, "getElementsByTagName") == 0)
+        return mk_native("getElementsByTagName", n_doc_get_by_tag);
+    if (strcmp(name, "getElementsByName") == 0)
+        return mk_native("getElementsByName", n_doc_get_by_name);
+    if (strcmp(name, "addEventListener") == 0)
+        return mk_native("addEventListener", n_elem_add_event);
+    if (strcmp(name, "removeEventListener") == 0)
+        return mk_native("removeEventListener", n_elem_remove_event);
+    if (strcmp(name, "dispatchEvent") == 0)
+        return mk_native("dispatchEvent", n_elem_dispatch_event);
+    if (strcmp(name, "contains") == 0)
+        return mk_native("contains", n_elem_contains);
+    if (strcmp(name, "hasFocus") == 0)
+        return mk_native("hasFocus", n_true_method);
+    if (strcmp(name, "exitFullscreen") == 0 ||
+        strcmp(name, "exitPictureInPicture") == 0 ||
+        strcmp(name, "webkitExitFullscreen") == 0)
+        return mk_native(name, n_elem_noop);
+    if (strcmp(name, "execCommand") == 0)
+        return mk_native("execCommand", n_false_method);
+    if (strcmp(name, "write") == 0 || strcmp(name, "writeln") == 0)
+        return mk_native(name, n_elem_noop);
+    if (strcmp(name, "documentElement") == 0) {
+        int n = html_dom_query(0, "html");
+        return dom_mk_node(n);
+    }
+    if (strcmp(name, "body") == 0)
+        return dom_mk_node(html_dom_query(0, "body"));
+    if (strcmp(name, "head") == 0)
+        return dom_mk_node(html_dom_query(0, "head"));
+    if (strcmp(name, "title") == 0)
+        return dom_doc_title_get();
+    if (strcmp(name, "readyState") == 0)
+        return v_str("complete");
+    if (strcmp(name, "visibilityState") == 0)
+        return v_str("visible");
+    if (strcmp(name, "hidden") == 0)
+        return v_bool(0);
+    if (strcmp(name, "hasFocus") == 0)
+        return mk_native("hasFocus", n_true_method);
+    if (strcmp(name, "activeElement") == 0) {
+        if (dom_focus_node > 0)
+            return dom_mk_node(dom_focus_node);
+        return dom_mk_node(html_dom_query(0, "body"));
+    }
+    if (strcmp(name, "cookie") == 0)
+        return v_str("");
+    if (strcmp(name, "nodeType") == 0)
+        return v_num(9);
+    if (strcmp(name, "nodeName") == 0)
+        return v_str("#document");
+    if (strcmp(name, "defaultView") == 0)
+        return dom_win_obj ? v_obj(dom_win_obj) : v_null();
+    if (strcmp(name, "fullscreenElement") == 0 ||
+        strcmp(name, "pictureInPictureElement") == 0 ||
+        strcmp(name, "webkitFullscreenElement") == 0 ||
+        strcmp(name, "scripts") == 0)
+        return v_null();
+    if (strcmp(name, "pictureInPictureEnabled") == 0)
+        return v_bool(0);
+    if (strcmp(name, "fonts") == 0) {
+        JsObj *f = mk_obj(KJ_PLAIN);
+        if (f)
+            raw_set(f, "ready", v_undef());
+        return f ? v_obj(f) : v_null();
+    }
+    if (strcmp(name, "styleSheets") == 0)
+        return make_array_val();
+    *handled = 0;
+    return v_undef();
+}
+
+static void dom_doc_set(const char *name, JsVal val)
+{
+    if (strcmp(name, "title") == 0) {
+        JsVal s = to_strv(val);
+        if (s.t == JV_STR && s.u.s)
+            dom_doc_title_set(s.u.s->s, s.u.s->len);
+    }
+}
+
+static JsVal n_true_method(JsVal t, JsVal *a, int c)
+{
+    (void)t; (void)a; (void)c;
+    return v_bool(1);
+}
+
+static JsVal n_false_method(JsVal t, JsVal *a, int c)
+{
+    (void)t; (void)a; (void)c;
+    return v_bool(0);
+}
+
+static JsVal n_elem_noop(JsVal t, JsVal *a, int c)
+{
+    (void)t; (void)a; (void)c;
+    return v_undef();
+}
+
+static JsVal n_elem_null_method(JsVal t, JsVal *a, int c)
+{
+    (void)t; (void)a; (void)c;
+    return v_null();
+}
+
+static JsVal dom_window_get(const char *name, int *handled)
+{
+    *handled = 1;
+    if (strcmp(name, "addEventListener") == 0)
+        return mk_native("addEventListener", n_elem_add_event);
+    if (strcmp(name, "removeEventListener") == 0)
+        return mk_native("removeEventListener", n_elem_remove_event);
+    if (strcmp(name, "dispatchEvent") == 0)
+        return mk_native("dispatchEvent", n_elem_dispatch_event);
+    if (strcmp(name, "document") == 0)
+        return dom_doc_obj ? v_obj(dom_doc_obj) : v_null();
+    if (strcmp(name, "innerWidth") == 0)
+        return v_num(html_page.width > 0 ? html_page.width : 800);
+    if (strcmp(name, "innerHeight") == 0)
+        return v_num(html_page.height > 0 ? html_page.height : 600);
+    if (strcmp(name, "outerWidth") == 0)
+        return v_num(html_page.width > 0 ? html_page.width : 800);
+    if (strcmp(name, "outerHeight") == 0)
+        return v_num(html_page.height > 0 ? html_page.height : 600);
+    if (strcmp(name, "devicePixelRatio") == 0)
+        return v_num(1);
+    if (strcmp(name, "scrollX") == 0 || strcmp(name, "scrollY") == 0 ||
+        strcmp(name, "pageXOffset") == 0 || strcmp(name, "pageYOffset") == 0)
+        return v_num(0);
+    if (strcmp(name, "scrollTo") == 0 || strcmp(name, "scrollBy") == 0)
+        return mk_native(name, n_elem_noop);
+    if (strcmp(name, "screen") == 0) {
+        JsObj *s = mk_obj(KJ_PLAIN);
+        if (!s) return v_null();
+        raw_set(s, "width", v_num(html_page.width > 0 ? html_page.width : 1280));
+        raw_set(s, "height", v_num(html_page.height > 0 ? html_page.height : 720));
+        raw_set(s, "availWidth", v_num(html_page.width > 0 ? html_page.width : 1280));
+        raw_set(s, "availHeight", v_num(html_page.height > 0 ? html_page.height : 720));
+        raw_set(s, "colorDepth", v_num(24));
+        return v_obj(s);
+    }
+    if (strcmp(name, "performance") == 0) {
+        JsObj *p = mk_obj(KJ_PLAIN);
+        if (!p) return v_null();
+        raw_set(p, "now", mk_native("now", n_perf_now));
+        return v_obj(p);
+    }
+    /* globals such as location, console, timers and user functions are
+       reachable through window.* as well as bare. */
+    JsVal v = raw_get(dom_win_obj, name);
+    if (v.t != JV_UNDEF)
+        return v;
+    *handled = 0;
+    return v_undef();
+}
+
+static void dom_window_set(const char *name, JsVal val)
+{
+    raw_set(dom_win_obj, name, val);
+    if (globals)
+        env_define(globals, name, val);
+}
+
+static JsVal n_perf_now(JsVal t, JsVal *a, int c)
+{
+    (void)t; (void)a; (void)c;
+    return v_num((i64)timer_ms());
+}
+
+/* ---- DOM natives ---------------------------------------------------------- */
+
+static int dom_this_node(JsVal thisv)
+{
+    if (thisv.t != JV_OBJ || !thisv.u.o)
+        return -1;
+    if (thisv.u.o->kind == KJ_ELEMENT)
+        return thisv.u.o->index;
+    if (thisv.u.o->kind == KJ_DOC)
+        return 0;
+    if (thisv.u.o->kind == KJ_WINDOW)
+        return -2;                 /* window maps to -1 in event paths */
+    return -1;
+}
+
+static JsVal n_doc_getbyid(JsVal thisv, JsVal *args, int argc)
+{
+    (void)thisv;
+    JsVal idv = to_strv(arg(args, argc, 0));
+    if (idv.t != JV_STR || !idv.u.s)
+        return v_null();
+    int n = html_dom_find_id(idv.u.s->s);
+    if (n < 0)
+        return v_null();
+    return dom_mk_node(n);
+}
+
+static JsVal n_doc_query(JsVal thisv, JsVal *args, int argc)
+{
+    (void)thisv;
+    JsVal s = to_strv(arg(args, argc, 0));
+    if (s.t != JV_STR || !s.u.s)
+        return v_null();
+    int n = html_dom_query(0, s.u.s->s);
+    return dom_mk_node(n);
+}
+
+static JsVal n_doc_query_all(JsVal thisv, JsVal *args, int argc)
+{
+    (void)thisv;
+    JsVal s = to_strv(arg(args, argc, 0));
+    if (s.t != JV_STR || !s.u.s)
+        return make_array_val();
+    return dom_query_build(0, s.u.s->s);
+}
+
+static JsVal n_elem_query(JsVal thisv, JsVal *args, int argc)
+{
+    int node = dom_this_node(thisv);
+    JsVal s = to_strv(arg(args, argc, 0));
+    if (node < 0 || s.t != JV_STR || !s.u.s)
+        return v_null();
+    int n = html_dom_query(node, s.u.s->s);
+    return dom_mk_node(n);
+}
+
+static JsVal n_elem_query_all(JsVal thisv, JsVal *args, int argc)
+{
+    int node = dom_this_node(thisv);
+    JsVal s = to_strv(arg(args, argc, 0));
+    if (node < 0 || s.t != JV_STR || !s.u.s)
+        return make_array_val();
+    return dom_query_build(node, s.u.s->s);
+}
+
+static JsVal n_doc_get_by_class(JsVal thisv, JsVal *args, int argc)
+{
+    (void)thisv;
+    JsVal s = to_strv(arg(args, argc, 0));
+    if (s.t != JV_STR || !s.u.s || !s.u.s->s[0])
+        return make_array_val();
+    char sel[256];
+    if (s.u.s->len > 240)
+        return make_array_val();
+    sel[0] = '.';
+    for (int i = 0; i < s.u.s->len; i++)
+        sel[i + 1] = s.u.s->s[i];
+    sel[s.u.s->len + 1] = 0;
+    return dom_query_build(0, sel);
+}
+
+static JsVal n_elem_get_by_class(JsVal thisv, JsVal *args, int argc)
+{
+    int node = dom_this_node(thisv);
+    JsVal s = to_strv(arg(args, argc, 0));
+    if (node < 0 || s.t != JV_STR || !s.u.s || !s.u.s->s[0])
+        return make_array_val();
+    char sel[256];
+    if (s.u.s->len > 240)
+        return make_array_val();
+    sel[0] = '.';
+    for (int i = 0; i < s.u.s->len; i++)
+        sel[i + 1] = s.u.s->s[i];
+    sel[s.u.s->len + 1] = 0;
+    return dom_query_build(node, sel);
+}
+
+static JsVal n_doc_get_by_tag(JsVal thisv, JsVal *args, int argc)
+{
+    (void)thisv;
+    JsVal s = to_strv(arg(args, argc, 0));
+    if (s.t != JV_STR || !s.u.s || !s.u.s->s[0])
+        return make_array_val();
+    return dom_query_build(0, s.u.s->s);
+}
+
+static JsVal n_elem_get_by_tag(JsVal thisv, JsVal *args, int argc)
+{
+    int node = dom_this_node(thisv);
+    JsVal s = to_strv(arg(args, argc, 0));
+    if (node < 0 || s.t != JV_STR || !s.u.s || !s.u.s->s[0])
+        return make_array_val();
+    return dom_query_build(node, s.u.s->s);
+}
+
+static JsVal n_doc_get_by_name(JsVal thisv, JsVal *args, int argc)
+{
+    (void)thisv;
+    JsVal s = to_strv(arg(args, argc, 0));
+    JsVal arr = make_array_val();
+    if (s.t != JV_STR || !s.u.s)
+        return arr;
+    for (int i = 1; i < html_dom_count(); i++) {
+        if (html_dom_type(i) != 1)
+            continue;
+        char v[128];
+        if (html_dom_get_attr(i, "name", v, sizeof(v)) &&
+            strcmp(v, s.u.s->s) == 0)
+            array_put(arr, dom_mk_node(i));
+    }
+    return arr;
+}
+
+static JsVal n_doc_create(JsVal thisv, JsVal *args, int argc)
+{
+    (void)thisv;
+    JsVal tag = to_strv(arg(args, argc, 0));
+    if (tag.t != JV_STR || !tag.u.s)
+        return v_null();
+    char t[16];
+    dom_copy_n(t, tag.u.s->s, sizeof(t));
+    int n = html_dom_create(1, t);
+    if (n < 0)
+        return v_null();
+    return dom_mk_node(n);
+}
+
+static JsVal n_doc_create_ns(JsVal thisv, JsVal *args, int argc)
+{
+    (void)thisv;
+    JsVal tag = to_strv(arg(args, argc, 1));
+    if (tag.t != JV_STR || !tag.u.s)
+        return v_null();
+    char t[16];
+    dom_copy_n(t, tag.u.s->s, sizeof(t));
+    int n = html_dom_create(1, t);
+    if (n < 0)
+        return v_null();
+    return dom_mk_node(n);
+}
+
+static JsVal n_doc_create_text(JsVal thisv, JsVal *args, int argc)
+{
+    (void)thisv;
+    int n = html_dom_create(2, 0);
+    if (n < 0)
+        return v_null();
+    JsVal s = to_strv(arg(args, argc, 0));
+    if (s.t == JV_STR && s.u.s)
+        html_dom_set_text(n, s.u.s->s, s.u.s->len);
+    return dom_mk_node(n);
+}
+
+static JsVal n_doc_create_frag(JsVal thisv, JsVal *args, int argc)
+{
+    (void)thisv; (void)args; (void)argc;
+    int n = html_dom_create(1, "#fragment");
+    if (n < 0)
+        return v_null();
+    return dom_mk_node(n);
+}
+
+static JsVal n_doc_create_comment(JsVal thisv, JsVal *args, int argc)
+{
+    (void)thisv; (void)args; (void)argc;
+    int n = html_dom_create(2, 0);
+    if (n < 0)
+        return v_null();
+    return dom_mk_node(n);
+}
+
+/* Turn a string argument into a detached text node and append it. */
+static int dom_append_value(int parent, JsVal child)
+{
+    if (parent < 0)
+        return -1;
+    if (child.t == JV_OBJ && child.u.o && child.u.o->kind == KJ_ELEMENT) {
+        int cn = child.u.o->index;
+        if (html_dom_type(cn) != 1 && html_dom_type(cn) != 2)
+            return -1;
+        if (node_tag_is_frag(cn)) {
+            int c = html_dom_first_child(cn);
+            while (c >= 0) {
+                int nxt = html_dom_next(c);
+                html_dom_append(parent, c);
+                c = nxt;
+            }
+            return cn;
+        }
+        html_dom_append(parent, cn);
+        return cn;
+    }
+    if (child.t == JV_NULL || child.t == JV_UNDEF)
+        return -1;
+    JsVal s = to_strv(child);
+    int t = html_dom_create(2, 0);
+    if (t < 0)
+        return -1;
+    if (s.t == JV_STR && s.u.s)
+        html_dom_set_text(t, s.u.s->s, s.u.s->len);
+    html_dom_append(parent, t);
+    return t;
+}
+
+static int dom_insert_value(int parent, JsVal child, int before)
+{
+    if (parent < 0)
+        return -1;
+    int target = before;
+    if (child.t == JV_OBJ && child.u.o && child.u.o->kind == KJ_ELEMENT) {
+        int cn = child.u.o->index;
+        if (node_tag_is_frag(cn)) {
+            int c = html_dom_first_child(cn);
+            while (c >= 0) {
+                int nxt = html_dom_next(c);
+                html_dom_insert(parent, c, target);
+                c = nxt;
+            }
+            return cn;
+        }
+        if (before >= 0)
+            html_dom_insert(parent, cn, before);
+        else
+            html_dom_append(parent, cn);
+        return cn;
+    }
+    JsVal s = to_strv(child);
+    int t = html_dom_create(2, 0);
+    if (t < 0)
+        return -1;
+    if (s.t == JV_STR && s.u.s)
+        html_dom_set_text(t, s.u.s->s, s.u.s->len);
+    if (before >= 0)
+        html_dom_insert(parent, t, before);
+    else
+        html_dom_append(parent, t);
+    return t;
+}
+
+static JsVal n_elem_append_child(JsVal thisv, JsVal *args, int argc)
+{
+    int parent = dom_this_node(thisv);
+    if (parent < 0)
+        return v_undef();
+    JsVal child = arg(args, argc, 0);
+    dom_append_value(parent, child);
+    return child;
+}
+
+static JsVal n_elem_insert_before(JsVal thisv, JsVal *args, int argc)
+{
+    int parent = dom_this_node(thisv);
+    if (parent < 0)
+        return v_undef();
+    JsVal child = arg(args, argc, 0);
+    JsVal ref = arg(args, argc, 1);
+    int before = -1;
+    if (ref.t == JV_OBJ && ref.u.o && ref.u.o->kind == KJ_ELEMENT)
+        before = ref.u.o->index;
+    dom_insert_value(parent, child, before);
+    return child;
+}
+
+static JsVal n_elem_remove_child(JsVal thisv, JsVal *args, int argc)
+{
+    int parent = dom_this_node(thisv);
+    JsVal child = arg(args, argc, 0);
+    if (parent < 0 || child.t != JV_OBJ || !child.u.o ||
+        child.u.o->kind != KJ_ELEMENT)
+        return v_null();
+    int cn = child.u.o->index;
+    if (html_dom_parent(cn) == parent)
+        html_dom_remove(cn);
+    return child;
+}
+
+static JsVal n_elem_replace_child(JsVal thisv, JsVal *args, int argc)
+{
+    int parent = dom_this_node(thisv);
+    JsVal nw = arg(args, argc, 0);
+    JsVal old = arg(args, argc, 1);
+    if (parent < 0 || old.t != JV_OBJ || !old.u.o ||
+        old.u.o->kind != KJ_ELEMENT)
+        return v_null();
+    int on = old.u.o->index;
+    dom_insert_value(parent, nw, on);
+    if (html_dom_parent(on) == parent)
+        html_dom_remove(on);
+    return old;
+}
+
+static JsVal n_elem_clone(JsVal thisv, JsVal *args, int argc)
+{
+    int node = dom_this_node(thisv);
+    if (node < 0)
+        return v_null();
+    int deep = argc > 0 ? truthy(args[0]) : 0;
+    int n = html_dom_clone(node, deep);
+    return dom_mk_node(n);
+}
+
+static JsVal n_elem_contains(JsVal thisv, JsVal *args, int argc)
+{
+    int node = dom_this_node(thisv);
+    if (node < 0)
+        return v_bool(0);
+    if (node == -2)
+        node = 0;
+    JsVal other = arg(args, argc, 0);
+    if (other.t != JV_OBJ || !other.u.o)
+        return v_bool(0);
+    int on = -1;
+    if (other.u.o->kind == KJ_ELEMENT)
+        on = other.u.o->index;
+    else if (other.u.o->kind == KJ_DOC)
+        on = 0;
+    if (on < 0)
+        return v_bool(0);
+    for (int p = on; p >= 0; p = html_dom_parent(p)) {
+        if (p == node)
+            return v_bool(1);
+        if (p == 0)
+            break;
+    }
+    return v_bool(0);
+}
+
+static JsVal n_elem_append_many(JsVal thisv, JsVal *args, int argc)
+{
+    int node = dom_this_node(thisv);
+    for (int i = 0; i < argc; i++)
+        dom_append_value(node, args[i]);
+    return v_undef();
+}
+
+static JsVal n_elem_prepend_many(JsVal thisv, JsVal *args, int argc)
+{
+    int node = dom_this_node(thisv);
+    if (node < 0)
+        return v_undef();
+    int before = html_dom_first_child(node);
+    for (int i = 0; i < argc; i++)
+        dom_insert_value(node, args[i], before);
+    return v_undef();
+}
+
+static JsVal n_elem_remove(JsVal thisv, JsVal *args, int argc)
+{
+    (void)args; (void)argc;
+    int node = dom_this_node(thisv);
+    if (node > 0)
+        html_dom_remove(node);
+    return v_undef();
+}
+
+static JsVal n_elem_replace_children(JsVal thisv, JsVal *args, int argc)
+{
+    int node = dom_this_node(thisv);
+    if (node < 0)
+        return v_undef();
+    html_dom_clear_children(node);
+    for (int i = 0; i < argc; i++)
+        dom_append_value(node, args[i]);
+    return v_undef();
+}
+
+static JsVal n_elem_replace_with(JsVal thisv, JsVal *args, int argc)
+{
+    int node = dom_this_node(thisv);
+    if (node <= 0)
+        return v_undef();
+    int parent = html_dom_parent(node);
+    if (parent < 0)
+        return v_undef();
+    for (int i = 0; i < argc; i++)
+        dom_insert_value(parent, args[i], node);
+    html_dom_remove(node);
+    return v_undef();
+}
+
+static JsVal n_elem_before(JsVal thisv, JsVal *args, int argc)
+{
+    int node = dom_this_node(thisv);
+    if (node <= 0)
+        return v_undef();
+    int parent = html_dom_parent(node);
+    for (int i = 0; i < argc; i++)
+        dom_insert_value(parent, args[i], node);
+    return v_undef();
+}
+
+static JsVal n_elem_after(JsVal thisv, JsVal *args, int argc)
+{
+    int node = dom_this_node(thisv);
+    if (node <= 0)
+        return v_undef();
+    int parent = html_dom_parent(node);
+    int before = html_dom_next(node);
+    while (before >= 0 && html_dom_type(before) != 1 &&
+           html_dom_type(before) != 2)
+        before = html_dom_next(before);
+    for (int i = 0; i < argc; i++)
+        dom_insert_value(parent, args[i], before);
+    return v_undef();
+}
+
+static JsVal n_elem_get_attr(JsVal thisv, JsVal *args, int argc)
+{
+    int node = dom_this_node(thisv);
+    JsVal nm = to_strv(arg(args, argc, 0));
+    if (node < 0 || nm.t != JV_STR || !nm.u.s)
+        return v_null();
+    dom_attr_str(node, nm.u.s->s, dom_tmp, sizeof(dom_tmp));
+    if (!html_dom_has_attr(node, nm.u.s->s))
+        return v_null();
+    return v_str(dom_tmp);
+}
+
+static JsVal n_elem_set_attr(JsVal thisv, JsVal *args, int argc)
+{
+    int node = dom_this_node(thisv);
+    JsVal nm = to_strv(arg(args, argc, 0));
+    JsVal v = to_strv(arg(args, argc, 1));
+    if (node < 0 || nm.t != JV_STR || !nm.u.s)
+        return v_undef();
+    html_dom_set_attr(node, nm.u.s->s,
+                      (v.t == JV_STR && v.u.s) ? v.u.s->s : "");
+    return v_undef();
+}
+
+static JsVal n_elem_remove_attr(JsVal thisv, JsVal *args, int argc)
+{
+    int node = dom_this_node(thisv);
+    JsVal nm = to_strv(arg(args, argc, 0));
+    if (node < 0 || nm.t != JV_STR || !nm.u.s)
+        return v_undef();
+    html_dom_remove_attr(node, nm.u.s->s);
+    return v_undef();
+}
+
+static JsVal n_elem_has_attr(JsVal thisv, JsVal *args, int argc)
+{
+    int node = dom_this_node(thisv);
+    JsVal nm = to_strv(arg(args, argc, 0));
+    if (node < 0 || nm.t != JV_STR || !nm.u.s)
+        return v_bool(0);
+    return v_bool(html_dom_has_attr(node, nm.u.s->s));
+}
+
+static JsVal n_elem_toggle_attr(JsVal thisv, JsVal *args, int argc)
+{
+    int node = dom_this_node(thisv);
+    JsVal nm = to_strv(arg(args, argc, 0));
+    if (node < 0 || nm.t != JV_STR || !nm.u.s)
+        return v_bool(0);
+    if (html_dom_has_attr(node, nm.u.s->s)) {
+        html_dom_remove_attr(node, nm.u.s->s);
+        return v_bool(0);
+    }
+    html_dom_set_attr(node, nm.u.s->s, "");
+    return v_bool(1);
+}
+
+static JsVal n_elem_attr_names(JsVal thisv, JsVal *args, int argc)
+{
+    (void)args; (void)argc;
+    int node = dom_this_node(thisv);
+    JsVal arr = make_array_val();
+    if (node < 0)
+        return arr;
+    int n = html_dom_attr_count(node);
+    for (int i = 0; i < n; i++) {
+        char nm[96], vl[16];
+        if (html_dom_attr_at(node, i, nm, sizeof(nm), vl, sizeof(vl)))
+            array_put(arr, v_str(nm));
+    }
+    return arr;
+}
+
+static JsVal n_elem_closest(JsVal thisv, JsVal *args, int argc)
+{
+    int node = dom_this_node(thisv);
+    JsVal s = to_strv(arg(args, argc, 0));
+    if (node < 0 || s.t != JV_STR || !s.u.s)
+        return v_null();
+    for (int p = node; p > 0; p = html_dom_parent(p))
+        if (html_dom_matches(p, s.u.s->s))
+            return dom_mk_node(p);
+    return v_null();
+}
+
+static JsVal n_elem_matches(JsVal thisv, JsVal *args, int argc)
+{
+    int node = dom_this_node(thisv);
+    JsVal s = to_strv(arg(args, argc, 0));
+    if (node <= 0 || s.t != JV_STR || !s.u.s)
+        return v_bool(0);
+    return v_bool(html_dom_matches(node, s.u.s->s));
+}
+
+static JsVal n_elem_rect(JsVal thisv, JsVal *args, int argc)
+{
+    (void)args; (void)argc;
+    int node = dom_this_node(thisv);
+    int x = 0, y = 0, w = 0, h = 0;
+    if (node > 0)
+        html_dom_box(node, &x, &y, &w, &h);
+    JsObj *r = mk_obj(KJ_PLAIN);
+    if (!r)
+        return v_null();
+    raw_set(r, "x", v_num(x));
+    raw_set(r, "y", v_num(y));
+    raw_set(r, "left", v_num(x));
+    raw_set(r, "top", v_num(y));
+    raw_set(r, "width", v_num(w));
+    raw_set(r, "height", v_num(h));
+    raw_set(r, "right", v_num(x + w));
+    raw_set(r, "bottom", v_num(y + h));
+    return v_obj(r);
+}
+
+static JsVal n_elem_focus(JsVal thisv, JsVal *args, int argc)
+{
+    (void)args; (void)argc;
+    int node = dom_this_node(thisv);
+    if (node > 0) {
+        dom_focus_node = node;
+        dispatch_event(node, "focus", 0);
+    }
+    return v_undef();
+}
+
+static JsVal n_elem_blur(JsVal thisv, JsVal *args, int argc)
+{
+    (void)args; (void)argc;
+    int node = dom_this_node(thisv);
+    if (node > 0) {
+        if (dom_focus_node == node)
+            dom_focus_node = 0;
+        dispatch_event(node, "blur", 0);
+    }
+    return v_undef();
+}
+
+static JsVal n_elem_click(JsVal thisv, JsVal *args, int argc)
+{
+    (void)args; (void)argc;
+    int node = dom_this_node(thisv);
+    if (node > 0) {
+        if (dom_streq(html_dom_tag(node), "input")) {
+            char tp[24];
+            dom_attr_str(node, "type", tp, sizeof(tp));
+            if (dom_ci_eq(tp, "checkbox")) {
+                if (html_dom_has_attr(node, "checked"))
+                    html_dom_remove_attr(node, "checked");
+                else
+                    html_dom_set_attr(node, "checked", "");
+            }
+        }
+        dispatch_event(node, "click", 1);
+    }
+    return v_undef();
+}
+
+static JsVal n_elem_submit(JsVal thisv, JsVal *args, int argc)
+{
+    (void)args; (void)argc;
+    int node = dom_this_node(thisv);
+    if (node > 0)
+        dispatch_event(node, "submit", 1);
+    return v_undef();
+}
+
+static JsVal n_elem_dispatch_event(JsVal thisv, JsVal *args, int argc)
+{
+    int node = dom_this_node(thisv);
+    JsVal ev = arg(args, argc, 0);
+    if (node == -2) node = -1;
+    if (ev.t != JV_OBJ || !ev.u.o)
+        return v_bool(1);
+    JsVal tv = raw_get(ev.u.o, "type");
+    if (tv.t != JV_STR || !tv.u.s)
+        return v_bool(1);
+    dispatch_event_obj(node, tv.u.s->s, ev, 1);
+    JsVal dv = raw_get(ev.u.o, "defaultPrevented");
+    return v_bool(!(dv.t == JV_BOOL && dv.u.b));
+}
+
+/* ---- style method natives -------------------------------------------------- */
+
+static JsVal n_style_set_property(JsVal thisv, JsVal *args, int argc)
+{
+    if (thisv.t != JV_OBJ || !thisv.u.o)
+        return v_undef();
+    int node = thisv.u.o->index;
+    JsVal p = to_strv(arg(args, argc, 0));
+    JsVal v = to_strv(arg(args, argc, 1));
+    if (p.t != JV_STR || !p.u.s)
+        return v_undef();
+    dom_style_set(node, p.u.s->s,
+                  (v.t == JV_STR && v.u.s) ? v.u.s->s : "");
+    return v_undef();
+}
+
+static JsVal n_style_get_property(JsVal thisv, JsVal *args, int argc)
+{
+    if (thisv.t != JV_OBJ || !thisv.u.o)
+        return v_str("");
+    int node = thisv.u.o->index;
+    JsVal p = to_strv(arg(args, argc, 0));
+    if (p.t != JV_STR || !p.u.s)
+        return v_str("");
+    dom_style_get(node, p.u.s->s, dom_tmp, sizeof(dom_tmp));
+    return v_str(dom_tmp);
+}
+
+static JsVal n_style_remove_property(JsVal thisv, JsVal *args, int argc)
+{
+    if (thisv.t != JV_OBJ || !thisv.u.o)
+        return v_str("");
+    int node = thisv.u.o->index;
+    JsVal p = to_strv(arg(args, argc, 0));
+    if (p.t != JV_STR || !p.u.s)
+        return v_str("");
+    dom_style_get(node, p.u.s->s, dom_tmp, sizeof(dom_tmp));
+    JsVal old = v_str(dom_tmp);
+    dom_style_remove(node, p.u.s->s);
+    return old;
+}
+
+/* ---- event methods --------------------------------------------------------- */
+
+static JsVal n_event_prevent(JsVal thisv, JsVal *args, int argc)
+{
+    (void)args; (void)argc;
+    if (thisv.t != JV_OBJ || !thisv.u.o)
+        return v_undef();
+    raw_set(thisv.u.o, "defaultPrevented", v_bool(1));
+    raw_set(thisv.u.o, "__prevented", v_bool(1));
+    return v_undef();
+}
+
+static JsVal n_event_stop(JsVal thisv, JsVal *args, int argc)
+{
+    (void)args; (void)argc;
+    if (thisv.t == JV_OBJ && thisv.u.o)
+        raw_set(thisv.u.o, "__stop", v_bool(1));
+    return v_undef();
+}
+
+static JsVal n_event_stop_imm(JsVal thisv, JsVal *args, int argc)
+{
+    (void)args; (void)argc;
+    if (thisv.t == JV_OBJ && thisv.u.o) {
+        raw_set(thisv.u.o, "__stop", v_bool(1));
+        raw_set(thisv.u.o, "__stopimm", v_bool(1));
+    }
+    return v_undef();
+}
+
+static JsVal n_event_path(JsVal thisv, JsVal *args, int argc)
+{
+    (void)args; (void)argc;
+    JsVal arr = make_array_val();
+    if (thisv.t == JV_OBJ && thisv.u.o) {
+        JsVal t = raw_get(thisv.u.o, "target");
+        if (t.t == JV_OBJ)
+            array_put(arr, t);
+    }
+    return arr;
+}
+
+/* ---- canvas placeholders (Stage 6 fills these in) -------------------------- */
+
+static JsVal n_elem_get_context(JsVal thisv, JsVal *args, int argc)
+{
+    (void)thisv; (void)args; (void)argc;
+    return v_null();
+}
+
+static JsVal n_elem_to_data_url(JsVal thisv, JsVal *args, int argc)
+{
+    (void)thisv; (void)args; (void)argc;
+    return v_str("data:,");
+}
+
+/* ---- event listeners and dispatch ----------------------------------------- */
+
+static int dom_listener_target(JsVal thisv)
+{
+    if (thisv.t != JV_OBJ || !thisv.u.o)
+        return -1;                 /* bare addEventListener = window */
+    if (thisv.u.o->kind == KJ_ELEMENT)
+        return thisv.u.o->index;
+    if (thisv.u.o->kind == KJ_DOC)
+        return 0;
+    if (thisv.u.o->kind == KJ_WINDOW)
+        return -1;
+    return -1;
+}
+
+static JsVal n_elem_add_event(JsVal thisv, JsVal *args, int argc)
+{
+    int target = dom_listener_target(thisv);
+    JsVal typev = to_strv(arg(args, argc, 0));
+    JsVal fn = arg(args, argc, 1);
+    if (typev.t != JV_STR || !typev.u.s || fn.t != JV_OBJ)
+        return v_undef();
+    int capture = 0;
+    int once = 0;
+    JsVal opt = arg(args, argc, 2);
+    if (opt.t == JV_BOOL)
+        capture = opt.u.b;
+    else if (opt.t == JV_OBJ && opt.u.o) {
+        JsVal c = raw_get(opt.u.o, "capture");
+        JsVal o = raw_get(opt.u.o, "once");
+        if (c.t == JV_BOOL) capture = c.u.b;
+        if (o.t == JV_BOOL) once = o.u.b;
+    }
+    for (JsListener *l = listeners; l; l = l->next)
+        if (l->node == target && l->capture == capture &&
+            strcmp(l->type, typev.u.s->s) == 0 &&
+            l->fn.t == JV_OBJ && l->fn.u.o == fn.u.o)
+            return v_undef();
+    JsListener *l = (JsListener *)js_alloc(sizeof(JsListener));
+    if (!l)
+        return v_undef();
+    l->node = target;
+    l->capture = (u8)capture;
+    l->once = (u8)once;
+    dom_copy_n(l->type, typev.u.s->s, sizeof(l->type));
+    l->fn = fn;
+    l->next = listeners;
+    listeners = l;
+    return v_undef();
+}
+
+static JsVal n_elem_remove_event(JsVal thisv, JsVal *args, int argc)
+{
+    int target = dom_listener_target(thisv);
+    JsVal typev = to_strv(arg(args, argc, 0));
+    JsVal fn = arg(args, argc, 1);
+    if (typev.t != JV_STR || !typev.u.s)
+        return v_undef();
+    int capture = 0;
+    JsVal opt = arg(args, argc, 2);
+    if (opt.t == JV_BOOL) capture = opt.u.b;
+    JsListener **pp = &listeners;
+    while (*pp) {
+        JsListener *l = *pp;
+        if (l->node == target && l->capture == capture &&
+            strcmp(l->type, typev.u.s->s) == 0 &&
+            l->fn.t == JV_OBJ && fn.t == JV_OBJ &&
+            l->fn.u.o == fn.u.o) {
+            *pp = l->next;
+            return v_undef();
+        }
+        pp = &l->next;
+    }
+    return v_undef();
+}
+
+static JsVal dom_make_event(const char *type, int target, int bubbles)
+{
+    JsObj *e = mk_obj(KJ_PLAIN);
+    if (!e)
+        return v_undef();
+    JsVal ev = v_obj(e);
+    raw_set(e, "type", v_str(type));
+    JsVal tgt = target < 0
+                    ? (dom_win_obj ? v_obj(dom_win_obj) : v_null())
+                    : dom_mk_node(target);
+    raw_set(e, "target", tgt);
+    raw_set(e, "currentTarget", tgt);
+    raw_set(e, "bubbles", v_bool(bubbles));
+    raw_set(e, "cancelable", v_bool(1));
+    raw_set(e, "defaultPrevented", v_bool(0));
+    raw_set(e, "timeStamp", v_num((i64)timer_ms()));
+    raw_set(e, "preventDefault", mk_native("preventDefault", n_event_prevent));
+    raw_set(e, "stopPropagation", mk_native("stopPropagation", n_event_stop));
+    raw_set(e, "stopImmediatePropagation",
+            mk_native("stopImmediatePropagation", n_event_stop_imm));
+    raw_set(e, "composedPath", mk_native("composedPath", n_event_path));
+    return ev;
+}
+
+static int dom_event_stopped(JsVal ev)
+{
+    if (ev.t != JV_OBJ || !ev.u.o)
+        return 1;
+    JsVal s = raw_get(ev.u.o, "__stop");
+    if (s.t == JV_BOOL && s.u.b)
+        return 1;
+    JsVal si = raw_get(ev.u.o, "__stopimm");
+    return si.t == JV_BOOL && si.u.b;
+}
+
+static int dom_event_stopped_imm(JsVal ev)
+{
+    if (ev.t != JV_OBJ || !ev.u.o)
+        return 1;
+    JsVal si = raw_get(ev.u.o, "__stopimm");
+    return si.t == JV_BOOL && si.u.b;
+}
+
+static void dom_call_handlers(int cur, const char *type, JsVal ev, int capture)
+{
+    if (js_failed)
+        return;
+    for (JsListener *l = listeners; l && !js_failed; l = l->next) {
+        if (l->node != cur || strcmp(l->type, type) != 0)
+            continue;
+        if (l->capture != capture)
+            continue;
+        if (dom_event_stopped_imm(ev))
+            break;
+        JsVal thisv = dom_self_value(cur);
+        raw_set(ev.u.o, "currentTarget", thisv);
+        JsVal av[1];
+        av[0] = ev;
+        call_value(l->fn, thisv, av, 1);
+        if (l->once) {
+            /* Mark the handler as spent without disturbing the walk. */
+            l->type[0] = 0;
+        }
+    }
+}
+
+static void dom_call_on_handler(int cur, const char *type, JsVal ev)
+{
+    if (js_failed || dom_event_stopped_imm(ev))
+        return;
+    char prop[48];
+    int n = 0;
+    prop[n++] = 'o';
+    prop[n++] = 'n';
+    for (int i = 0; type[i] && n < 46; i++)
+        prop[n++] = type[i];
+    prop[n] = 0;
+    JsVal h = v_undef();
+    if (cur > 0) {
+        JsObj *w = dom_cache[cur];
+        if (w)
+            h = raw_get(w, prop);
+    } else if (cur == 0) {
+        if (dom_doc_obj)
+            h = raw_get(dom_doc_obj, prop);
+    } else {
+        if (dom_win_obj)
+            h = raw_get(dom_win_obj, prop);
+        if ((h.t != JV_OBJ || !h.u.o) && globals)
+            h = env_get(globals, prop);
+    }
+    if (h.t != JV_OBJ || !h.u.o)
+        return;
+    if (h.u.o->kind != KJ_FUNC && h.u.o->kind != KJ_NATIVE)
+        return;
+    JsVal thisv = cur < 0 ? (dom_win_obj ? v_obj(dom_win_obj) : v_null())
+                          : dom_self_value(cur);
+    raw_set(ev.u.o, "currentTarget", thisv);
+    JsVal av[1];
+    av[0] = ev;
+    call_value(h, thisv, av, 1);
+}
+
+static void dom_dispatch_event_path(int node, const char *type, JsVal ev,
+                                    int bubbles)
+{
+    int path[160];
+    int np = 0;
+    if (node >= 0) {
+        int cur = node;
+        while (cur >= 0 && np < 150) {
+            path[np++] = cur;
+            if (cur == 0)
+                break;
+            cur = html_dom_parent(cur);
+        }
+        if (np > 0 && path[np - 1] == 0) {
+            if (np < 159)
+                path[np++] = -1;
+        } else if (node > 0 && np < 159) {
+            path[np++] = 0;
+            path[np++] = -1;
+        }
+    } else {
+        path[np++] = -1;
+    }
+    /* Capture phase, from the window down to (but not including) target. */
+    for (int i = np - 1; i >= 1 && !dom_event_stopped(ev); i--) {
+        dom_call_handlers(path[i], type, ev, 1);
+    }
+    /* Target phase. */
+    if (np > 0 && !dom_event_stopped(ev)) {
+        dom_call_handlers(path[0], type, ev, 1);
+        if (!dom_event_stopped_imm(ev)) {
+            dom_call_handlers(path[0], type, ev, 0);
+            dom_call_on_handler(path[0], type, ev);
+        }
+    }
+    /* Bubble phase. */
+    if (bubbles) {
+        for (int i = 1; i < np && !dom_event_stopped(ev); i++) {
+            dom_call_handlers(path[i], type, ev, 0);
+            dom_call_on_handler(path[i], type, ev);
+        }
+    }
+}
+
+static void dispatch_event(int node, const char *type, int bubbles)
+{
+    if (js_failed)
+        return;
+    JsVal ev = dom_make_event(type, node, bubbles);
+    if (ev.t != JV_OBJ)
+        return;
+    dom_dispatch_event_path(node, type, ev, bubbles);
+}
+
+static void dispatch_event_obj(int node, const char *type, JsVal ev, int bubbles)
+{
+    if (js_failed || ev.t != JV_OBJ)
+        return;
+    if (node >= 0 && raw_get(ev.u.o, "target").t == JV_UNDEF)
+        raw_set(ev.u.o, "target", dom_mk_node(node));
+    dom_dispatch_event_path(node, type, ev, bubbles);
+}
+
+
 
 static JsVal get_prop(JsVal obj, const char *name)
 {
@@ -1845,26 +4235,26 @@ static JsVal get_prop(JsVal obj, const char *name)
     }
 
     if (o->kind == KJ_ELEMENT) {
-        if (strcmp(name, "value") == 0 || strcmp(name, "textContent") == 0 ||
-            strcmp(name, "innerHTML") == 0) {
-            JsProp *p = find_prop(o, name);
-            if (p)
-                return p->val;
-            if (o->index >= 0 && o->index < html_page.field_count)
-                return v_str(html_page.fields[o->index].value);
-            return v_str("");
-        }
-        if (strcmp(name, "addEventListener") == 0)
-            return mk_native("addEventListener", n_elem_add_event);
-        if (strcmp(name, "focus") == 0 || strcmp(name, "blur") == 0 ||
-            strcmp(name, "click") == 0)
-            return mk_native(name, n_identity);
-        if (strcmp(name, "id") == 0 || strcmp(name, "name") == 0) {
-            if (o->index >= 0 && o->index < html_page.field_count)
-                return v_str(html_page.fields[o->index].id);
-            return v_str("");
-        }
+        int handled = 0;
+        JsVal r = dom_elem_get(o, name, &handled);
+        if (handled)
+            return r;
+        JsProp *p = find_prop(o, name);
+        return p ? p->val : v_undef();
     }
+
+    if (o->kind == KJ_STYLE) {
+        JsVal r = dom_style_get_prop(o, name);
+        if (r.t != JV_UNDEF)
+            return r;
+        return v_str("");
+    }
+
+    if (o->kind == KJ_CLASSLIST)
+        return dom_classlist_get(o, name);
+
+    if (o->kind == KJ_DATASET)
+        return dom_dataset_get(o, name);
 
     if (o->kind == KJ_WS) {
         if (strcmp(name, "readyState") == 0) {
@@ -1878,12 +4268,26 @@ static JsVal get_prop(JsVal obj, const char *name)
     }
 
     if (o->kind == KJ_DOC) {
-        if (strcmp(name, "getElementById") == 0)
-            return mk_native("getElementById", n_doc_getbyid);
-        if (strcmp(name, "createElement") == 0)
-            return mk_native("createElement", n_doc_create);
-        if (strcmp(name, "querySelector") == 0)
-            return mk_native("querySelector", n_doc_query);
+        int handled = 0;
+        JsVal r = dom_doc_get(name, &handled);
+        if (handled)
+            return r;
+    }
+
+    if (o->kind == KJ_WINDOW) {
+        int handled = 0;
+        JsVal r = dom_window_get(name, &handled);
+        if (handled)
+            return r;
+        JsVal pv = raw_get(o, name);
+        if (pv.t != JV_UNDEF)
+            return pv;
+        if (globals) {
+            JsVal gv = env_get(globals, name);
+            if (gv.t != JV_UNDEF)
+                return gv;
+        }
+        return v_undef();
     }
 
     JsProp *p = find_prop(o, name);
@@ -1897,23 +4301,29 @@ static void set_prop(JsVal obj, const char *name, JsVal val)
     if (obj.t != JV_OBJ || !obj.u.o)
         return;
     JsObj *o = obj.u.o;
-    if (o->kind == KJ_ELEMENT &&
-        (strcmp(name, "value") == 0 || strcmp(name, "textContent") == 0 ||
-         strcmp(name, "innerHTML") == 0)) {
-        if (o->index >= 0 && o->index < html_page.field_count &&
-            strcmp(name, "innerHTML") != 0) {
-            JsVal s = to_strv(val);
-            HtmlField *f = &html_page.fields[o->index];
-            int n = s.t == JV_STR && s.u.s ? s.u.s->len : 0;
-            if (n > (int)sizeof(f->value) - 1)
-                n = (int)sizeof(f->value) - 1;
-            for (int i = 0; i < n; i++)
-                f->value[i] = s.u.s->s[i];
-            f->value[n] = 0;
-            f->len = (u8)n;
+    if (o->kind == KJ_ELEMENT) {
+        if (dom_elem_set(o, name, val))
             return;
-        }
         raw_set(o, name, val);
+        return;
+    }
+    if (o->kind == KJ_STYLE) {
+        dom_style_set_prop(o, name, val);
+        return;
+    }
+    if (o->kind == KJ_DATASET) {
+        dom_dataset_set(o, name, val);
+        return;
+    }
+    if (o->kind == KJ_DOC) {
+        dom_doc_set(name, val);
+        if (strcmp(name, "title") == 0)
+            return;
+        raw_set(o, name, val);
+        return;
+    }
+    if (o->kind == KJ_WINDOW) {
+        dom_window_set(name, val);
         return;
     }
     raw_set(o, name, val);
@@ -2478,139 +4888,10 @@ static JsTimer timers[JS_TIMER_MAX];
 static int timer_next = 1;
 static u64 timer_now;
 
-typedef struct JsListener {
-    int field;
-    char type[12];
-    JsVal fn;
-    struct JsListener *next;
-} JsListener;
-
-static JsListener *listeners;
 static JsObj *ws_obj;
 static int ws_seen_open;
 static int ws_seen_error;
-
-static JsEnv *globals;
 static int js_in_pump;
-
-static JsVal mk_element(int index)
-{
-    JsObj *o = mk_obj(KJ_ELEMENT);
-    if (!o)
-        return v_undef();
-    o->index = index;
-    if (index >= 0 && index < html_page.field_count) {
-        raw_set(o, "id", v_str(html_page.fields[index].id));
-        raw_set(o, "name", v_str(html_page.fields[index].name));
-    }
-    raw_set(o, "style", v_obj(mk_obj(KJ_PLAIN)));
-    return v_obj(o);
-}
-
-static JsVal n_doc_getbyid(JsVal thisv, JsVal *args, int argc)
-{
-    (void)thisv;
-    JsVal idv = to_strv(arg(args, argc, 0));
-    if (idv.t != JV_STR || !idv.u.s)
-        return v_null();
-    for (int i = 0; i < html_page.field_count; i++) {
-        if (strcmp(html_page.fields[i].id, idv.u.s->s) == 0 ||
-            strcmp(html_page.fields[i].name, idv.u.s->s) == 0)
-            return mk_element(i);
-    }
-    return v_null();
-}
-
-static JsVal n_doc_query(JsVal thisv, JsVal *args, int argc)
-{
-    JsVal s = to_strv(arg(args, argc, 0));
-    if (s.t == JV_STR && s.u.s && s.u.s->s[0] == '#') {
-        JsVal a = v_str(s.u.s->s + 1);
-        return n_doc_getbyid(thisv, &a, 1);
-    }
-    return v_null();
-}
-
-static JsVal n_elem_append(JsVal thisv, JsVal *args, int argc)
-{
-    if (thisv.t != JV_OBJ || !thisv.u.o)
-        return v_undef();
-    JsVal child = arg(args, argc, 0);
-    JsVal kids = get_prop(thisv, "children");
-    if (kids.t != JV_OBJ)
-        return v_undef();
-    return n_a_push(kids, &child, 1);
-}
-
-static JsVal n_doc_create(JsVal thisv, JsVal *args, int argc)
-{
-    (void)thisv;
-    JsObj *o = mk_obj(KJ_PLAIN);
-    JsVal ov = v_obj(o);
-    JsVal tag = to_strv(arg(args, argc, 0));
-    raw_set(o, "tagName", tag);
-    raw_set(o, "className", v_str(""));
-    raw_set(o, "textContent", v_str(""));
-    raw_set(o, "innerHTML", v_str(""));
-    raw_set(o, "style", v_obj(mk_obj(KJ_PLAIN)));
-    JsObj *kids = mk_obj(KJ_ARRAY);
-    raw_set(o, "children", v_obj(kids));
-    raw_set(o, "appendChild", mk_native("appendChild", n_elem_append));
-    return ov;
-}
-
-static JsVal n_elem_add_event(JsVal thisv, JsVal *args, int argc)
-{
-    if (thisv.t != JV_OBJ || !thisv.u.o)
-        return v_undef();
-    JsVal typev = to_strv(arg(args, argc, 0));
-    JsVal fn = arg(args, argc, 1);
-    if (typev.t != JV_STR || !typev.u.s || fn.t != JV_OBJ)
-        return v_undef();
-    JsListener *l = (JsListener *)js_alloc(sizeof(JsListener));
-    if (!l)
-        return v_undef();
-    l->field = thisv.u.o->index;
-    int n = 0;
-    while (typev.u.s->s[n] && n < (int)sizeof(l->type) - 1) {
-        l->type[n] = typev.u.s->s[n];
-        n++;
-    }
-    l->type[n] = 0;
-    l->fn = fn;
-    l->next = listeners;
-    listeners = l;
-    return v_undef();
-}
-
-static void dispatch(int field, const char *type)
-{
-    if (field < 0 || js_failed)
-        return;
-    JsVal el = mk_element(field);
-    JsVal ev = v_obj(mk_obj(KJ_PLAIN));
-    raw_set(ev.u.o, "type", v_str(type));
-    raw_set(ev.u.o, "target", el);
-    JsVal args[1];
-    args[0] = ev;
-    for (JsListener *l = listeners; l; l = l->next) {
-        if (l->field == field && strcmp(l->type, type) == 0) {
-            call_value(l->fn, el, args, 1);
-            if (js_failed)
-                return;
-        }
-    }
-    char prop[16];
-    int n = 0;
-    prop[n++] = 'o';
-    prop[n++] = 'n';
-    for (int i = 0; type[i] && n < 14; i++)
-        prop[n++] = type[i];
-    prop[n] = 0;
-    JsVal h = get_prop(el, prop);
-    if (h.t == JV_OBJ && h.u.o && h.u.o->kind == KJ_FUNC)
-        call_value(h, el, args, 1);
-}
 
 /* ---- timers ------------------------------------------------------------- */
 static JsVal n_set_timer(JsVal thisv, JsVal *args, int argc, int every)
@@ -2796,13 +5077,10 @@ static void install_globals(JsEnv *g)
     raw_set(json, "stringify", mk_native("stringify", n_json_stringify));
     env_define(g, "JSON", v_obj(json));
 
-    JsObj *doc = mk_obj(KJ_DOC);
-    raw_set(doc, "getElementById", mk_native("getElementById", n_doc_getbyid));
-    raw_set(doc, "createElement", mk_native("createElement", n_doc_create));
-    raw_set(doc, "querySelector", mk_native("querySelector", n_doc_query));
-    raw_set(doc, "title", v_str(""));
-    raw_set(doc, "body", v_obj(mk_obj(KJ_PLAIN)));
-    env_define(g, "document", v_obj(doc));
+    dom_doc_obj = mk_obj(KJ_DOC);
+    if (dom_doc_obj)
+        dom_doc_obj->index = 0;
+    env_define(g, "document", dom_doc_obj ? v_obj(dom_doc_obj) : v_null());
 
     JsObj *ws = mk_obj(KJ_NATIVE);
     ws->native = n_ws_constructor;
@@ -2821,16 +5099,15 @@ static void install_globals(JsEnv *g)
     env_define(g, "NaN", v_num(0));
     env_define(g, "Infinity", v_num(0));
 
-    /* A small window object: scripts often read window.location or hang
-       handlers on it.  The engine's globals are the page's global scope, so
-       reads fall back to undefined rather than throwing. */
-    JsObj *win = mk_obj(KJ_PLAIN);
-    raw_set(win, "document", env_get(g, "document"));
-    raw_set(win, "location", env_get(g, "location"));
-    raw_set(win, "console", env_get(g, "console"));
-    raw_set(win, "innerWidth", v_num(html_page.width));
-    raw_set(win, "innerHeight", v_num(html_page.height));
-    env_define(g, "window", v_obj(win));
+    /* The window shares the page's globals; DOM events dispatch to it and
+       document.* methods can resolve back through it. */
+    dom_win_obj = mk_obj(KJ_WINDOW);
+    env_define(g, "window", dom_win_obj ? v_obj(dom_win_obj) : v_null());
+    env_define(g, "self", dom_win_obj ? v_obj(dom_win_obj) : v_null());
+    env_define(g, "globalThis", dom_win_obj ? v_obj(dom_win_obj) : v_null());
+    env_define(g, "addEventListener", mk_native("addEventListener", n_elem_add_event));
+    env_define(g, "removeEventListener", mk_native("removeEventListener", n_elem_remove_event));
+    env_define(g, "dispatchEvent", mk_native("dispatchEvent", n_elem_dispatch_event));
 }
 
 /* ------------------------------------------------------------------------- */
@@ -2847,6 +5124,10 @@ void js_reset(void)
     js_this = v_undef();
     js_depth = 0;
     listeners = 0;
+    memset(dom_cache, 0, sizeof(dom_cache));
+    dom_doc_obj = 0;
+    dom_win_obj = 0;
+    dom_focus_node = 0;
     ws_obj = 0;
     ws_seen_open = 0;
     ws_seen_error = 0;
@@ -2893,11 +5174,10 @@ void js_load(const char *src, int len, const char *url)
     if (!js_failed)
         eval_list(head, globals);
 
-    if (!js_failed) {
-        JsVal h = env_get(globals, "onload");
-        if (h.t == JV_OBJ && h.u.o->kind == KJ_FUNC)
-            call_value(h, v_undef(), 0, 0);
-    }
+    if (!js_failed)
+        dispatch_event(0, "DOMContentLoaded", 1);
+    if (!js_failed)
+        dispatch_event(-1, "load", 0);
 
     if (js_failed) {
         serial_write("js: error: ");
@@ -3003,16 +5283,33 @@ const char *js_error_text(void)
 
 void js_dom_click(int field_index)
 {
-    dispatch(field_index, "click");
+    int node = html_dom_field_node(field_index);
+    if (node < 0)
+        return;
+    dom_focus_node = node;
+    dispatch_event(node, "click", 1);
 }
 
 void js_dom_input(int field_index, const char *value)
 {
-    (void)value;
-    dispatch(field_index, "input");
+    int node = html_dom_field_node(field_index);
+    if (node < 0)
+        return;
+    if (value)
+        html_dom_set_value(node, value);
+    dispatch_event(node, "input", 1);
+    dispatch_event(node, "change", 1);
 }
 
 void js_dom_submit(int field_index)
 {
-    dispatch(field_index, "submit");
+    int node = html_dom_field_node(field_index);
+    if (node < 0)
+        return;
+    for (int p = node; p > 0; p = html_dom_parent(p))
+        if (dom_streq(html_dom_tag(p), "form")) {
+            node = p;
+            break;
+        }
+    dispatch_event(node, "submit", 1);
 }
