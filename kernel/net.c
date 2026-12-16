@@ -1401,6 +1401,9 @@ static char http_location[192];
 static char http_ctype[64];
 static char http_cenc[16];
 
+/* Set-Cookie of the most recent response, for the browser cookie jar. */
+static char http_set_cookie[512];
+
 /* Decompressed bodies are staged here before they go back to the caller's
    buffer, which may be smaller than the decoded page. */
 #define HTTP_PLAIN_MAX (768 * 1024)
@@ -1468,6 +1471,9 @@ static int http_split(char *buf, int len, int *status_out)
                                    http_location, sizeof(http_location));
             http_ctype[0] = 0;
             http_cenc[0] = 0;
+            http_set_cookie[0] = 0;
+            (void)http_find_header(buf, i, "Set-Cookie",
+                                   http_set_cookie, sizeof(http_set_cookie));
             (void)http_find_header(buf, i, "Content-Type",
                                    http_ctype, sizeof(http_ctype));
             (void)http_find_header(buf, i, "Content-Encoding",
@@ -2281,6 +2287,85 @@ int net_http_url_ex(const char *url, const HttpRequest *req,
     return rc >= 0 && status >= 300 ? -status : rc;
 }
 
+/* Browser-style request: follows HTTP redirects and reports the final status
+   code through status_out while keeping the body in req->out.  Returns the
+   body length, or a negative network/protocol error. */
+int net_http_request_url(const char *url, const HttpRequest *req,
+                         int *status_out, char *err, int errlen)
+{
+    if (errlen > 0) err[0] = 0;
+    if (status_out) *status_out = 0;
+    if (!url || !url[0]) {
+        set_err(err, errlen, "Empty address");
+        return -1;
+    }
+    http_trace[0] = 0;
+    char cur[192];
+    int cl = 0;
+    while (url[cl] && cl < (int)sizeof(cur) - 1) { cur[cl] = url[cl]; cl++; }
+    cur[cl] = 0;
+
+    HttpRequest local = *req;
+    const char *method = local.method ? local.method : "GET";
+    const u8 *body = local.body;
+    u32 body_len = local.body_len;
+    int timeout_ms = local.timeout_ms > 0 ? local.timeout_ms : 8000;
+
+    for (int hop = 0; hop < 6; hop++) {
+        char host[64], path[160];
+        int port = 80;
+        NetIf *ifp = 0;
+        u32 ip = 0;
+
+        local.method = method;
+        local.body = body;
+        local.body_len = body_len;
+        local.timeout_ms = timeout_ms;
+        if (http_resolve_url(cur, &local, &ifp, &ip, &port, host, sizeof(host),
+                             path, sizeof(path), err, errlen) < 0)
+            return -1;
+        local.host = host;
+        local.path = path;
+
+        int status = 0;
+        int rc = net_http_request(ifp, ip, (u16)port, &local, &status);
+        if (status_out) *status_out = status;
+        if (rc < 0) {
+            if (errlen > 0) {
+                const char *e = rc == -1 ? "Connection failed or timed out"
+                                         : rc == -2 ? "Malformed HTTP response"
+                                                    : "Request failed";
+                if (rc == -4 && http_tls_error) e = http_tls_error;
+                set_err(err, errlen, e);
+            }
+            return rc;
+        }
+        if ((status == 301 || status == 302 || status == 303 ||
+             status == 307 || status == 308) && http_location[0]) {
+            char next[192];
+            if (url_join(cur, http_location, next, sizeof(next)) == 0) {
+                int k = 0;
+                while (next[k] && k < (int)sizeof(cur) - 1) {
+                    cur[k] = next[k];
+                    k++;
+                }
+                cur[k] = 0;
+                if (status == 303 ||
+                    ((status == 301 || status == 302) &&
+                     method && strcmp(method, "POST") == 0)) {
+                    method = "GET";
+                    body = 0;
+                    body_len = 0;
+                }
+                continue;
+            }
+        }
+        return rc;
+    }
+    set_err(err, errlen, "Too many redirects");
+    return -3;
+}
+
 int net_http_post_auth(const char *url, const char *content_type,
                        const char *bearer, const char *body,
                        char *out, int max, char *err, int errlen,
@@ -2323,6 +2408,11 @@ int net_http_post(const char *url, const char *content_type,
 const char *net_http_content_type(void)
 {
     return http_ctype;
+}
+
+const char *net_http_set_cookie(void)
+{
+    return http_set_cookie;
 }
 
 int net_http_fetch(const char *url, u8 *out, int max, int timeout_ms,

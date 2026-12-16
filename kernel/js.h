@@ -32,5 +32,18 @@ const char *js_error_text(void);
 void js_dom_click(int field_index);
 void js_dom_input(int field_index, const char *value);
 void js_dom_submit(int field_index);
+/* Hit-test a page-space click against the grecaptcha widget and onclick
+   handlers.  Returns 1 when the click was consumed by the page. */
+int  js_dom_click_at(int px, int py);
+
+/* Page navigation requests: 0 none, 1 reload, 2 location.assign()/href. */
+int  js_reload_requested(void);
+void js_clear_reload_request(void);
+const char *js_location_url(void);
+
+/* Cookie jar used by fetch() and the browser's own navigation. */
+const char *js_cookie_header(void);
+void js_set_cookie(const char *name, const char *value);
+void js_set_cookie_from_header(const char *set_cookie);
 
 #endif

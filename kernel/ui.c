@@ -1035,6 +1035,50 @@ static void browser_history_push(const char *url)
     browser_hist_count++;
 }
 
+/* Browser page load with the current cookie jar attached.  The kernel HTTP
+   client supplies the response body and final status; Set-Cookie from the
+   response is fed back into the browser jar before the next request. */
+static int browser_fetch_get(const char *url, int timeout_ms,
+                             char *err, int errlen)
+{
+    static char hdr[4200];
+    int hn = 0;
+    const char *cookie = js_cookie_header();
+    if (cookie && cookie[0]) {
+        const char *p = "Cookie: ";
+        for (int i = 0; p[i] && hn < (int)sizeof(hdr) - 8; i++)
+            hdr[hn++] = p[i];
+        for (int i = 0; cookie[i] && hn < (int)sizeof(hdr) - 8; i++)
+            hdr[hn++] = cookie[i];
+        hdr[hn++] = '\r';
+        hdr[hn++] = '\n';
+    }
+    hdr[hn] = 0;
+
+    HttpRequest req;
+    req.method = "GET";
+    req.host = 0;
+    req.path = 0;
+    req.headers = hn ? hdr : 0;
+    req.body = 0;
+    req.body_len = 0;
+    req.out = browser_body;
+    req.max = (int)sizeof(browser_body);
+    req.timeout_ms = timeout_ms;
+
+    int status = 0;
+    err[0] = 0;
+    int rc = net_http_request_url(url, &req, &status, err, errlen);
+    if (rc < 0)
+        return rc;
+    const char *sc = net_http_set_cookie();
+    if (sc && sc[0])
+        js_set_cookie_from_header(sc);
+    if (status >= 300)
+        return -status;
+    return rc;
+}
+
 static void browser_navigate(const char *url, int w, int record)
 {
     if (!url || !url[0])
@@ -1107,8 +1151,7 @@ static void browser_navigate(const char *url, int w, int record)
         }
 
         char err[64];
-        int r = net_http_url(full, browser_body, sizeof(browser_body), err,
-                             sizeof(err), 8000);
+        int r = browser_fetch_get(full, 8000, err, sizeof(err));
 
         /* Nothing came back at all.  Plenty of hosts now answer plain HTTP
            on port 80 with a reset or a bare close, and a few only speak
@@ -1121,8 +1164,7 @@ static void browser_navigate(const char *url, int w, int record)
             url_scheme_swap(alt, sizeof(alt), full,
                             starts_with_ci(full, "https://") ? "http://"
                                                              : "https://");
-            int r2 = net_http_url(alt, browser_body, sizeof(browser_body),
-                                  err, sizeof(err), 10000);
+            int r2 = browser_fetch_get(alt, 10000, err, sizeof(err));
             if (r2 > -300) {
                 r = r2;
                 if (r2 > 0) {
@@ -1354,6 +1396,8 @@ static void browser_navigate(const char *url, int w, int record)
 
 void app_browser_body(int x, int y, int w, int h)
 {
+    if (browser_html && html_dom_dirty())
+        html_relayout(browser_html_w);
     int nav_w = S(30);
     int bx = x + S(2);
 
@@ -1993,6 +2037,8 @@ static int app_browser_click(int x, int y, int w, int h, int mx, int my)
                 return 1;
             }
             browser_field = -1;
+            if (js_dom_click_at(px, py))
+                return 1;
             int li = html_hit_link(px, py);
             if (li >= 0) {
                 char url[URL_MAX];
@@ -5525,6 +5571,17 @@ static int ui_update(void)
         next[k] = 0;
         ui_pending_url_set = 0;
         browser_navigate(next, wins[APP_BROWSER].w - S(28), 1);
+    }
+    if (!ui_busy && window_visible(APP_BROWSER) && js_reload_requested()) {
+        int kind = js_reload_requested();
+        js_clear_reload_request();
+        char next[URL_MAX];
+        const char *src = kind == 2 ? js_location_url() : browser_url;
+        int k = 0;
+        while (src && src[k] && k < URL_MAX - 1) { next[k] = src[k]; k++; }
+        next[k] = 0;
+        if (next[0])
+            browser_navigate(next, wins[APP_BROWSER].w - S(28), 0);
     }
     int dirty = ui_keyboard();
     module_sync();

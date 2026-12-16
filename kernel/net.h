@@ -79,6 +79,10 @@ int    net_http_url_ex(const char *url, const HttpRequest *req,
 int    net_http_post(const char *url, const char *content_type,
                      const char *body, char *out, int max,
                      char *err, int errlen, int timeout_ms);
+/* Browser-style request with redirect following and final status code. */
+int    net_http_request_url(const char *url, const HttpRequest *req,
+                            int *status_out, char *err, int errlen);
+const char *net_http_set_cookie(void);
 /* Same, with an optional bearer token sent as "Authorization: Bearer <token>". */
 int    net_http_post_auth(const char *url, const char *content_type,
                           const char *bearer, const char *body,

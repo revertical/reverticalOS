@@ -17,8 +17,27 @@
 #include "string.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 
 /* ---- kernel stubs ------------------------------------------------------- */
+void *kmalloc(size_t n) { return malloc(n); }
+void kfree(void *p) { free(p); }
+static char test_http_body[512];
+static int test_http_status = 400;
+int js_net_http_impl(const char *method, const char *url,
+                     const char *headers, const char *body,
+                     char *out, int max, int *status_out)
+{
+    (void)headers;
+    snprintf(test_http_body, sizeof(test_http_body),
+             "{\"detail\":\"Captcha verification failed\"}");
+    if (status_out) *status_out = test_http_status;
+    int n = 0;
+    while (test_http_body[n] && n < max - 1) { out[n] = test_http_body[n]; n++; }
+    out[n] = 0;
+    (void)method; (void)url; (void)body;
+    return 1;
+}
 static u64 fake_now;
 u64 timer_ms(void) { return fake_now; }
 void serial_write(const char *s) { fputs(s, stdout); }
@@ -330,6 +349,56 @@ int main(void)
     check("location result",
           comparison(attr_of(find_id("root"), "data-out"),
                      "test http: / object"));
+
+    /* Dynamic script loading + grecaptcha host path (the Nysara gate). */
+    {
+        static const char gate_html[] =
+            "<html><head></head><body>"
+            "<div id='box'><span id='load'>CAPTCHA is loading...</span></div>"
+            "<div id='err'></div>"
+            "<script>var KEY='test';"
+            "window.onGate = function() {"
+            "  document.getElementById('load').remove();"
+            "  grecaptcha.render('box', { sitekey: KEY, theme: 'dark',"
+            "    callback: async function(token) {"
+            "      try {"
+            "        const r = await fetch('/api/human', { method: 'POST',"
+            "          headers: { 'Content-Type': 'application/json' },"
+            "          body: JSON.stringify({ captcha_token: token }) });"
+            "        if (!r.ok) throw new Error((await r.json()).detail || 'Verification failed');"
+            "        location.reload();"
+            "      } catch (e) {"
+            "        document.getElementById('err').textContent = e.message;"
+            "        grecaptcha.reset();"
+            "      }"
+            "    } });"
+            "};</script>"
+            "<script>(function() {"
+            "  var s = document.createElement('script');"
+            "  s.src = 'https://www.google.com/recaptcha/api.js?onload=onGate&render=explicit';"
+            "  s.async = true; s.defer = true;"
+            "  document.head.appendChild(s);"
+            "})();</script></body></html>";
+        setup_html(gate_html);
+        js_load(html_scripts(), html_script_len(), "https://example.test/login");
+        check("gate script runs", js_active());
+        check("gate loading removed", find_id("load") < 0);
+        int rb = find_id("recaptcha-box");
+        check("gate widget rendered", rb >= 0);
+        int bx = 0, by = 0, bw = 0, bh = 0;
+        if (rb >= 0) html_dom_box(rb, &bx, &by, &bw, &bh);
+        test_http_status = 400;
+        int hit = js_dom_click_at(bx + bw / 2, by + bh / 2);
+        check("gate click handled", hit == 1);
+        int er = find_id("err");
+        check("gate error shown", er >= 0 &&
+              contains_str(text_of(er), "Captcha verification failed"));
+        test_http_status = 200;
+        hit = js_dom_click_at(bx + bw / 2, by + bh / 2);
+        check("gate success reloads", hit == 1 && js_reload_requested() == 1);
+        js_clear_reload_request();
+        test_http_status = 400;
+    }
 
     /* Errors are reported, not fatal to the process. */
     js_load("var x = ;", 9, "http://test/");

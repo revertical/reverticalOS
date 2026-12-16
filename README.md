@@ -229,9 +229,10 @@ is preferred, and the UI scales with the display height.
   close and minimise buttons, buttons, text fields, switches, checkboxes,
   progress bars and a colour picker, all drawn by the library; the kernel
   panics without it too
-- Browser JavaScript: inline `<script>` with functions, closures, arrays,
-  objects, string and array methods, `Math`, `JSON`, timers and DOM-lite field
-  access, plus a `WebSocket` client over `ws://` and `wss://`
+- Browser JavaScript: inline and dynamically added `<script>` with modern
+  ES syntax, `fetch`, promises/async-await, cookies, live DOM/events, timers,
+  a `WebSocket` client over `ws://`/`wss://`, and a host `grecaptcha` widget
+  used by real CAPTCHA-gated sites
 - Intel PRO/1000 (e1000) polling driver for real laptop parts (I218-LM,
   I219-V and ~170 other IDs), ARP, IPv4, ICMP, UDP, DHCP, DNS, TCP and an
   HTTP/1.1 client with GET/POST/PUT/HEAD and chunked decoding, plus a TLS 1.2
@@ -1131,22 +1132,46 @@ page is laid out, so the script already sees the document. The engine in
 tree-walking evaluator with a page-lifetime arena instead of a collector; a
 navigation frees the whole page's objects, environments and closures at once.
 
-- values: numbers are 64-bit integers (there is no floating point in the
-  kernel, so `7/2` is `3`), strings, booleans, `null`, `undefined`, arrays,
-  objects and functions
-- statements: `var`/`let`/`const`, `function` declarations and expressions,
-  `if`/`else`, `for`, `while`, `do`, `return`, `break`, `continue`, blocks,
-  the conditional operator and the usual assignment and update forms
-- expressions: arithmetic, comparison (`==` and `===`), `&&`/`||`,
-  bitwise operators, string concatenation, `typeof`, member and index access,
+- values: 64-bit integer numbers (there is no floating point in the kernel,
+  so `7/2` is `3`), strings, booleans, `null`, `undefined`, arrays, objects,
+  functions, promises, `Map`/`Set`, `Date` and regular expressions; objects
+  use prototype chains and the engine allocates from a chunked page arena
+- statements: `var`/`let`/`const` with block scope, `function` declarations
+  and expressions, arrows, `async`/`await`, `class`, destructuring, spread,
+  template literals, `try`/`catch`/`throw`, `for`/`for..of`/`for..in`,
+  `while`, `do`, `switch`, `return`, `break`, `continue` and labels
+- expressions: arithmetic, comparison (`==` and `===`), logical/nullish and
+  optional-chaining operators, bitwise and shift operators, string
+  concatenation, `typeof`, `in`, `instanceof`, member and index access,
   calls, `new`, arrays and object literals
 - built-ins: `String` methods (`length`, `charAt`, `indexOf`, `substring`,
   `slice`, `split`, `trim`, `toUpperCase`, `toLowerCase`, `replace`,
-  `includes`, `startsWith`, `endsWith`, `repeat`), array methods (`push`,
-  `pop`, `shift`, `unshift`, `join`, `indexOf`, `slice`, `reverse`,
-  `forEach`, `map`), `Math` (`abs`, `floor`, `ceil`, `round`, `sqrt`, `pow`,
-  `min`, `max`, `random`), `JSON.stringify`, `parseInt`, `isNaN`,
-  `setTimeout`, `setInterval`, `clearTimeout`/`clearInterval` and `console`
+  `includes`, `startsWith`, `endsWith`, `repeat`, `padStart`/`padEnd`,
+  `charCodeAt`), array methods (`push`, `pop`, `shift`, `unshift`, `join`,
+  `indexOf`, `includes`, `slice`, `splice`, `reverse`, `sort`, `forEach`,
+  `map`, `filter`, `find`, `some`, `every`, `reduce`, `concat`, `flat`),
+  `Object` (`keys`, `values`, `entries`, `assign`), `Math`, `JSON`
+  (`parse`/`stringify`), `Promise` (`resolve`, `reject`, `all`, `race`,
+  `then`/`catch`/`finally`, microtask queue), `setTimeout`/`setInterval`,
+  `encodeURIComponent`/`decodeURIComponent`, `atob`/`btoa`, `URL`/
+  `URLSearchParams`, `TextEncoder`/`TextDecoder`, `navigator` and `console`
+- network and navigation: `fetch()` supports method, headers and string body,
+  resolves a Response with `ok`, `status`, `text()` and `json()`; requests
+  carry the browser cookie jar and `Set-Cookie` is persisted across page loads.
+  `location` exposes `protocol`, `host`, `hostname`, `pathname` and `origin`;
+  `location.reload()`/`assign()`/`replace()` ask the browser to navigate, and
+  `window.onload`/`DOMContentLoaded`/`load` events fire after scripts run
+- dynamic scripts: appending a `<script src>` element fetches the URL and
+  evaluates it in the page context; `recaptcha/api.js?onload=<cb>&render=...`
+  is recognised without fetching Google, sets `grecaptcha` ready and invokes
+  the named global callback so CAPTCHA gates render their real page flow
+- reCAPTCHA host: `grecaptcha.render(target, opts)` builds a dark checkbox
+  widget in the target, `reset`, `ready`, `execute` and `getResponse` exist,
+  and clicking the widget calls the page's callback with a local stub token.
+  The server-side `POST /api/human` is sent for real and a 400 detail is shown
+  in the page's error node; a real site that validates tokens with Google
+  needs a genuine reCAPTCHA token, so the stub path exercises the full UI and
+  error handling while the server's Google check still decides acceptance
 - a live DOM binding over the page's document tree: `document.documentElement`,
   `head`, `body`, `title`, `activeElement`, `createElement`/`createElementNS`,
   `createTextNode`, `createDocumentFragment`, `querySelector`/`All`,
@@ -1167,8 +1192,11 @@ navigation frees the whole page's objects, environments and closures at once.
 
 Timers and sockets are pumped from the desktop loop (`js_pump`), never from an
 interrupt, so a script cannot stall the pointer. Loops are capped at a million
-iterations, calls at 64 levels and the arena at 3 MiB; a script that trips any
-of these reports the reason on the serial log and stops, leaving the page up.
+iterations, calls at 64 levels and the arena at 64 MiB in 1 MiB chunks; a
+script that trips a limit reports the reason on the serial log and stops,
+leaving the page up. Requests hit the same HTTP/TCP/TLS stack as page loads,
+and the browser sends the cookie jar on navigation and stores `Set-Cookie`
+from responses.
 
 `kernel/ws.c` adds `new WebSocket(url)`: `ws://` over plain TCP and `wss://`
 over the same TLS client as HTTPS, an RFC 6455 handshake (masked client
@@ -1184,8 +1212,9 @@ ws.onmessage = function (e) { console.log(e.data); };
 
 `tools/hosttest/build.sh` compiles the engine against stubs and runs a set of
 scripts (arithmetic, closures, strings, objects, DOM reads and writes, timers,
-JSON, a syntax error and a runaway loop), so a parser regression fails on the
-build host without booting the OS.
+JSON, location, the dynamic-script + CAPTCHA widget flow including error and
+reload paths, a syntax error and a runaway loop), so a parser regression fails
+on the build host without booting the OS.
 
 Images are decoded in `kernel/img.c`: PNG at every bit depth and filter, GIF
 (including interlaced frames and transparency), BMP 8/24/32-bit and baseline
@@ -1346,6 +1375,7 @@ kernel/mem.c       boundary-tagged first-fit kernel heap
 kernel/proc.c      cooperative processes, stacks, per-process heap charges
 kernel/rvgui.c     module display list, events, scaled window painting
 kernel/js.c        JavaScript engine and DOM-lite bindings
+kernel/jsnet.c     fetch() host bridge to HTTP, cookies and Set-Cookie
 kernel/ws.c        WebSocket client over TCP and TLS
 kernel/html.c      HTML and CSS parser and layout engine
 kernel/img.c       PNG/GIF/BMP/JPEG/WebP/SVG decoders
