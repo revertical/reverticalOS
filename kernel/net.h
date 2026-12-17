@@ -1,6 +1,12 @@
 #ifndef RVOS_NET_H
 #define RVOS_NET_H
 
+/* A normal desktop browser identity: services such as Nysara's human gate
+   refuse clients whose User-Agent does not start with "Mozilla/". */
+#define RV_HTTP_USER_AGENT \
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " \
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
 #include "types.h"
 
 #define NET_MAX_IFS 4

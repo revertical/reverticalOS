@@ -1690,7 +1690,8 @@ int net_http_request(NetIf *ifp, u32 host, u16 port,
         n = buf_put_u32(head, n, (int)sizeof(head), port);
     }
     n = buf_put(head, n, (int)sizeof(head),
-                "\r\nUser-Agent: ReverticalOS/1.1\r\nAccept: */*\r\n"
+                "\r\nUser-Agent: " RV_HTTP_USER_AGENT
+                "\r\nAccept: */*\r\n"
                 "Connection: close\r\n");
     if (req->body && req->body_len) {
         n = buf_put(head, n, (int)sizeof(head), "Content-Length: ");

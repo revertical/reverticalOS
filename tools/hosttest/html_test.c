@@ -327,6 +327,47 @@ static void test_grid_layout(void)
     check("grid auto-fill: four columns", i4 && i4->x == 345 && i4->w == 105);
 }
 
+static void test_gradient_backgrounds(void)
+{
+    layout(
+        "<html><head><style>"
+        "html,body{margin:0;min-height:100%}"
+        "body{min-height:100vh;padding:16px;background:"
+        "radial-gradient(2px 2px at 12% 22%,rgba(255,255,255,.55),transparent 60%),"
+        "radial-gradient(circle at 8% 40%,rgba(150,120,255,.35),transparent 22%),"
+        "linear-gradient(135deg,#190a4a 0%,#231470 40%,#1b2d9c 75%,#1a6be0 100%)}"
+        ".card{background:#313338;border-radius:8px;height:100px}"
+        "</style></head><body><div class=\"card\">x</div></body></html>", 1100);
+    const HtmlBlock *body = 0, *card = 0;
+    for (int k = 0; k < html_page.block_count; k++) {
+        HtmlBlock *blk = &html_page.blocks[k];
+        if (blk->grad_n == 3)
+            body = blk;
+        if (blk->has_bg && (blk->bg & 0xFFFFFFu) == 0x313338u)
+            card = blk;
+    }
+    check("gradient: body layers parsed", body && body->w == 1100);
+    check("gradient: card has solid bg only", card && card->grad_n == 0);
+    if (!body)
+        return;
+    HtmlGrad *star = &html_page.grads[body->grad[0]];
+    HtmlGrad *glow = &html_page.grads[body->grad[1]];
+    HtmlGrad *lin = &html_page.grads[body->grad[2]];
+    check("gradient: radial star size/centre",
+          star->kind == 2 && star->rx == 2 && star->ry == 2 &&
+          star->cx == 12 && star->cy == 22 && star->stop_n == 2);
+    check("gradient: circle glow farthest-corner",
+          glow->kind == 1 && glow->rx == 0 && glow->cx == 8 &&
+          glow->cy == 40 && glow->stop_n == 2);
+    check("gradient: linear angle and stops",
+          lin->kind == 0 && lin->angle == 135 && lin->stop_n == 4 &&
+          lin->stops[0].pos == 0 && lin->stops[0].color == 0xFF190a4au &&
+          lin->stops[1].pos == 1638 && lin->stops[3].pos == 4096 &&
+          lin->stops[3].color == 0xFF1a6be0u);
+    check("gradient: transparent stop keeps alpha 0",
+          (star->stops[1].color >> 24) == 0);
+}
+
 int main(void)
 {
     test_vars_and_calc();
@@ -337,6 +378,7 @@ int main(void)
     test_inherit_and_reset();
     test_flex_layout();
     test_grid_layout();
+    test_gradient_backgrounds();
     printf("%s (%d failures)\n", failures ? "FAILED" : "all tests passed",
            failures);
     return failures ? 1 : 0;

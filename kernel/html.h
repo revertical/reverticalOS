@@ -22,6 +22,26 @@
 #define HTML_FIELDS_MAX     8
 #define HTML_URL_MAX      192
 
+/* CSS gradient backgrounds.  Stops are kept as fixed-point positions in
+   0..4096 along the gradient line; colours are 0xAARRGGBB. */
+#define HTML_GRAD_LAYERS    6
+#define HTML_GRAD_STOPS     8
+#define HTML_GRAD_MAX     128
+
+typedef struct {
+    u16 pos;      /* stop offset, 0..4096 */
+    u32 color;
+} HtmlGradStop;
+
+typedef struct {
+    u8  kind;     /* 0 linear, 1 radial circle, 2 radial ellipse */
+    u16 angle;    /* linear angle in degrees, CSS: 0 = to top, 90 = right */
+    u16 cx, cy;   /* radial centre as a percentage 0..100 */
+    u16 rx, ry;   /* explicit radius in px, 0 = farthest-corner */
+    u8  stop_n;
+    HtmlGradStop stops[HTML_GRAD_STOPS];
+} HtmlGrad;
+
 enum {
     HTML_FONT_BODY = 0,   /* 13 px regular */
     HTML_FONT_BOLD,       /* 15 px semibold */
@@ -72,6 +92,8 @@ typedef struct {
     u8  bsides;    /* 1 top, 2 bottom, 4 left, 8 right */
     u8  bg_img;    /* 1-based resource image painted behind the block */
     u16 radius;    /* corner radius in px, 0xFFFF = pill/percentage */
+    u8  grad_n;    /* CSS gradient background layers, topmost first */
+    u8  grad[HTML_GRAD_LAYERS]; /* indices into HtmlPage.grads */
 } HtmlBlock;
 
 typedef struct {
@@ -111,6 +133,8 @@ typedef struct {
     HtmlField fields[HTML_FIELDS_MAX];
     int  field_count;
     char links[HTML_LINKS_MAX][HTML_URL_MAX];
+    HtmlGrad grads[HTML_GRAD_MAX];
+    int  grad_count;
 } HtmlPage;
 
 extern HtmlPage html_page;

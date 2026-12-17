@@ -1394,6 +1394,213 @@ static void browser_navigate(const char *url, int w, int record)
         browser_history_push(browser_url);
 }
 
+/* ---- CSS gradient backgrounds ------------------------------------------ */
+/* Gradients are painted over the block's area.  Linear gradients step one
+   row at a time (cheap and smooth); radial glows are sampled in small tiles
+   so a full-page background stays well under a millisecond per layer on
+   real hardware, while tiny star dots are drawn per pixel. */
+
+static int grad_sin_q12(int deg)
+{
+    deg %= 360;
+    if (deg < 0) deg += 360;
+    if (deg > 180) deg = 360 - deg;
+    if (deg == 0 || deg == 180) return 0;
+    int x = deg;
+    int num = 4 * x * (180 - x);
+    int den = 40500 - x * (180 - x);
+    int s = (num * 4096 + den / 2) / den;
+    return s > 4096 ? 4096 : s;
+}
+
+static int grad_cos_q12(int deg)
+{
+    return grad_sin_q12(deg + 90);
+}
+
+static u32 grad_isqrt(u32 v)
+{
+    u32 res = 0, bit = 1u << 30;
+    while (bit > v)
+        bit >>= 2;
+    while (bit) {
+        if (v >= res + bit) {
+            v -= res + bit;
+            res = (res >> 1) + bit;
+        } else {
+            res >>= 1;
+        }
+        bit >>= 2;
+    }
+    return res;
+}
+
+static void grad_sample(const HtmlGrad *g, int t, u32 *rgb, u8 *alpha)
+{
+    int n = g->stop_n;
+    if (n <= 0) { *rgb = 0; *alpha = 0; return; }
+    if (t < 0) t = 0;
+    if (t > 4096) t = 4096;
+    u32 c0 = g->stops[0].color;
+    if (t <= (int)g->stops[0].pos) {
+        *rgb = c0 & 0xFFFFFFu;
+        *alpha = (u8)(c0 >> 24);
+        return;
+    }
+    c0 = g->stops[n - 1].color;
+    if (t >= (int)g->stops[n - 1].pos) {
+        *rgb = c0 & 0xFFFFFFu;
+        *alpha = (u8)(c0 >> 24);
+        return;
+    }
+    for (int i = 0; i + 1 < n; i++) {
+        int p0 = g->stops[i].pos;
+        int p1 = g->stops[i + 1].pos;
+        if (t < p0 || t > p1)
+            continue;
+        u32 a = g->stops[i].color;
+        u32 b = g->stops[i + 1].color;
+        int span = p1 - p0;
+        int f = span > 0 ? (t - p0) * 256 / span : 256;
+        int aa = (int)(a >> 24), ab = (int)(b >> 24);
+        int ra = (int)((a >> 16) & 255), rb = (int)((b >> 16) & 255);
+        int ga = (int)((a >> 8) & 255), gb = (int)((b >> 8) & 255);
+        int ba = (int)(a & 255), bb = (int)(b & 255);
+        int ao = aa + (ab - aa) * f / 256;
+        int ro = ra + (rb - ra) * f / 256;
+        int go = ga + (gb - ga) * f / 256;
+        int bo = ba + (bb - ba) * f / 256;
+        if (ao < 0) ao = 0; if (ao > 255) ao = 255;
+        if (ro < 0) ro = 0; if (ro > 255) ro = 255;
+        if (go < 0) go = 0; if (go > 255) go = 255;
+        if (bo < 0) bo = 0; if (bo > 255) bo = 255;
+        *rgb = ((u32)ro << 16) | ((u32)go << 8) | (u32)bo;
+        *alpha = (u8)ao;
+        return;
+    }
+    c0 = g->stops[n - 1].color;
+    *rgb = c0 & 0xFFFFFFu;
+    *alpha = (u8)(c0 >> 24);
+}
+
+static int grad_lin_t(int u, int v, int bw, int bh, int dx, int dy, int L)
+{
+    long long p = (long long)(u - bw) * dx + (long long)(v - bh) * dy;
+    long long den = 2LL * L;
+    long long q = p >= 0 ? (p + den / 2) / den : (p - den / 2) / den;
+    long long t = 2048 + q;
+    if (t < 0) t = 0;
+    if (t > 4096) t = 4096;
+    return (int)t;
+}
+
+static int grad_rad_t(int u, int v, int cpx2, int cpy2, int rx2, int ry2,
+                      int circle)
+{
+    int dx = u - cpx2;
+    int dy = v - cpy2;
+    if (circle) {
+        u32 d2 = (u32)(dx * dx) + (u32)(dy * dy);
+        u32 dist = grad_isqrt(d2);
+        u32 t = dist * 4096u / (u32)rx2;
+        return t > 4096u ? 4096 : (int)t;
+    }
+    long long qx = (long long)dx * 4096 / rx2;
+    long long qy = (long long)dy * 4096 / ry2;
+    if (qx < -8192) qx = -8192;
+    if (qx > 8192) qx = 8192;
+    if (qy < -8192) qy = -8192;
+    if (qy > 8192) qy = 8192;
+    u32 q = (u32)(qx * qx + qy * qy);
+    u32 t = grad_isqrt(q);
+    return t > 4096u ? 4096 : (int)t;
+}
+
+static void grad_paint_layer(const HtmlGrad *g, int bx, int by, int bw, int bh)
+{
+    if (!g || g->stop_n == 0 || bw <= 0 || bh <= 0)
+        return;
+    if (bx + bw <= 0 || by + bh <= 0)
+        return;
+    int kind = g->kind;
+    int dx = 0, dy = 0, L = 1;
+    int cpx2 = 0, cpy2 = 0, rx2 = 0, ry2 = 0;
+    int circle = kind == 1;
+    if (kind == 0) {
+        dx = grad_sin_q12(g->angle);
+        dy = -grad_cos_q12(g->angle);
+        long long ax = (long long)bw * (dx < 0 ? -dx : dx);
+        long long ay = (long long)bh * (dy < 0 ? -dy : dy);
+        L = (int)((ax + ay) >> 12);
+        if (L < 1) L = 1;
+    } else {
+        cpx2 = bw * g->cx * 2 / 100;
+        cpy2 = bh * g->cy * 2 / 100;
+        if (g->rx > 0) {
+            rx2 = g->rx * 2;
+            ry2 = (kind == 1 ? g->rx : g->ry) * 2;
+        } else {
+            int mx = cpx2 > bw * 2 - cpx2 ? cpx2 : bw * 2 - cpx2;
+            int my = cpy2 > bh * 2 - cpy2 ? cpy2 : bh * 2 - cpy2;
+            if (mx < 1) mx = 1;
+            if (my < 1) my = 1;
+            if (kind == 1) {
+                rx2 = (int)grad_isqrt((u32)mx * (u32)mx + (u32)my * (u32)my);
+                ry2 = rx2;
+            } else {
+                rx2 = mx;
+                ry2 = my;
+            }
+        }
+        if (rx2 < 1) rx2 = 1;
+        if (ry2 < 1) ry2 = 1;
+    }
+
+    if (kind != 0 && rx2 <= 16 && ry2 <= 16) {
+        /* Tiny radial: a star dot, drawn exactly per pixel. */
+        int cx = cpx2 / 2;
+        int cy = cpy2 / 2;
+        int rxp = rx2 / 2 + 1;
+        int ryp = ry2 / 2 + 1;
+        int x0 = cx - rxp, x1 = cx + rxp + 1;
+        int y0 = cy - ryp, y1 = cy + ryp + 1;
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x1 > bw) x1 = bw;
+        if (y1 > bh) y1 = bh;
+        for (int py = y0; py < y1; py++) {
+            for (int px = x0; px < x1; px++) {
+                int t = grad_rad_t(2 * px + 1, 2 * py + 1, cpx2, cpy2,
+                                   rx2, ry2, circle);
+                u32 rgb; u8 a;
+                grad_sample(g, t, &rgb, &a);
+                if (a)
+                    gfx_pixel(bx + px, by + py, rgb, a);
+            }
+        }
+        return;
+    }
+
+    int tile = kind == 0 ? 6 : 8;
+    for (int ty = 0; ty < bh; ty += tile) {
+        int th = bh - ty < tile ? bh - ty : tile;
+        int v = 2 * ty + th;
+        for (int tx = 0; tx < bw; tx += tile) {
+            int tw = bw - tx < tile ? bw - tx : tile;
+            int u = 2 * tx + tw;
+            int t;
+            if (kind == 0)
+                t = grad_lin_t(u, v, bw, bh, dx, dy, L);
+            else
+                t = grad_rad_t(u, v, cpx2, cpy2, rx2, ry2, circle);
+            u32 rgb; u8 a;
+            grad_sample(g, t, &rgb, &a);
+            if (a)
+                gfx_fill_rect_a(bx + tx, by + ty, tw, th, rgb, a);
+        }
+    }
+}
+
 void app_browser_body(int x, int y, int w, int h)
 {
     if (browser_html && html_dom_dirty())
@@ -1567,6 +1774,14 @@ void app_browser_body(int x, int y, int w, int h)
                     if (sd & 2) gfx_fill_rect_a(bx, by + b->h - 1, b->w, 1, bd_rgb, bd_a);
                     if (sd & 4) gfx_fill_rect_a(bx, by, 1, b->h, bd_rgb, bd_a);
                     if (sd & 8) gfx_fill_rect_a(bx + b->w - 1, by, 1, b->h, bd_rgb, bd_a);
+                }
+            }
+            if (b->grad_n) {
+                for (int gi = (int)b->grad_n - 1; gi >= 0; gi--) {
+                    int gix = b->grad[gi];
+                    if (gix < html_page.grad_count)
+                        grad_paint_layer(&html_page.grads[gix], bx, by,
+                                         (int)b->w, (int)b->h);
                 }
             }
             if (b->bg_img && b->w && b->h) {

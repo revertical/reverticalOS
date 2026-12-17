@@ -1084,6 +1084,10 @@ flattened to text:
 - `background-image` and `background` `url()`s are downloaded and painted behind
   the box that names them, resolved against the stylesheet's own URL; SVG,
   WOFF and TTF targets are skipped
+- CSS gradients: `linear-gradient()` and `radial-gradient()` layers (comma
+  separated, with angles or `to <side>`, circle/ellipse sizes and `at x y`
+  centres, percentage stops and transparent stops) are parsed and painted
+  behind the box, so multi-layer starfield and glow backgrounds work
 - a CSS cascade with specificity and `!important`, tag/class/id/attribute/
   pseudo-class selectors (including combinators, `:nth-child`, `:not`, `:is`),
   custom properties and `var()`, fixed-point `calc`/`min`/`max`/`clamp`, many
@@ -1156,8 +1160,10 @@ navigation frees the whole page's objects, environments and closures at once.
   `encodeURIComponent`/`decodeURIComponent`, `atob`/`btoa`, `URL`/
   `URLSearchParams`, `TextEncoder`/`TextDecoder`, `navigator` and `console`
 - network and navigation: `fetch()` supports method, headers and string body,
-  resolves a Response with `ok`, `status`, `text()` and `json()`; requests
-  carry the browser cookie jar and `Set-Cookie` is persisted across page loads.
+  requests identify as a desktop Chrome User-Agent so sites with human gates
+  accept them, resolves a Response with `ok`, `status`, `text()` and `json()`;
+  requests carry the browser cookie jar and `Set-Cookie` is persisted across
+  page loads.
   `location` exposes `protocol`, `host`, `hostname`, `pathname` and `origin`;
   `location.reload()`/`assign()`/`replace()` ask the browser to navigate, and
   `window.onload`/`DOMContentLoaded`/`load` events fire after scripts run

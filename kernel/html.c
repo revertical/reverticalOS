@@ -33,6 +33,9 @@ HtmlPage html_page;
 #define CSS_VAR_MAX      256
 #define CSS_VAR_NAME     28
 #define CSS_VAR_VAL      120
+/* A declaration value can be long: the multi-layer gradient backgrounds
+   that gate and landing pages use run to several hundred characters. */
+#define CSS_VAL_MAX      640
 #define TAG_MAX           48
 #define WORD_MAX         240
 
@@ -457,6 +460,8 @@ typedef struct {
     u16 w, h;        /* explicit width and height, 0 = from content */
     u16 min_h, max_h;
     u16 bg_img;      /* 1-based resource image painted as a background */
+    u8  grad_n;      /* number of CSS gradient layers */
+    u8  grad[HTML_GRAD_LAYERS]; /* indices into html_page.grads */
     u8  center;      /* margin-left/right: auto */
     u8  hide_text;   /* text-indent: -9999px, or font-size: 0 */
     u8  blockify;    /* display:block on a tag that is inline by default */
@@ -522,6 +527,7 @@ static void block_reset(Style *s)
     s->max_h = 0;
     s->center = 0;
     s->bg_img = 0;
+    s->grad_n = 0;
     s->pad_l = 0;
     s->pad_r = 0;
     s->pad_t = 0;
@@ -1155,6 +1161,377 @@ static void bg_image_from(Style *st, const char *v, int n)
         st->bg_img = (u16)(ix + 1);
 }
 
+/* ---- CSS gradients ------------------------------------------------------ */
+/* linear-gradient() and radial-gradient() are parsed into a small pool that
+   blocks reference by index.  Only what a page background needs is covered:
+   angles and "to <side/corner>", circle/ellipse sizes and an "at x y"
+   centre, and colour stops with percentage positions.  The browser paints
+   the layers in reverse order (the last listed sits at the bottom). */
+
+typedef struct {
+    u16 pos;
+    u8  has;
+    u32 color;
+} GradStopTmp;
+
+static int grad_pool_add(const HtmlGrad *g)
+{
+    for (int i = 0; i < html_page.grad_count; i++)
+        if (memcmp(&html_page.grads[i], g, sizeof(HtmlGrad)) == 0)
+            return i;
+    if (html_page.grad_count >= HTML_GRAD_MAX)
+        return -1;
+    int ix = html_page.grad_count++;
+    html_page.grads[ix] = *g;
+    return ix;
+}
+
+static void grad_add_layer(Style *st, const HtmlGrad *g)
+{
+    if (st->grad_n >= HTML_GRAD_LAYERS || g->stop_n == 0)
+        return;
+    int ix = grad_pool_add(g);
+    if (ix < 0)
+        return;
+    st->grad[st->grad_n++] = (u8)ix;
+}
+
+static int grad_split(const char *s, int n, int *st, int *ln, int max)
+{
+    int c = 0, seg = 0, depth = 0;
+    for (int i = 0; i <= n; i++) {
+        char ch = i < n ? s[i] : ',';
+        if (i < n && ch == '(')
+            depth++;
+        else if (i < n && ch == ')' && depth > 0)
+            depth--;
+        if (i == n || (ch == ',' && depth == 0)) {
+            int a = seg, b = i;
+            while (a < b && is_space(s[a])) a++;
+            while (b > a && is_space(s[b - 1])) b--;
+            if (b > a && c < max) {
+                st[c] = a;
+                ln[c] = b - a;
+                c++;
+            }
+            seg = i + 1;
+        }
+    }
+    return c;
+}
+
+static int grad_parse_stop(const char *s, int n, GradStopTmp *out)
+{
+    while (n > 0 && is_space(s[0])) { s++; n--; }
+    while (n > 0 && is_space(s[n - 1])) n--;
+    if (n <= 0)
+        return 0;
+    int c = 0;
+    if (n >= 4 && (ci_eqn(s, 4, "rgba") || ci_eqn(s, 4, "hsla") ||
+                   ci_eqn(s, 3, "rgb") || ci_eqn(s, 3, "hsl"))) {
+        int depth = 0;
+        while (c < n) {
+            if (s[c] == '(') depth++;
+            else if (s[c] == ')') {
+                depth--;
+                c++;
+                if (depth <= 0) break;
+                continue;
+            }
+            c++;
+        }
+    } else if (s[0] == '#') {
+        while (c < n && !is_space(s[c])) c++;
+    } else {
+        while (c < n && !is_space(s[c])) c++;
+    }
+    u32 col;
+    if (c <= 0 || !color_parse(s, c, &col))
+        return 0;
+    out->color = col;
+    out->has = 0;
+    out->pos = 0;
+
+    /* What follows are one or two positions (percent, or px which we
+       treat as a percentage of nothing sensible and skip). */
+    int i = c;
+    int count = 0;
+    while (i < n && count < 1) {
+        while (i < n && is_space(s[i])) i++;
+        if (i >= n)
+            break;
+        int j = i;
+        while (j < n && !is_space(s[j])) j++;
+        int pct = 0, is_pct = 0, val = 0, any = 0;
+        for (int k = i; k < j; k++) {
+            if (is_digit(s[k])) { val = val * 10 + (s[k] - '0'); any = 1; }
+            else if (s[k] == '.') { /* keep the integer part */ }
+            else if (s[k] == '%') is_pct = 1;
+        }
+        if (any && is_pct) {
+            if (val < 0) val = 0;
+            if (val > 100) val = 100;
+            out->pos = (u16)((val * 4096 + 50) / 100);
+            out->has = 1;
+            pct = 1;
+        } else if (any && j - i == 1 && s[i] == '0') {
+            out->pos = 0;
+            out->has = 1;
+            pct = 1;
+        }
+        if (pct)
+            count++;
+        i = j;
+    }
+    return 1;
+}
+
+static void grad_finalize_stops(HtmlGrad *g, GradStopTmp *t, int n)
+{
+    if (n <= 0)
+        return;
+    if (n > HTML_GRAD_STOPS)
+        n = HTML_GRAD_STOPS;
+    if (!t[0].has) { t[0].pos = 0; t[0].has = 1; }
+    if (!t[n - 1].has) { t[n - 1].pos = 4096; t[n - 1].has = 1; }
+    int prev = 0;
+    for (int i = 1; i < n; i++) {
+        if (t[i].has)
+            prev = i;
+        else {
+            int j = i + 1;
+            while (j < n && !t[j].has) j++;
+            if (j >= n) j = prev;
+            int span = j - prev;
+            int p = span > 0 ? t[prev].pos +
+                    (int)(t[j].pos - t[prev].pos) * (i - prev) / span
+                    : t[prev].pos;
+            t[i].pos = (u16)p;
+            t[i].has = 1;
+            prev = i;
+        }
+    }
+    u16 last = 0;
+    for (int i = 0; i < n; i++) {
+        if (t[i].pos < last) t[i].pos = last;
+        if (t[i].pos > 4096) t[i].pos = 4096;
+        last = t[i].pos;
+        g->stops[i].pos = t[i].pos;
+        g->stops[i].color = t[i].color;
+    }
+    g->stop_n = (u8)n;
+}
+
+static int grad_starts_color(const char *s, int n)
+{
+    while (n > 0 && is_space(s[0])) { s++; n--; }
+    if (n <= 0)
+        return 0;
+    if (s[0] == '#')
+        return 1;
+    if (n >= 3 && (ci_eqn(s, 3, "rgb") || ci_eqn(s, 3, "hsl")))
+        return 1;
+    /* A named colour is one word that parses as a colour. */
+    int c = 0;
+    while (c < n && !is_space(s[c]) && s[c] != ',') c++;
+    u32 col;
+    return color_parse(s, c, &col);
+}
+
+static int grad_parse_angle(const char *s, int n, u16 *out)
+{
+    while (n > 0 && is_space(s[0])) { s++; n--; }
+    while (n > 0 && is_space(s[n - 1])) n--;
+    if (n <= 0)
+        return 0;
+    if (n >= 3 && ci_eqn(s, 2, "to") && is_space(s[2])) {
+        int right = 0, left = 0, top = 0, bottom = 0;
+        for (int i = 3; i < n; i++) {
+            if (i + 5 <= n && ci_eqn(s + i, 5, "right")) { right = 1; i += 4; }
+            else if (i + 4 <= n && ci_eqn(s + i, 4, "left")) { left = 1; i += 3; }
+            else if (i + 3 <= n && ci_eqn(s + i, 3, "top")) { top = 1; i += 2; }
+            else if (i + 6 <= n && ci_eqn(s + i, 6, "bottom")) { bottom = 1; i += 5; }
+        }
+        if (right && top) *out = 45;
+        else if (right && bottom) *out = 135;
+        else if (left && bottom) *out = 225;
+        else if (left && top) *out = 315;
+        else if (right) *out = 90;
+        else if (left) *out = 270;
+        else if (top) *out = 0;
+        else if (bottom) *out = 180;
+        else return 0;
+        return 1;
+    }
+    int i = 0, val = 0, any = 0;
+    if (i < n && (s[i] == '+' || s[i] == '-')) i++;
+    while (i < n && is_digit(s[i])) { val = val * 10 + (s[i] - '0'); any = 1; i++; }
+    if (!any)
+        return 0;
+    int deg = val;
+    if (i + 3 <= n && ci_eqn(s + i, 3, "deg")) deg = val;
+    else if (i + 4 <= n && ci_eqn(s + i, 4, "turn")) deg = val * 360;
+    else if (i + 3 <= n && ci_eqn(s + i, 3, "rad")) deg = val * 57;
+    else if (i + 4 <= n && ci_eqn(s + i, 4, "grad")) deg = val * 9 / 10;
+    else return 0;
+    deg %= 360;
+    if (deg < 0) deg += 360;
+    *out = (u16)deg;
+    return 1;
+}
+
+static void grad_parse_radial_pre(const char *s, int n, HtmlGrad *g)
+{
+    g->kind = 2;
+    g->cx = 50;
+    g->cy = 50;
+    g->rx = g->ry = 0;
+    /* Find "at" as a standalone word. */
+    int at = -1;
+    for (int i = 0; i < n; i++) {
+        if (ci_eqn(s + i, 2, "at") && (i == 0 || is_space(s[i - 1])) &&
+            (i + 2 >= n || is_space(s[i + 2]))) {
+            at = i;
+            break;
+        }
+    }
+    int head_end = at >= 0 ? at : n;
+    int lens[2] = {0, 0};
+    int nlens = 0;
+    for (int i = 0; i < head_end; ) {
+        while (i < head_end && is_space(s[i])) i++;
+        int j = i;
+        while (j < head_end && !is_space(s[j])) j++;
+        int tl = j - i;
+        if (tl > 0) {
+            if (ci_eqn(s + i, tl, "circle")) { g->kind = 1; }
+            else if (ci_eqn(s + i, tl, "ellipse")) { g->kind = 2; }
+            else {
+                /* A length token: collect its numeric value. */
+                int val = 0, any = 0, k = i;
+                while (k < j && is_digit(s[k])) { val = val * 10 + (s[k++] - '0'); any = 1; }
+                int is_len = any && k + 2 <= j &&
+                             (lower_c(s[k]) == 'p' && lower_c(s[k + 1]) == 'x');
+                if (is_len && nlens < 2)
+                    lens[nlens++] = val;
+            }
+        }
+        i = j;
+    }
+    if (nlens == 1) {
+        g->kind = 1;
+        g->rx = g->ry = (u16)(lens[0] > 4096 ? 4096 : lens[0]);
+    } else if (nlens >= 2) {
+        g->kind = 2;
+        g->rx = (u16)(lens[0] > 4096 ? 4096 : lens[0]);
+        g->ry = (u16)(lens[1] > 4096 ? 4096 : lens[1]);
+    }
+    if (at >= 0) {
+        int vals[2] = {50, 50};
+        int got = 0;
+        for (int i = at + 2; i < n && got < 2; ) {
+            while (i < n && is_space(s[i])) i++;
+            int j = i;
+            while (j < n && !is_space(s[j])) j++;
+            if (j <= i)
+                break;
+            int val = 0, any = 0, pct = 0;
+            for (int k = i; k < j; k++) {
+                if (is_digit(s[k])) { val = val * 10 + (s[k] - '0'); any = 1; }
+                else if (s[k] == '%') pct = 1;
+            }
+            if (any && pct)
+                vals[got++] = val > 100 ? 100 : val;
+            i = j;
+        }
+        if (got >= 1) {
+            g->cx = (u16)vals[0];
+            g->cy = (u16)(got >= 2 ? vals[1] : 50);
+        }
+    }
+}
+
+static int grad_parse_func(const char *a, int an, int radial, HtmlGrad *g)
+{
+    memset(g, 0, sizeof(*g));
+    int st[16], ln[16];
+    int n = grad_split(a, an, st, ln, 16);
+    GradStopTmp tmp[HTML_GRAD_STOPS];
+    int tn = 0;
+    int first = 0;
+    if (n <= 0)
+        return 0;
+    if (radial) {
+        if (!grad_starts_color(a + st[0], ln[0])) {
+            grad_parse_radial_pre(a + st[0], ln[0], g);
+            first = 1;
+        } else {
+            grad_parse_radial_pre("", 0, g);
+        }
+    } else {
+        g->kind = 0;
+        g->angle = 180;
+        if (!grad_starts_color(a + st[0], ln[0]) &&
+            grad_parse_angle(a + st[0], ln[0], &g->angle))
+            first = 1;
+    }
+    for (int i = first; i < n && tn < HTML_GRAD_STOPS; i++) {
+        GradStopTmp t;
+        if (grad_parse_stop(a + st[i], ln[i], &t))
+            tmp[tn++] = t;
+    }
+    if (tn <= 0)
+        return 0;
+    grad_finalize_stops(g, tmp, tn);
+    return 1;
+}
+
+static void grad_scan(Style *st, const char *v, int n)
+{
+    int i = 0;
+    while (i < n) {
+        if (!(i == 0 || is_space(v[i - 1]) || v[i - 1] == ',')) {
+            i++;
+            continue;
+        }
+        int radial = 0, ok = 0;
+        int kw = 0;
+        if (i + 16 <= n && ci_eqn(v + i, 16, "linear-gradient(")) {
+            kw = 16;
+        } else if (i + 16 <= n && ci_eqn(v + i, 16, "radial-gradient(")) {
+            kw = 16;
+            radial = 1;
+        } else if (i + 25 <= n && ci_eqn(v + i, 25, "repeating-linear-gradient(")) {
+            kw = 25;
+        } else if (i + 25 <= n && ci_eqn(v + i, 25, "repeating-radial-gradient(")) {
+            kw = 25;
+            radial = 1;
+        }
+        if (!kw) {
+            i++;
+            continue;
+        }
+        int open = i + kw - 1;
+        int j = open + 1, depth = 1;
+        while (j < n && depth > 0) {
+            if (v[j] == '(') depth++;
+            else if (v[j] == ')') depth--;
+            if (depth == 0)
+                break;
+            j++;
+        }
+        (void)ok;
+        if (depth == 0) {
+            HtmlGrad g;
+            if (grad_parse_func(v + open + 1, j - open - 1, radial, &g))
+                grad_add_layer(st, &g);
+            i = j + 1;
+        } else {
+            i++;
+        }
+    }
+}
+
 static int clamp_u16(int v)
 {
     if (v < 0) return 0;
@@ -1329,13 +1706,19 @@ static void prop_apply(Style *st, const char *p, int pn,
                ci_eqn(p, pn, "background-color") ||
                ci_eqn(p, pn, "bgcolor")) {
         u32 c;
+        if (ci_eqn(p, pn, "background"))
+            st->grad_n = 0;
         if (color_parse(v, vn, &c)) {
             st->bg = c;
             st->has_bg = 1;
             st->inline_bg = 1;
         }
+        if (ci_eqn(p, pn, "background"))
+            grad_scan(st, v, vn);
         bg_image_from(st, v, vn);
     } else if (ci_eqn(p, pn, "background-image")) {
+        st->grad_n = 0;
+        grad_scan(st, v, vn);
         bg_image_from(st, v, vn);
     } else if (ci_eqn(p, pn, "font-size") || ci_eqn(p, pn, "size")) {
         int px;
@@ -1875,7 +2258,7 @@ static void decls_apply(Style *st, const char *d, int n)
             continue;
         }
 
-        char buf[CSS_VAR_VAL + 64];
+        char buf[CSS_VAL_MAX];
         int bl = 0;
         int ok = 1;
         const char *vp = d + vs;
@@ -3227,6 +3610,9 @@ static int block_new(const Style *st, int off, int w)
     /* A background image on an auto-height container would be stretched
        over all of its content; only a box that sizes itself gets one. */
     b->bg_img = st->h ? st->bg_img : 0;
+    b->grad_n = st->grad_n;
+    for (int gi = 0; gi < st->grad_n && gi < HTML_GRAD_LAYERS; gi++)
+        b->grad[gi] = st->grad[gi];
     return html_page.block_count;   /* 1-based */
 }
 
@@ -3857,6 +4243,7 @@ static void input_field(const Style *st, const char *at, int an)
     f.has_bg = 1;
     f.inline_bg = 0;
     f.bg_img = 0;
+    f.grad_n = 0;
     f.has_border = 1;
     f.bsides = 15;
     f.border = 0xFFC8D2E4u;
@@ -4747,6 +5134,7 @@ static void dom_reset_box(Style *s)
     s->radius = 0;
     s->center = 0;
     s->bg_img = 0;
+    s->grad_n = 0;
     s->has_bg = 0;
     s->inline_bg = 0;
     s->row = 0;
@@ -5307,6 +5695,9 @@ static int dom_add_block(const Style *st, int x, int y, int w, int h,
     b->bsides = (u8)bsides;
     b->radius = (u16)radius;
     b->bg_img = (u8)bg_img;
+    b->grad_n = st->grad_n;
+    for (int gi = 0; gi < st->grad_n && gi < HTML_GRAD_LAYERS; gi++)
+        b->grad[gi] = st->grad[gi];
     return html_page.block_count;
 }
 
@@ -5314,7 +5705,7 @@ static int dom_has_box(const Style *st)
 {
     return st->has_bg || st->has_border || st->pad_l || st->pad_r ||
            st->pad_t || st->pad_b || st->w || st->h || st->bg_img ||
-           st->radius;
+           st->grad_n || st->radius;
 }
 
 static int dom_form_action(int idx, char *out, int max)
@@ -6119,6 +6510,7 @@ static int lay_flex_content(int idx, const Style *st, int cx, int cy, int cw,
             it->st.hidden = 0;
             it->st.iblock = 0;
             it->st.bg_img = 0;
+            it->st.grad_n = 0;
             it->st.radius = 0;
             continue;
         }
@@ -6649,6 +7041,7 @@ static int lay_grid_content(int idx, const Style *st, int cx, int cy, int cw,
             it->st.has_bg = 0;
             it->st.has_border = 0;
             it->st.bg_img = 0;
+            it->st.grad_n = 0;
             it->st.radius = 0;
             it->st.display = 3;
             it->st.hidden = 0;
