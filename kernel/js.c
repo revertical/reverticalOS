@@ -2398,6 +2398,8 @@ static JsVal n_elem_click(JsVal, JsVal *, int);
 static JsVal n_elem_focus(JsVal, JsVal *, int);
 static JsVal n_elem_blur(JsVal, JsVal *, int);
 static JsVal n_elem_noop(JsVal, JsVal *, int);
+static JsVal n_crypto_randomuuid(JsVal, JsVal *, int);
+static JsVal n_crypto_getrandomvalues(JsVal, JsVal *, int);
 static JsVal n_window_matchmedia(JsVal, JsVal *, int);
 static JsVal n_elem_attach_shadow(JsVal, JsVal *, int);
 static JsVal n_elem_submit(JsVal, JsVal *, int);
@@ -3770,6 +3772,18 @@ static JsVal n_elem_noop(JsVal t, JsVal *a, int c)
 {
     (void)t; (void)a; (void)c;
     return v_undef();
+}
+
+static JsVal n_crypto_randomuuid(JsVal t, JsVal *a, int c)
+{
+    (void)t; (void)a; (void)c;
+    return v_str("00000000-0000-4000-8000-000000000000");
+}
+
+static JsVal n_crypto_getrandomvalues(JsVal t, JsVal *a, int c)
+{
+    (void)t; (void)a; (void)c;
+    return (c > 0) ? a[0] : v_undef();
 }
 
 static JsVal n_window_matchmedia(JsVal t, JsVal *a, int c)
@@ -9251,6 +9265,15 @@ static void install_globals(JsEnv *g)
     }
     env_define(g, "Polymer", polymer ? v_obj(polymer) : v_null());
     if (dom_win_obj) raw_set(dom_win_obj, "Polymer", polymer ? v_obj(polymer) : v_null());
+
+    /* crypto */
+    JsObj *crypto = mk_obj(KJ_PLAIN);
+    if (crypto) {
+        raw_set(crypto, "randomUUID", mk_native("randomUUID", n_crypto_randomuuid));
+        raw_set(crypto, "getRandomValues", mk_native("getRandomValues", n_crypto_getrandomvalues));
+    }
+    env_define(g, "crypto", crypto ? v_obj(crypto) : v_null());
+    if (dom_win_obj) raw_set(dom_win_obj, "crypto", crypto ? v_obj(crypto) : v_null());
 
     /* grecaptcha emulation */
     grecaptcha_obj = mk_obj(KJ_PLAIN);
