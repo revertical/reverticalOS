@@ -34,6 +34,7 @@
 #include "proc.h"
 #include "accounts.h"
 #include "js.h"
+#include "recaptcha.h"
 #include "power.h"
 #include "rvpkg.h"
 
@@ -1705,6 +1706,7 @@ void app_browser_body(int x, int y, int w, int h)
         if (browser_img_note[0])
             text_fit(&g_font_ui13, x + S(4), y + h - S(10), browser_img_note,
                      w - S(8), 0x68748F, 200);
+        recaptcha_paint(x, content_y, w, content_h, ui_scale);
         return;
     }
 
@@ -1898,6 +1900,7 @@ void app_browser_body(int x, int y, int w, int h)
             gfx_fill_round(x + w - S(4), sy, S(3), sh, S(2), 0xE2E9F5, 200);
             gfx_fill_round(x + w - S(4), ty, S(3), th, S(2), 0x9FB0CC, 230);
         }
+        recaptcha_paint(x, content_y, w, content_h, ui_scale);
         return;
     }
 
@@ -1972,6 +1975,7 @@ void app_browser_body(int x, int y, int w, int h)
                      ry + S(14), dest, S(140), 0x93A0B8, 200);
         }
     }
+    recaptcha_paint(x, content_y, w, h - S(56) - S(6), ui_scale);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -2241,6 +2245,8 @@ static int app_browser_click(int x, int y, int w, int h, int mx, int my)
     if (browser_html) {
         int cy = y + S(56);
         int ch = h - S(56) - S(6);
+        if (recaptcha_click(x, cy, w, ch, mx, my, ui_scale))
+            return 1;
         if (my >= cy && my < cy + ch) {
             int px = mx - (x + S(4));
             int py = my - cy + browser_scroll;

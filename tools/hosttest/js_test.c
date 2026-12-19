@@ -19,6 +19,43 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+/* ---- native reCAPTCHA stub --------------------------------------------- */
+/* The real module talks to Google.  Here a "challenge" completes at once so
+   the host test can check that js.c hands a genuine-token callback to the
+   page and clears it on reset. */
+static void (*rc_notify)(void);
+static char rc_stub_token[64];
+void recaptcha_set_notify(void (*fn)(void)) { rc_notify = fn; }
+void recaptcha_reset(void) { rc_notify = 0; rc_stub_token[0] = 0; }
+void recaptcha_reset_challenge(void) { rc_stub_token[0] = 0; }
+void recaptcha_configure(const char *sitekey, const char *page_url, int dark)
+{
+    (void)sitekey; (void)page_url; (void)dark;
+}
+int recaptcha_begin(void)
+{
+    int n = 0;
+    const char *tok = "host-native-token";
+    while (tok[n] && n < (int)sizeof(rc_stub_token) - 1) {
+        rc_stub_token[n] = tok[n];
+        n++;
+    }
+    rc_stub_token[n] = 0;
+    if (rc_notify) rc_notify();
+    return 1;
+}
+int recaptcha_active(void) { return 0; }
+const char *recaptcha_token(void) { return rc_stub_token; }
+void recaptcha_paint(int x, int y, int w, int h, int scale)
+{
+    (void)x; (void)y; (void)w; (void)h; (void)scale;
+}
+int recaptcha_click(int x, int y, int w, int h, int mx, int my, int scale)
+{
+    (void)x; (void)y; (void)w; (void)h; (void)mx; (void)my; (void)scale;
+    return 0;
+}
+
 /* ---- kernel stubs ------------------------------------------------------- */
 void *kmalloc(size_t n) { return malloc(n); }
 void kfree(void *p) { free(p); }

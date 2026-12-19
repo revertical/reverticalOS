@@ -231,8 +231,9 @@ is preferred, and the UI scales with the display height.
   panics without it too
 - Browser JavaScript: inline and dynamically added `<script>` with modern
   ES syntax, `fetch`, promises/async-await, cookies, live DOM/events, timers,
-  a `WebSocket` client over `ws://`/`wss://`, and a host `grecaptcha` widget
-  used by real CAPTCHA-gated sites
+  a `WebSocket` client over `ws://`/`wss://`, and a native `grecaptcha`
+  implementation that runs the real anchor/challenge/verify flow for
+  CAPTCHA-gated sites
 - Intel PRO/1000 (e1000) polling driver for real laptop parts (I218-LM,
   I219-V and ~170 other IDs), ARP, IPv4, ICMP, UDP, DHCP, DNS, TCP and an
   HTTP/1.1 client with GET/POST/PUT/HEAD and chunked decoding, plus a TLS 1.2
@@ -1171,13 +1172,17 @@ navigation frees the whole page's objects, environments and closures at once.
   evaluates it in the page context; `recaptcha/api.js?onload=<cb>&render=...`
   is recognised without fetching Google, sets `grecaptcha` ready and invokes
   the named global callback so CAPTCHA gates render their real page flow
-- reCAPTCHA host: `grecaptcha.render(target, opts)` builds a dark checkbox
-  widget in the target, `reset`, `ready`, `execute` and `getResponse` exist,
-  and clicking the widget calls the page's callback with a local stub token.
-  The server-side `POST /api/human` is sent for real and a 400 detail is shown
-  in the page's error node; a real site that validates tokens with Google
-  needs a genuine reCAPTCHA token, so the stub path exercises the full UI and
-  error handling while the server's Google check still decides acceptance
+- reCAPTCHA: `grecaptcha.render(target, opts)` builds the themed checkbox
+  widget in the target (`reset`, `ready`, `execute` and `getResponse` exist),
+  and clicking it runs the real reCAPTCHA v2 protocol over the browser's HTTP
+  stack: anchor token, `reload`, challenge payload image, `replaceimage` and
+  `userverify`. The engine decodes and paints the actual image grid natively
+  (the browser still has no iframe/worker runtime for Google's JS); tile
+  clicks and Skip/Verify are handled by the engine, and a successful
+  `userverify` returns the genuine token to the page callback so server-side
+  validation such as `POST /api/human` succeeds. Multi-round and dynamic
+  challenges are supported, with the image challenge drawn as a modal over
+  the browser content area
 - a live DOM binding over the page's document tree: `document.documentElement`,
   `head`, `body`, `title`, `activeElement`, `createElement`/`createElementNS`,
   `createTextNode`, `createDocumentFragment`, `querySelector`/`All`,

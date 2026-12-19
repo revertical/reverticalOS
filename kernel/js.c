@@ -12,6 +12,7 @@
 #include "string.h"
 #include "serial.h"
 #include "mem.h"
+#include "recaptcha.h"
 
 typedef long long i64;
 typedef unsigned long long u64;
@@ -8247,6 +8248,52 @@ static void js_after_append(int node)
 static JsObj *grecaptcha_obj;
 static JsVal grecaptcha_cb;
 static int grecaptcha_widget_node;
+static int grecaptcha_dark;
+static JsVal grecaptcha_token;
+
+static const char *grecaptcha_color(int dark, const char *d, const char *l)
+{
+    return dark ? d : l;
+}
+
+static void grecaptcha_set_check(int checked)
+{
+    if (grecaptcha_widget_node < 0) return;
+    JsVal el = dom_mk_node(grecaptcha_widget_node);
+    if (el.t != JV_OBJ || !el.u.o) return;
+    JsVal fn = get_prop(el, "querySelector");
+    if (!is_callable(fn)) return;
+    JsVal av[1]; av[0] = v_str("#recaptcha-check");
+    JsVal chk = call_value(fn, el, av, 1);
+    if (js_exc) js_exc = 0;
+    if (chk.t == JV_OBJ && chk.u.o) {
+        /* UTF-8 check mark, matching the green tick in Google's widget. */
+        static const char tick[] = "\xE2\x9C\x93";
+        set_prop(chk, "textContent", v_str(checked ? tick : ""));
+        set_prop(chk, "ariaChecked", v_bool(checked));
+        if (checked) {
+            set_prop(chk, "style", v_str(grecaptcha_dark
+                ? "display:inline-block;width:28px;height:28px;box-sizing:border-box;"
+                  "border:2px solid #c1c1c1;border-radius:2px;background:#f9f9f9;"
+                  "margin-right:12px;text-align:center;line-height:24px;font-size:20px;"
+                  "font-weight:700;color:#0f9d58"
+                : "display:inline-block;width:28px;height:28px;box-sizing:border-box;"
+                  "border:2px solid #c1c1c1;border-radius:2px;background:#ffffff;"
+                  "margin-right:12px;text-align:center;line-height:24px;font-size:20px;"
+                  "font-weight:700;color:#0f9d58"));
+        } else {
+            set_prop(chk, "style", v_str(grecaptcha_dark
+                ? "display:inline-block;width:28px;height:28px;box-sizing:border-box;"
+                  "border:2px solid #c1c1c1;border-radius:2px;background:#f9f9f9;"
+                  "margin-right:12px;text-align:center;line-height:24px;font-size:20px;"
+                  "font-weight:700;color:#0f9d58"
+                : "display:inline-block;width:28px;height:28px;box-sizing:border-box;"
+                  "border:2px solid #c1c1c1;border-radius:2px;background:#f9f9f9;"
+                  "margin-right:12px;text-align:center;line-height:24px;font-size:20px;"
+                  "font-weight:700;color:#0f9d58"));
+        }
+    }
+}
 
 static JsVal n_grecaptcha_render(JsVal thisv, JsVal *args, int argc)
 {
@@ -8270,41 +8317,105 @@ static JsVal n_grecaptcha_render(JsVal thisv, JsVal *args, int argc)
         }
     }
     JsVal opts = arg(args, argc, 1);
+    grecaptcha_token = v_undef();
+    grecaptcha_cb = v_undef();
+    grecaptcha_dark = 1;
+    char sitekey[128];
+    sitekey[0] = 0;
     if (opts.t == JV_OBJ && opts.u.o) {
         JsVal cb = raw_get(opts.u.o, "callback");
         if (is_callable(cb)) grecaptcha_cb = cb;
-        JsVal ecb = raw_get(opts.u.o, "expired-callback");
-        (void)ecb;
+        JsVal th = raw_get(opts.u.o, "theme");
+        if (th.t == JV_STR && th.u.s &&
+            strcmp(th.u.s->s, "light") == 0)
+            grecaptcha_dark = 0;
+        JsVal sk = raw_get(opts.u.o, "sitekey");
+        if (sk.t == JV_STR && sk.u.s) {
+            int n = 0;
+            while (sk.u.s->s[n] && n < (int)sizeof(sitekey) - 1) {
+                sitekey[n] = sk.u.s->s[n];
+                n++;
+            }
+            sitekey[n] = 0;
+        }
     }
+    recaptcha_configure(sitekey, js_page_url, grecaptcha_dark);
     if (tnode >= 0) {
         grecaptcha_widget_node = tnode;
-        /* Build widget DOM inside target: a checkbox-ish button and label */
+        /* Build the Google reCAPTCHA v2 anchor box: 304x78, checkbox on
+           the left, label, and the reCAPTCHA logo/footer on the right. */
         html_dom_clear_children(tnode);
         int box = html_dom_create(1, "div");
         if (box >= 0) {
             html_dom_set_attr(box, "id", "recaptcha-box");
             html_dom_set_attr(box, "class", "recaptcha-box");
-            html_dom_set_attr(box, "style",
-                "width:300px;height:74px;background:#22252a;border:1px solid #4e5058;"
-                "border-radius:4px;display:flex;align-items:center;padding:0 12px;"
-                "color:#dbdee1;font-size:14px;cursor:pointer;box-sizing:border-box");
-            int cb = html_dom_create(1, "span");
-            if (cb >= 0) {
-                html_dom_set_attr(cb, "id", "recaptcha-check");
-                html_dom_set_attr(cb, "style",
-                    "display:inline-block;width:24px;height:24px;border:2px solid #b5bac1;"
-                    "border-radius:3px;margin-right:12px;background:#313338;text-align:center;"
-                    "line-height:24px;font-size:18px;color:#57f287");
-                html_dom_set_text(cb, "", 0);
-                html_dom_append(box, cb);
+            html_dom_set_attr(box, "role", "checkbox");
+            html_dom_set_attr(box, "aria-checked", "false");
+            html_dom_set_attr(box, "style", grecaptcha_dark
+                ? "display:flex;align-items:center;justify-content:space-between;"
+                  "width:304px;height:78px;background:#222222;border:1px solid #525252;"
+                  "border-radius:3px;padding:0 10px 0 12px;box-sizing:border-box;"
+                  "color:#ffffff;font-family:Roboto,Arial,sans-serif"
+                : "display:flex;align-items:center;justify-content:space-between;"
+                  "width:304px;height:78px;background:#f9f9f9;border:1px solid #d3d3d3;"
+                  "border-radius:3px;padding:0 10px 0 12px;box-sizing:border-box;"
+                  "color:#202124;font-family:Roboto,Arial,sans-serif");
+
+            int left = html_dom_create(1, "div");
+            if (left >= 0) {
+                html_dom_set_attr(left, "style",
+                    "display:flex;align-items:center;width:216px;height:56px");
+                int cb = html_dom_create(1, "span");
+                if (cb >= 0) {
+                    html_dom_set_attr(cb, "id", "recaptcha-check");
+                    html_dom_set_attr(cb, "class", "recaptcha-checkbox");
+                    html_dom_set_attr(cb, "style",
+                        "display:inline-block;width:28px;height:28px;box-sizing:border-box;"
+                        "border:2px solid #c1c1c1;border-radius:2px;background:#f9f9f9;"
+                        "margin-right:12px;text-align:center;line-height:24px;"
+                        "font-size:20px;font-weight:700;color:#0f9d58");
+                    html_dom_set_text(cb, "", 0);
+                    html_dom_append(left, cb);
+                }
+                int lab = html_dom_create(1, "span");
+                if (lab >= 0) {
+                    html_dom_set_attr(lab, "id", "recaptcha-label");
+                    html_dom_set_attr(lab, "style", grecaptcha_dark
+                        ? "color:#ffffff;font-size:14px;line-height:18px;font-weight:400"
+                        : "color:#202124;font-size:14px;line-height:18px;font-weight:400");
+                    const char *t = "I'm not a robot";
+                    html_dom_set_text(lab, t, (int)strlen(t));
+                    html_dom_append(left, lab);
+                }
+                html_dom_append(box, left);
             }
-            int lab = html_dom_create(1, "span");
-            if (lab >= 0) {
-                html_dom_set_attr(lab, "id", "recaptcha-label");
-                html_dom_set_attr(lab, "style", "color:#dbdee1;font-size:14px");
-                const char *t = "I'm not a robot";
-                html_dom_set_text(lab, t, (int)strlen(t));
-                html_dom_append(box, lab);
+
+            int brand = html_dom_create(1, "div");
+            if (brand >= 0) {
+                html_dom_set_attr(brand, "style",
+                    "display:flex;flex-direction:column;align-items:center;"
+                    "justify-content:center;width:52px;height:56px");
+                int logo = html_dom_create(1, "span");
+                if (logo >= 0) {
+                    html_dom_set_attr(logo, "id", "recaptcha-logo");
+                    html_dom_set_attr(logo, "style", grecaptcha_dark
+                        ? "color:#c7cdd2;font-size:9px;line-height:12px;font-weight:700"
+                        : "color:#5f6368;font-size:9px;line-height:12px;font-weight:700");
+                    const char *t = "reCAPTCHA";
+                    html_dom_set_text(logo, t, (int)strlen(t));
+                    html_dom_append(brand, logo);
+                }
+                int terms = html_dom_create(1, "span");
+                if (terms >= 0) {
+                    html_dom_set_attr(terms, "id", "recaptcha-terms");
+                    html_dom_set_attr(terms, "style", grecaptcha_dark
+                        ? "color:#9aa0a6;font-size:7px;line-height:10px;font-weight:400"
+                        : "color:#70757a;font-size:7px;line-height:10px;font-weight:400");
+                    const char *t = "Privacy - Terms";
+                    html_dom_set_text(terms, t, (int)strlen(t));
+                    html_dom_append(brand, terms);
+                }
+                html_dom_append(box, brand);
             }
             html_dom_append(tnode, box);
         }
@@ -8315,20 +8426,9 @@ static JsVal n_grecaptcha_render(JsVal thisv, JsVal *args, int argc)
 static JsVal n_grecaptcha_reset(JsVal t, JsVal *a, int c)
 {
     (void)t; (void)a; (void)c;
-    if (grecaptcha_widget_node >= 0) {
-        JsVal doc = globals ? env_get(globals, "document") : v_undef();
-        JsVal el = dom_mk_node(grecaptcha_widget_node);
-        (void)doc;
-        if (el.t == JV_OBJ && el.u.o) {
-            JsVal fn = get_prop(el, "querySelector");
-            if (is_callable(fn)) {
-                JsVal av[1]; av[0] = v_str("#recaptcha-check");
-                JsVal chk = call_value(fn, el, av, 1);
-                if (js_exc) js_exc = 0;
-                if (chk.t == JV_OBJ && chk.u.o) set_prop(chk, "textContent", v_str(""));
-            }
-        }
-    }
+    grecaptcha_token = v_undef();
+    grecaptcha_set_check(0);
+    recaptcha_reset_challenge();
     return v_undef();
 }
 
@@ -8346,37 +8446,52 @@ static JsVal n_grecaptcha_readyfn(JsVal t, JsVal *a, int c)
     return v_undef();
 }
 
-static JsVal n_grecaptcha_execute(JsVal t, JsVal *a, int c)
+/* Called by the native reCAPTCHA module after userverify returns a real
+   token.  The widget shows its check mark and the page callback receives
+   the genuine token, exactly like Google's anchor iframe does. */
+static void js_recaptcha_verified(void)
 {
-    (void)t; (void)a; (void)c;
+    const char *tok = recaptcha_token();
+    if (!tok || !tok[0]) return;
+    grecaptcha_token = v_str(tok);
+    grecaptcha_set_check(1);
     if (is_callable(grecaptcha_cb)) {
-        JsVal tok = v_str("03AGdBq25_local_host_stub_captcha_token");
-        call_value(grecaptcha_cb, v_undef(), &tok, 1);
-        if (js_exc) { js_exc = 0; }
-    }
-    return v_undef();
-}
-
-/* User click on the widget: mark check and fire callback with a stub token. */
-static void js_recaptcha_click(void)
-{
-    if (grecaptcha_widget_node < 0) return;
-    JsVal el = dom_mk_node(grecaptcha_widget_node);
-    if (el.t == JV_OBJ && el.u.o) {
-        JsVal fn = get_prop(el, "querySelector");
-        if (is_callable(fn)) {
-            JsVal av[1]; av[0] = v_str("#recaptcha-check");
-            JsVal chk = call_value(fn, el, av, 1);
-            if (js_exc) js_exc = 0;
-            if (chk.t == JV_OBJ && chk.u.o) set_prop(chk, "textContent", v_str("\xE2\x9C\x93"));
-        }
-    }
-    if (is_callable(grecaptcha_cb)) {
-        JsVal tok = v_str("03AGdBq25_local_host_stub_captcha_token");
-        call_value(grecaptcha_cb, v_undef(), &tok, 1);
+        JsVal arg = grecaptcha_token;
+        call_value(grecaptcha_cb, v_undef(), &arg, 1);
         if (js_exc) js_exc = 0;
         js_drain_microtasks();
     }
+}
+
+static JsVal n_grecaptcha_execute(JsVal t, JsVal *a, int c)
+{
+    (void)t; (void)a; (void)c;
+    if (grecaptcha_token.t == JV_STR) {
+        if (is_callable(grecaptcha_cb)) {
+            JsVal tok = grecaptcha_token;
+            call_value(grecaptcha_cb, v_undef(), &tok, 1);
+            if (js_exc) js_exc = 0;
+        }
+        return v_undef();
+    }
+    recaptcha_begin();
+    return v_undef();
+}
+
+static JsVal n_grecaptcha_getresponse(JsVal t, JsVal *a, int c)
+{
+    (void)t; (void)a; (void)c;
+    return grecaptcha_token.t == JV_STR ? grecaptcha_token : v_str("");
+}
+
+/* User click on the widget: start the native anchor/reload/payload flow.
+   The page callback fires only after a genuine userverify token arrives. */
+static void js_recaptcha_click(void)
+{
+    if (grecaptcha_widget_node < 0) return;
+    grecaptcha_token = v_undef();
+    grecaptcha_set_check(0);
+    recaptcha_begin();
 }
 
 /* ------------------------------------------------------------------------- */
@@ -8956,7 +9071,7 @@ static void install_globals(JsEnv *g)
     raw_set(grecaptcha_obj, "reset", mk_native("reset", n_grecaptcha_reset));
     raw_set(grecaptcha_obj, "ready", mk_native("ready", n_grecaptcha_readyfn));
     raw_set(grecaptcha_obj, "execute", mk_native("execute", n_grecaptcha_execute));
-    raw_set(grecaptcha_obj, "getResponse", mk_native("getResponse", n_true_method));
+    raw_set(grecaptcha_obj, "getResponse", mk_native("getResponse", n_grecaptcha_getresponse));
     env_define(g, "grecaptcha", v_obj(grecaptcha_obj));
 
     /* misc globals Nysara may touch early */
@@ -9045,11 +9160,15 @@ void js_reset(void)
     js_grecaptcha_ready = 0;
     grecaptcha_widget_node = -1;
     grecaptcha_cb = v_undef();
+    grecaptcha_dark = 1;
+    grecaptcha_token = v_undef();
     /* DOM objects live in the arena so pointers are reset together. */
     listeners = 0;
     dom_doc_obj = 0;
     dom_win_obj = 0;
     grecaptcha_obj = 0;
+    recaptcha_reset();
+    recaptcha_set_notify(js_recaptcha_verified);
     for (int i = 0; i < JS_DOM_CACHE_MAX; i++) dom_cache[i] = 0;
     dom_focus_node = 0;
     proto_object = proto_array = proto_function = proto_string = 0;

@@ -1395,7 +1395,7 @@ static int hex_digit(char c)
 }
 
 /* Location header of the most recent response, for redirect handling. */
-static char http_location[192];
+static char http_location[2048];
 
 /* Content-Type and Content-Encoding of the most recent response. */
 static char http_ctype[64];
@@ -1676,7 +1676,7 @@ int net_http_request(NetIf *ifp, u32 host, u16 port,
         tls = &tls_session;
     }
 
-    char head[768];
+    char head[8192];
     int n = 0;
     n = buf_put(head, n, (int)sizeof(head),
                 req->method ? req->method : "GET");
@@ -2172,8 +2172,8 @@ int net_http_url(const char *url, char *out, int max, char *err, int errlen,
 
     http_trace[0] = 0;
 
-    char cur[192];
-    char last_host[64];
+    char cur[2048];
+    char last_host[256];
     int last_port = 0;
     u32 last_ip = 0;
     last_host[0] = 0;
@@ -2185,7 +2185,7 @@ int net_http_url(const char *url, char *out, int max, char *err, int errlen,
     cur[cl] = 0;
 
     for (int hop = 0; hop < 6; hop++) {
-        char host[64], path[160];
+        char host[256], path[2048];
         int port = 80;
         NetIf *ifp = 0;
         u32 ip = 0;
@@ -2228,7 +2228,7 @@ int net_http_url(const char *url, char *out, int max, char *err, int errlen,
             (status == 301 || status == 302 || status == 303 ||
              status == 307 || status == 308) &&
             http_location[0]) {
-            char next[192];
+            char next[2048];
             if (url_join(cur, http_location, next, sizeof(next)) == 0) {
                 int k = 0;
                 while (next[k] && k < (int)sizeof(cur) - 1) {
@@ -2263,7 +2263,7 @@ int net_http_url_ex(const char *url, const HttpRequest *req,
                     char *err, int errlen)
 {
     if (errlen > 0) err[0] = 0;
-    char host[64], path[96];
+    char host[256], path[2048];
     int port = 80;
     NetIf *ifp = 0;
     u32 ip = 0;
@@ -2301,7 +2301,7 @@ int net_http_request_url(const char *url, const HttpRequest *req,
         return -1;
     }
     http_trace[0] = 0;
-    char cur[192];
+    char cur[2048];
     int cl = 0;
     while (url[cl] && cl < (int)sizeof(cur) - 1) { cur[cl] = url[cl]; cl++; }
     cur[cl] = 0;
@@ -2313,7 +2313,7 @@ int net_http_request_url(const char *url, const HttpRequest *req,
     int timeout_ms = local.timeout_ms > 0 ? local.timeout_ms : 8000;
 
     for (int hop = 0; hop < 6; hop++) {
-        char host[64], path[160];
+        char host[256], path[2048];
         int port = 80;
         NetIf *ifp = 0;
         u32 ip = 0;
@@ -2343,7 +2343,7 @@ int net_http_request_url(const char *url, const HttpRequest *req,
         }
         if ((status == 301 || status == 302 || status == 303 ||
              status == 307 || status == 308) && http_location[0]) {
-            char next[192];
+            char next[2048];
             if (url_join(cur, http_location, next, sizeof(next)) == 0) {
                 int k = 0;
                 while (next[k] && k < (int)sizeof(cur) - 1) {
