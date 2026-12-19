@@ -498,7 +498,9 @@ typedef struct {
     u8  text_overflow; /* 0 clip, 1 ellipsis */
     i16 off_top, off_right, off_bottom, off_left;
     u8  bg_fit;      /* 0 stretch, 1 contain, 2 cover, 3 full width, 1 px high */
-    u8  bg_repeat;   /* 0 repeat, 1 no-repeat, 2 repeat-x, 3 repeat-y */
+    u8  bg_repeat;
+    u8  overflow;    /* 0 visible, 1 hidden, 2 auto, 3 scroll */
+    i16 z_index;   /* 0 repeat, 1 no-repeat, 2 repeat-x, 3 repeat-y */
     u8  bg_pos_x, bg_pos_y; /* percent */
     i16 order;
     u8  grid_cols;   /* number of explicit/auto grid columns, 0 = none */
@@ -2439,6 +2441,19 @@ static void prop_apply(Style *st, const char *p, int pn,
         if (yp < 0) yp = 0; if (yp > 100) yp = 100;
         st->bg_pos_x = (u8)xp;
         st->bg_pos_y = (u8)yp;
+    } else if (ci_eqn(p, pn, "overflow") ||
+               ci_eqn(p, pn, "overflow-x") || ci_eqn(p, pn, "overflow-y")) {
+        if (ci_has(v, vn, "hidden")) st->overflow = 1;
+        else if (ci_has(v, vn, "auto")) st->overflow = 2;
+        else if (ci_has(v, vn, "scroll")) st->overflow = 3;
+        else st->overflow = 0;
+    } else if (ci_eqn(p, pn, "z-index")) {
+        int px = 0;
+        int neg = 0, i = 0;
+        while (i < vn && is_space(v[i])) i++;
+        if (i < vn && v[i] == '-') { neg = 1; i++; }
+        while (i < vn && v[i] >= '0' && v[i] <= '9') { px = px * 10 + (v[i] - '0'); i++; }
+        st->z_index = (i16)(neg ? -px : px);
     } else if (ci_eqn(p, pn, "visibility")) {
         if (ci_has(v, vn, "hidden"))
             st->hide_text = 1;
@@ -3865,6 +3880,8 @@ static int block_new(const Style *st, int off, int w)
     b->bg_repeat = st->bg_repeat;
     b->bg_pos_x = st->bg_pos_x;
     b->bg_pos_y = st->bg_pos_y;
+    b->overflow = st->overflow;
+    b->z_index = st->z_index;
     b->grad_n = st->grad_n;
     for (int gi = 0; gi < st->grad_n && gi < HTML_GRAD_LAYERS; gi++)
         b->grad[gi] = st->grad[gi];

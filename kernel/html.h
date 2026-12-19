@@ -96,6 +96,8 @@ typedef struct {
     u8  bg_repeat; /* 0 repeat, 1 no-repeat, 2 repeat-x, 3 repeat-y */
     u8  bg_pos_x, bg_pos_y; /* background position in percent */
     u8  bg_fit;    /* 0 stretch, 1 contain, 2 cover, 3 full width, 1 px high */
+    u8  overflow;  /* 0 visible, 1 hidden, 2 auto, 3 scroll */
+    i16 z_index;
     u8  grad_n;    /* CSS gradient background layers, topmost first */
     u8  grad[HTML_GRAD_LAYERS]; /* indices into HtmlPage.grads */
 } HtmlBlock;

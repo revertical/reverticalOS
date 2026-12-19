@@ -1751,7 +1751,21 @@ void app_browser_body(int x, int y, int w, int h)
         int oy = content_y - browser_scroll;
 
         /* block backgrounds and borders sit behind the text */
-        for (int i = 0; i < html_page.block_count; i++) {
+        int order[HTML_BLOCKS_MAX];
+        for (int i = 0; i < html_page.block_count && i < HTML_BLOCKS_MAX; i++)
+            order[i] = i;
+        for (int a = 1; a < html_page.block_count && a < HTML_BLOCKS_MAX; a++) {
+            int key = order[a];
+            int b = a - 1;
+            while (b >= 0 && html_page.blocks[order[b]].z_index >
+                               html_page.blocks[key].z_index) {
+                order[b + 1] = order[b];
+                b--;
+            }
+            order[b + 1] = key;
+        }
+        for (int oi = 0; oi < html_page.block_count; oi++) {
+            int i = order[oi];
             HtmlBlock *b = &html_page.blocks[i];
             if (b->h <= 0)
                 continue;
@@ -1916,7 +1930,32 @@ void app_browser_body(int x, int y, int w, int h)
                 ix = ox + im->x + ((int)im->w - iw) / 2;
                 iy2 = iy + ((int)im->h - ih) / 2;
             }
+            int ob = -1, best = 0;
+            for (int bi = 0; bi < html_page.block_count; bi++) {
+                HtmlBlock *bb = &html_page.blocks[bi];
+                if (bb->overflow != 1)
+                    continue;
+                int bx = ox + (int)bb->x;
+                int by = oy + (int)bb->y;
+                int cx = ix + iw / 2;
+                int cy = iy2 + ih / 2;
+                if (cx >= bx && cy >= by && cx < bx + (int)bb->w &&
+                    cy < by + (int)bb->h) {
+                    int area = (int)bb->w * (int)bb->h;
+                    if (ob < 0 || area < best) {
+                        ob = bi;
+                        best = area;
+                    }
+                }
+            }
+            if (ob >= 0) {
+                HtmlBlock *bb = &html_page.blocks[ob];
+                gfx_set_clip(ox + (int)bb->x, oy + (int)bb->y,
+                             (int)bb->w, (int)bb->h);
+            }
             gfx_blit_scaled(&rv, ix, iy2, iw, ih);
+            if (ob >= 0)
+                gfx_set_clip(x, content_y, w, content_h);
         }
 
         for (int i = 0; i < html_page.line_count; i++) {
@@ -1937,6 +1976,30 @@ void app_browser_body(int x, int y, int w, int h)
                 const FontDef *f = html_font(r->font);
                 const char *t = html_page.text + r->off;
                 int rw = gfx_text_width(f, t, 0);
+                int ob = -1, best = 0, hasob = 0;
+                for (int bi = 0; bi < html_page.block_count; bi++) {
+                    HtmlBlock *bb = &html_page.blocks[bi];
+                    if (bb->overflow != 1)
+                        continue;
+                    int bx = ox + (int)bb->x;
+                    int by = oy + (int)bb->y;
+                    int cx = px + rw / 2;
+                    int cy = baseline;
+                    if (cx >= bx && cy >= by && cx < bx + (int)bb->w &&
+                        cy < by + (int)bb->h) {
+                        int area = (int)bb->w * (int)bb->h;
+                        if (ob < 0 || area < best) {
+                            ob = bi;
+                            best = area;
+                        }
+                    }
+                }
+                if (ob >= 0) {
+                    HtmlBlock *bb = &html_page.blocks[ob];
+                    gfx_set_clip(ox + (int)bb->x, oy + (int)bb->y,
+                                 (int)bb->w, (int)bb->h);
+                    hasob = 1;
+                }
                 if (r->bits & 8) {
                     int by = baseline - (int)f->ascent;
                     gfx_fill_rect_a(px - S(3), by, rw + S(6),
@@ -1958,6 +2021,8 @@ void app_browser_body(int x, int y, int w, int h)
                     gfx_fill_rect_a(px, baseline + 2, rw, 1,
                                     r->color & 0xFFFFFFu,
                                     (u8)(r->color >> 24));
+                if (hasob)
+                    gfx_set_clip(x, content_y, w, content_h);
                 px += rw;
             }
         }
