@@ -494,6 +494,7 @@ typedef struct {
     u8  off_mask;    /* 1 top, 2 right, 4 bottom, 8 left */
     u8  object_fit;  /* 0 fill, 1 contain, 2 cover */
     u8  object_pos_x, object_pos_y; /* percent */
+    u16 aspect_ratio; /* width/height * 1000, 0 = none */
     u8  has_shadow;
     i16 shadow_x, shadow_y;
     u8  shadow_blur, shadow_spread;
@@ -539,6 +540,7 @@ static void style_base(Style *s)
     s->opacity = 255;
     s->object_pos_x = 50;
     s->object_pos_y = 50;
+    s->aspect_ratio = 0;
 }
 
 /* Block boxes do not inherit their parent's block properties. */
@@ -600,6 +602,7 @@ static void block_reset(Style *s)
     s->shadow_color = 0;
     s->object_pos_x = 50;
     s->object_pos_y = 50;
+    s->aspect_ratio = 0;
     s->order = 0;
     s->grid_cols = 0;
     s->grid_minw = 0;
@@ -2340,6 +2343,17 @@ static void prop_apply(Style *st, const char *p, int pn,
             st->off_top = st->off_right = st->off_bottom = st->off_left = (i16)px;
             st->off_mask |= 15;
         }
+    } else if (ci_eqn(p, pn, "aspect-ratio")) {
+        if (ci_has(v, vn, "auto"))
+            st->aspect_ratio = 0;
+        else {
+            i64 fixed = 0;
+            if (parse_len_fixed(v, vn, fpx, 100, &fixed) && fixed > 0) {
+                i64 ar = fixed * 1000 / 256;
+                if (ar > 65535) ar = 65535;
+                st->aspect_ratio = (u16)ar;
+            }
+        }
     } else if (ci_eqn(p, pn, "box-shadow")) {
         if (ci_has(v, vn, "none")) {
             st->has_shadow = 0;
@@ -2653,8 +2667,12 @@ static void prop_apply(Style *st, const char *p, int pn,
         st->object_pos_x = (u8)xp;
         st->object_pos_y = (u8)yp;
     } else if (ci_eqn(p, pn, "visibility")) {
-        if (ci_has(v, vn, "hidden"))
+        if (ci_has(v, vn, "hidden")) {
+            st->hidden = 1;
             st->hide_text = 1;
+        } else if (ci_has(v, vn, "visible")) {
+            st->hidden = 0;
+        }
     } else if (ci_eqn(p, pn, "content")) {
         /* generated content is not rendered */
     } else if (ci_eqn(p, pn, "outline") ||
@@ -6658,6 +6676,13 @@ static void lay_box_style(int idx, const Style *st, int border_x, int border_y,
             content_h = 0;
     }
 
+    if (st->aspect_ratio && !st->h && forced_h <= 0) {
+        int cw = content_w > 0 ? content_w : border_w - (int)st->pad_l - (int)st->pad_r;
+        if (cw < 1) cw = 1;
+        int ah = cw * (int)st->aspect_ratio / 1000;
+        if (ah > content_h)
+            content_h = ah;
+    }
     int vpad = st->border_box ? 0 : (int)st->pad_t + (int)st->pad_b;
     int h = content_h + (int)st->pad_t + (int)st->pad_b;
     int fixed_h = 0;
