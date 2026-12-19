@@ -9304,6 +9304,8 @@ static void install_globals(JsEnv *g)
     env_define(g, "Headers", mk_native("Headers", n_headers_ctor));
     env_define(g, "AbortController", mk_native("AbortController", n_abortcontroller_ctor));
     env_define(g, "Event", mk_native("Event", n_event_ctor));
+    env_define(g, "Worker", mk_native("Worker", n_blob_ctor));
+    env_define(g, "Notification", mk_native("Notification", n_event_ctor));
     env_define(g, "CustomEvent", mk_native("CustomEvent", n_customevent_ctor));
     env_define(g, "URLSearchParams", mk_native("URLSearchParams", n_searchparams_ctor));
     env_define(g, "TextEncoder", mk_native("TextEncoder", n_encoder_ctor));
