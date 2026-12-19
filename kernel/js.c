@@ -2398,6 +2398,7 @@ static JsVal n_elem_click(JsVal, JsVal *, int);
 static JsVal n_elem_focus(JsVal, JsVal *, int);
 static JsVal n_elem_blur(JsVal, JsVal *, int);
 static JsVal n_elem_noop(JsVal, JsVal *, int);
+static int dom_this_node(JsVal thisv);
 static JsVal n_crypto_randomuuid(JsVal, JsVal *, int);
 static JsVal n_crypto_getrandomvalues(JsVal, JsVal *, int);
 static JsVal n_blob_ctor(JsVal, JsVal *, int);
@@ -3760,19 +3761,19 @@ static JsVal n_false_method(JsVal t, JsVal *a, int c)
 
 static JsVal n_elem_attach_shadow(JsVal t, JsVal *a, int c)
 {
-    (void)t; (void)a; (void)c;
-    JsObj *sr = mk_obj(KJ_PLAIN);
-    if (!sr) return v_null();
-    raw_set(sr, "appendChild", mk_native("appendChild", n_elem_noop));
-    raw_set(sr, "append", mk_native("append", n_elem_noop));
-    raw_set(sr, "prepend", mk_native("prepend", n_elem_noop));
-    raw_set(sr, "querySelector", mk_native("querySelector", n_elem_noop));
-    raw_set(sr, "querySelectorAll", mk_native("querySelectorAll", n_elem_noop));
-    raw_set(sr, "innerHTML", v_str(""));
-    raw_set(sr, "mode", v_str("open"));
-    if (t.t == JV_OBJ && t.u.o)
-        raw_set(t.u.o, "shadowRoot", v_obj(sr));
-    return v_obj(sr);
+    (void)a; (void)c;
+    int host = dom_this_node(t);
+    if (host < 0) return v_null();
+    int sh = html_dom_create(1, "div");
+    if (sh < 0) return v_null();
+    html_dom_append(host, sh);
+    JsVal sr = dom_mk_node(sh);
+    if (sr.t == JV_OBJ && sr.u.o) {
+        raw_set(sr.u.o, "mode", v_str("open"));
+        if (t.t == JV_OBJ && t.u.o)
+            raw_set(t.u.o, "shadowRoot", sr);
+    }
+    return sr;
 }
 
 static JsVal n_elem_noop(JsVal t, JsVal *a, int c)
