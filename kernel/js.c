@@ -10,9 +10,9 @@
 #include "ws.h"
 #include "timer.h"
 #include "string.h"
+#include "recaptcha_js.h"
 #include "serial.h"
 #include "mem.h"
-#include "recaptcha.h"
 
 typedef long long i64;
 typedef unsigned long long u64;
@@ -8226,6 +8226,8 @@ static void js_after_append(int node)
             }
             if (*q == '&') q++;
         }
+        js_eval_external(recaptcha_js, (int)strlen(recaptcha_js));
+        js_eval_external(recaptcha_js, (int)strlen(recaptcha_js));
         js_grecaptcha_ready = 1;
         if (onload[0]) js_call_global(onload);
         js_fire_script_event(node, "load");
@@ -8339,7 +8341,6 @@ static JsVal n_grecaptcha_render(JsVal thisv, JsVal *args, int argc)
             sitekey[n] = 0;
         }
     }
-    recaptcha_configure(sitekey, js_page_url, grecaptcha_dark);
     if (tnode >= 0) {
         grecaptcha_widget_node = tnode;
         /* Build the Google reCAPTCHA v2 anchor box: 304x78, checkbox on
@@ -8428,7 +8429,6 @@ static JsVal n_grecaptcha_reset(JsVal t, JsVal *a, int c)
     (void)t; (void)a; (void)c;
     grecaptcha_token = v_undef();
     grecaptcha_set_check(0);
-    recaptcha_reset_challenge();
     return v_undef();
 }
 
@@ -8446,21 +8446,10 @@ static JsVal n_grecaptcha_readyfn(JsVal t, JsVal *a, int c)
     return v_undef();
 }
 
-/* Called by the native reCAPTCHA module after userverify returns a real
-   token.  The widget shows its check mark and the page callback receives
-   the genuine token, exactly like Google's anchor iframe does. */
+/* Stage 1: no native token callback; JS handles verification. */
 static void js_recaptcha_verified(void)
 {
-    const char *tok = recaptcha_token();
-    if (!tok || !tok[0]) return;
-    grecaptcha_token = v_str(tok);
-    grecaptcha_set_check(1);
-    if (is_callable(grecaptcha_cb)) {
-        JsVal arg = grecaptcha_token;
-        call_value(grecaptcha_cb, v_undef(), &arg, 1);
-        if (js_exc) js_exc = 0;
-        js_drain_microtasks();
-    }
+    (void)0;
 }
 
 static JsVal n_grecaptcha_execute(JsVal t, JsVal *a, int c)
@@ -8474,7 +8463,7 @@ static JsVal n_grecaptcha_execute(JsVal t, JsVal *a, int c)
         }
         return v_undef();
     }
-    recaptcha_begin();
+    /* JS stage 1: challenge flow is handled by the browser-side script. */
     return v_undef();
 }
 
@@ -8491,7 +8480,6 @@ static void js_recaptcha_click(void)
     if (grecaptcha_widget_node < 0) return;
     grecaptcha_token = v_undef();
     grecaptcha_set_check(0);
-    recaptcha_begin();
 }
 
 /* ------------------------------------------------------------------------- */
@@ -9167,8 +9155,6 @@ void js_reset(void)
     dom_doc_obj = 0;
     dom_win_obj = 0;
     grecaptcha_obj = 0;
-    recaptcha_reset();
-    recaptcha_set_notify(js_recaptcha_verified);
     for (int i = 0; i < JS_DOM_CACHE_MAX; i++) dom_cache[i] = 0;
     dom_focus_node = 0;
     proto_object = proto_array = proto_function = proto_string = 0;

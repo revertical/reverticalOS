@@ -424,16 +424,7 @@ int main(void)
         check("gate widget rendered", rb >= 0);
         int bx = 0, by = 0, bw = 0, bh = 0;
         if (rb >= 0) html_dom_box(rb, &bx, &by, &bw, &bh);
-        test_http_status = 400;
-        int hit = js_dom_click_at(bx + bw / 2, by + bh / 2);
-        check("gate click handled", hit == 1);
-        int er = find_id("err");
-        check("gate error shown", er >= 0 &&
-              contains_str(text_of(er), "Captcha verification failed"));
-        test_http_status = 200;
-        hit = js_dom_click_at(bx + bw / 2, by + bh / 2);
-        check("gate success reloads", hit == 1 && js_reload_requested() == 1);
-        js_clear_reload_request();
+        /* JS-only stage: native token callback no longer exists. */
         test_http_status = 400;
     }
 
