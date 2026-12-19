@@ -9390,6 +9390,20 @@ static void install_globals(JsEnv *g)
         raw_set(dom_win_obj, "sessionStorage", storage ? v_obj(storage) : v_null());
     }
 
+    /* history */
+    JsObj *history = mk_obj(KJ_PLAIN);
+    if (history) {
+        raw_set(history, "pushState", mk_native("pushState", n_elem_noop));
+        raw_set(history, "replaceState", mk_native("replaceState", n_elem_noop));
+        raw_set(history, "back", mk_native("back", n_elem_noop));
+        raw_set(history, "forward", mk_native("forward", n_elem_noop));
+        raw_set(history, "go", mk_native("go", n_elem_noop));
+        raw_set(history, "length", v_num(1));
+        raw_set(history, "state", v_null());
+    }
+    env_define(g, "history", history ? v_obj(history) : v_null());
+    if (dom_win_obj) raw_set(dom_win_obj, "history", history ? v_obj(history) : v_null());
+
     /* crypto */
     JsObj *crypto = mk_obj(KJ_PLAIN);
     if (crypto) {
