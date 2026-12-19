@@ -234,7 +234,7 @@ struct JsObj {
     void *ext;
 };
 
-static JsObj *proto_object, *proto_array, *proto_function, *proto_string;
+static JsObj *proto_object, *proto_array, *proto_function, *proto_string, *proto_html_element;
 static JsObj *proto_number, *proto_boolean, *proto_error, *proto_regexp;
 static JsObj *proto_map, *proto_set, *proto_promise, *proto_date;
 
@@ -8856,17 +8856,60 @@ static JsVal n_observer_ctor(JsVal t, JsVal *a, int c)
 }
 static JsVal n_html_element_ctor(JsVal t, JsVal *a, int c)
 {
-    (void)t;(void)a;(void)c;
-    return v_null();
+    (void)a; (void)c;
+    if (t.t == JV_OBJ && t.u.o)
+        return t;
+    int node = html_dom_create(1, "div");
+    if (node < 0)
+        return v_null();
+    return dom_mk_node(node);
 }
+#define CE_MAX 64
+static char ce_name[CE_MAX][64];
+static JsVal ce_ctor[CE_MAX];
+static int ce_count;
+
+static void custom_elements_upgrade(void)
+{
+    for (int i = 1; i < html_dom_count(); i++) {
+        const char *tag = html_dom_tag(i);
+        if (!tag || !tag[0]) continue;
+        for (int r = 0; r < ce_count; r++) {
+            if (strcmp(tag, ce_name[r]) == 0) {
+                JsVal o = dom_mk_node(i);
+                if (o.t == JV_OBJ && o.u.o) {
+                    JsVal proto = get_prop(ce_ctor[r], "prototype");
+                    if (proto.t == JV_OBJ && proto.u.o)
+                        o.u.o->proto = proto.u.o;
+                }
+            }
+        }
+    }
+}
+
 static JsVal n_custom_elements_define(JsVal t, JsVal *a, int c)
 {
-    (void)t;(void)a;(void)c;
+    (void)t;
+    if (c < 2 || a[0].t != JV_STR || !a[0].u.s || !is_callable(a[1]))
+        return v_undef();
+    if (ce_count >= CE_MAX)
+        return v_undef();
+    int n = 0;
+    while (a[0].u.s->s[n] && n < 63) { ce_name[ce_count][n] = a[0].u.s->s[n]; n++; }
+    ce_name[ce_count][n] = 0;
+    ce_ctor[ce_count] = a[1];
+    ce_count++;
+    custom_elements_upgrade();
     return v_undef();
 }
 static JsVal n_custom_elements_get(JsVal t, JsVal *a, int c)
 {
-    (void)t;(void)a;(void)c;
+    (void)t;
+    if (c < 1 || a[0].t != JV_STR || !a[0].u.s)
+        return v_undef();
+    for (int r = 0; r < ce_count; r++)
+        if (strcmp(ce_name[r], a[0].u.s->s) == 0)
+            return ce_ctor[r];
     return v_undef();
 }
 static JsVal n_custom_elements_whenDefined(JsVal t, JsVal *a, int c)
@@ -8881,6 +8924,7 @@ static void install_globals(JsEnv *g)
 {
     /* prototypes */
     proto_object = mk_obj(KJ_PLAIN); if (proto_object) proto_object->proto = 0;
+    proto_html_element = mk_obj(KJ_PLAIN); if (proto_html_element) proto_html_element->proto = proto_object;
     proto_array = mk_obj(KJ_PLAIN); if (proto_array) proto_array->proto = proto_object;
     proto_string = mk_obj(KJ_PLAIN); if (proto_string) proto_string->proto = proto_object;
     proto_number = mk_obj(KJ_PLAIN); if (proto_number) proto_number->proto = proto_object;
@@ -9132,8 +9176,14 @@ static void install_globals(JsEnv *g)
         raw_set(ce, "upgrade", mk_native("upgrade", n_noop));
     }
     env_define(g, "customElements", ce ? v_obj(ce) : v_null());
-    env_define(g, "HTMLElement", mk_native("HTMLElement", n_html_element_ctor));
-    env_define(g, "Element", mk_native("Element", n_html_element_ctor));
+    JsVal heCtorV = mk_native("HTMLElement", n_html_element_ctor);
+    JsObj *heCtor = (heCtorV.t == JV_OBJ) ? heCtorV.u.o : 0;
+    if (heCtor && proto_html_element) raw_set(heCtor, "prototype", v_obj(proto_html_element));
+    env_define(g, "HTMLElement", heCtor ? v_obj(heCtor) : v_null());
+    JsVal elCtorV = mk_native("Element", n_html_element_ctor);
+    JsObj *elCtor = (elCtorV.t == JV_OBJ) ? elCtorV.u.o : 0;
+    if (elCtor && proto_html_element) raw_set(elCtor, "prototype", v_obj(proto_html_element));
+    env_define(g, "Element", elCtor ? v_obj(elCtor) : v_null());
     env_define(g, "IntersectionObserver", mk_native("IntersectionObserver", n_observer_ctor));
     env_define(g, "MutationObserver", mk_native("MutationObserver", n_observer_ctor));
     env_define(g, "ResizeObserver", mk_native("ResizeObserver", n_observer_ctor));
