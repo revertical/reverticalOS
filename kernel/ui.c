@@ -1804,15 +1804,33 @@ void app_browser_body(int x, int y, int w, int h)
                 }
             }
             if (b->bg_img && b->w && b->h) {
-                /* background-image, stretched over the box: a logo is a
-                   picture in CSS, not an <img> */
+                /* background-image: stretch by default, or fit by bg_fit. */
                 const Img *pic = res_image_get((int)b->bg_img - 1);
                 if (pic && pic->w > 0 && pic->h > 0) {
                     RvImage rv;
                     rv.width = (u32)pic->w;
                     rv.height = (u32)pic->h;
                     rv.pixels = (u32 *)pic->px;
-                    gfx_blit_scaled(&rv, bx, by, (int)b->w, (int)b->h);
+                    int iw = (int)b->w, ih = (int)b->h, ix = bx, iy = by;
+                    if (b->bg_fit == 1 || b->bg_fit == 2) {
+                        int sx = (int)b->w * 256 / (int)pic->w;
+                        int sy = (int)b->h * 256 / (int)pic->h;
+                        int sc = (b->bg_fit == 1) ?
+                                 (sx < sy ? sx : sy) : (sx > sy ? sx : sy);
+                        if (sc < 1) sc = 1;
+                        iw = (int)pic->w * sc / 256;
+                        ih = (int)pic->h * sc / 256;
+                        if (iw < 1) iw = 1;
+                        if (ih < 1) ih = 1;
+                        ix = bx + ((int)b->w - iw) / 2;
+                        iy = by + ((int)b->h - ih) / 2;
+                    } else if (b->bg_fit == 3) {
+                        iw = (int)b->w;
+                        ih = 1;
+                        ix = bx;
+                        iy = by;
+                    }
+                    gfx_blit_scaled(&rv, ix, iy, iw, ih);
                 }
             }
         }

@@ -60,6 +60,7 @@ void res_join(const char *base, const char *rel, char *out, int max)
 }
 
 int res_image_index(const char *url) { (void)url; return -1; }
+int res_ensure_image(const char *url) { (void)url; return -1; }
 const Img *res_image_get(int index) { (void)index; return 0; }
 int res_sel_relevant(const char *sel, int n) { (void)sel; (void)n; return 1; }
 

@@ -112,6 +112,7 @@ void res_join(const char *b, const char *r, char *o, int m)
     o[n] = 0;
 }
 int res_image_index(const char *u) { (void)u; return -1; }
+int res_ensure_image(const char *u) { (void)u; return -1; }
 const Img *res_image_get(int i) { (void)i; return 0; }
 int res_sel_relevant(const char *s, int n) { (void)s; (void)n; return 1; }
 

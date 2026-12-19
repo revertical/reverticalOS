@@ -482,6 +482,10 @@ typedef struct {
     u16 gap_row, gap_col;
     u8  pos;         /* 0 static, 1 relative, 2 absolute, 3 fixed, 4 sticky */
     u8  align_self;  /* 0 auto, 1 start, 2 center, 3 end, 4 stretch */
+    u8  opacity;     /* 0..255, inherited */
+    u8  off_mask;    /* 1 top, 2 right, 4 bottom, 8 left */
+    i16 off_top, off_right, off_bottom, off_left;
+    u8  bg_fit;      /* 0 stretch, 1 contain, 2 cover, 3 full width, 1 px high */
     i16 order;
     u8  grid_cols;   /* number of explicit/auto grid columns, 0 = none */
     u16 grid_minw;   /* minmax width for auto-fill grids */
@@ -511,6 +515,7 @@ static void style_base(Style *s)
     s->font_px = 13;
     s->align = HTML_ALIGN_LEFT;
     s->shrink_f = 256;
+    s->opacity = 255;
 }
 
 /* Block boxes do not inherit their parent's block properties. */
@@ -558,6 +563,12 @@ static void block_reset(Style *s)
     s->gap_col = 0;
     s->pos = 0;
     s->align_self = 0;
+    s->off_mask = 0;
+    s->off_top = 0;
+    s->off_right = 0;
+    s->off_bottom = 0;
+    s->off_left = 0;
+    s->bg_fit = 0;
     s->order = 0;
     s->grid_cols = 0;
     s->grid_minw = 0;
@@ -1671,6 +1682,46 @@ static void grid_parse_tracks(Style *st, const char *v, int vn)
     st->grid_cols = st->grid_n;
 }
 
+static u32 opacity_color(u32 c, u8 op)
+{
+    u8 a = (u8)(((c >> 24) * (u16)op + 127) / 255);
+    return (a << 24) | (c & 0x00FFFFFFu);
+}
+
+static int opacity_parse(const char *v, int vn)
+{
+    int i = 0;
+    while (i < vn && is_space(v[i])) i++;
+    int pct = 0;
+    for (int q = i; q < vn; q++)
+        if (v[q] == '%') pct = 1;
+    if (pct) {
+        int n = 0;
+        for (int q = i; q < vn; q++) {
+            if (v[q] >= '0' && v[q] <= '9')
+                n = n * 10 + (v[q] - '0');
+            else if (v[q] == '%')
+                break;
+        }
+        int r = n * 255 / 100;
+        if (r < 0) r = 0;
+        if (r > 255) r = 255;
+        return r;
+    }
+    int whole = 0, frac = 0, scale = 1, dot = 0;
+    for (int q = i; q < vn; q++) {
+        if (v[q] == '.') { dot = 1; continue; }
+        if (v[q] < '0' || v[q] > '9') break;
+        if (!dot) whole = whole * 10 + (v[q] - '0');
+        else { frac = frac * 10 + (v[q] - '0'); scale *= 10; }
+    }
+    int r = whole * 255;
+    if (scale > 1) r += frac * 255 / scale;
+    if (r < 0) r = 0;
+    if (r > 255) r = 255;
+    return r;
+}
+
 static void prop_apply(Style *st, const char *p, int pn,
                        const char *v, int vn)
 {
@@ -2214,6 +2265,40 @@ static void prop_apply(Style *st, const char *p, int pn,
             st->nowrap = 1;
         else if (ci_has(v, vn, "normal"))
             st->nowrap = 0;
+    } else if (ci_eqn(p, pn, "opacity")) {
+        int op = opacity_parse(v, vn);
+        st->opacity = (u8)(((u16)op * st->opacity + 127) / 255);
+    } else if (ci_eqn(p, pn, "top")) {
+        int px;
+        if (parse_len_ctx(v, vn, fpx, VH_REF, &px)) {
+            st->off_top = (i16)px; st->off_mask |= 1;
+        }
+    } else if (ci_eqn(p, pn, "right")) {
+        int px;
+        if (parse_len_ctx(v, vn, fpx, W_REF, &px)) {
+            st->off_right = (i16)px; st->off_mask |= 2;
+        }
+    } else if (ci_eqn(p, pn, "bottom")) {
+        int px;
+        if (parse_len_ctx(v, vn, fpx, VH_REF, &px)) {
+            st->off_bottom = (i16)px; st->off_mask |= 4;
+        }
+    } else if (ci_eqn(p, pn, "left")) {
+        int px;
+        if (parse_len_ctx(v, vn, fpx, W_REF, &px)) {
+            st->off_left = (i16)px; st->off_mask |= 8;
+        }
+    } else if (ci_eqn(p, pn, "inset")) {
+        int px;
+        if (parse_len_ctx(v, vn, fpx, W_REF, &px)) {
+            st->off_top = st->off_right = st->off_bottom = st->off_left = (i16)px;
+            st->off_mask |= 15;
+        }
+    } else if (ci_eqn(p, pn, "background-size")) {
+        if (ci_has(v, vn, "cover")) st->bg_fit = 2;
+        else if (ci_has(v, vn, "contain")) st->bg_fit = 1;
+        else if (ci_has(v, vn, "1px")) st->bg_fit = 3;
+        else st->bg_fit = 0;
     } else if (ci_eqn(p, pn, "visibility")) {
         if (ci_has(v, vn, "hidden"))
             st->hide_text = 1;
@@ -3457,8 +3542,8 @@ static void append_run(const Style *st, const char *s, int n)
         r->bits = (u8)((st->underline ? 1 : 0) | (st->link ? 2 : 0) |
                        (st->box ? 4 : 0) | ((st->inline_bg && st->bg != 0xFFFFFFFFu) ? 8 : 0));
         r->link = st->link;
-        r->color = st->color;
-        r->bg = st->bg;
+        r->color = opacity_color(st->color, st->opacity);
+        r->bg = opacity_color(st->bg, st->opacity);
     }
 
     line_w += text_w(rfont, src);
@@ -3597,10 +3682,18 @@ static int block_new(const Style *st, int off, int w)
     HtmlBlock *b = &html_page.blocks[html_page.block_count++];
     b->y = cur_y;
     b->h = 0;
-    b->x = (u16)(st->indent + st->shift + off);
+    {
+        int dx = 0, dy = 0;
+        if (st->off_mask & 8) dx += st->off_left;
+        else if (st->off_mask & 2) dx -= st->off_right;
+        if (st->off_mask & 1) dy += st->off_top;
+        else if (st->off_mask & 4) dy -= st->off_bottom;
+        b->x = (u16)(st->indent + st->shift + off + dx);
+        b->y = cur_y + dy;
+    }
     b->w = (u16)w;
-    b->bg = st->bg;
-    b->border = st->border;
+    b->bg = opacity_color(st->bg, st->opacity);
+    b->border = opacity_color(st->border, st->opacity);
     b->pad_l = st->pad_l;
     b->pad_r = st->pad_r;
     b->has_bg = st->has_bg;
@@ -3610,6 +3703,7 @@ static int block_new(const Style *st, int off, int w)
     /* A background image on an auto-height container would be stretched
        over all of its content; only a box that sizes itself gets one. */
     b->bg_img = st->h ? st->bg_img : 0;
+    b->bg_fit = st->bg_fit;
     b->grad_n = st->grad_n;
     for (int gi = 0; gi < st->grad_n && gi < HTML_GRAD_LAYERS; gi++)
         b->grad[gi] = st->grad[gi];
@@ -4419,6 +4513,12 @@ static void handle_open(const char *name, const char *at, int an)
 
     Style st = *cur_style();
     st.abs = 0;                  /* positioning is not inherited */
+    st.off_mask = 0;
+    st.off_top = 0;
+    st.off_right = 0;
+    st.off_bottom = 0;
+    st.off_left = 0;
+    st.bg_fit = 0;
     st.margin_l = 0;
     st.margin_r = 0;
     st.pad_l = 0;
