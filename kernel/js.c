@@ -2403,6 +2403,10 @@ static JsVal n_crypto_getrandomvalues(JsVal, JsVal *, int);
 static JsVal n_blob_ctor(JsVal, JsVal *, int);
 static JsVal n_formdata_ctor(JsVal, JsVal *, int);
 static JsVal n_url_createobjecturl(JsVal, JsVal *, int);
+static JsVal n_headers_ctor(JsVal, JsVal *, int);
+static JsVal n_abortcontroller_ctor(JsVal, JsVal *, int);
+static JsVal n_event_ctor(JsVal, JsVal *, int);
+static JsVal n_customevent_ctor(JsVal, JsVal *, int);
 static JsVal n_window_matchmedia(JsVal, JsVal *, int);
 static JsVal n_elem_attach_shadow(JsVal, JsVal *, int);
 static JsVal n_elem_submit(JsVal, JsVal *, int);
@@ -3787,6 +3791,67 @@ static JsVal n_crypto_getrandomvalues(JsVal t, JsVal *a, int c)
 {
     (void)t; (void)a; (void)c;
     return (c > 0) ? a[0] : v_undef();
+}
+
+static JsVal n_headers_ctor(JsVal t, JsVal *a, int c)
+{
+    (void)t; (void)a; (void)c;
+    JsObj *o = mk_obj(KJ_PLAIN);
+    if (!o) return v_null();
+    raw_set(o, "get", mk_native("get", n_elem_null_method));
+    raw_set(o, "set", mk_native("set", n_elem_noop));
+    raw_set(o, "append", mk_native("append", n_elem_noop));
+    raw_set(o, "has", mk_native("has", n_false_method));
+    raw_set(o, "delete", mk_native("delete", n_elem_noop));
+    return v_obj(o);
+}
+
+static JsVal n_abortcontroller_ctor(JsVal t, JsVal *a, int c)
+{
+    (void)t; (void)a; (void)c;
+    JsObj *sig = mk_obj(KJ_PLAIN);
+    if (sig) {
+        raw_set(sig, "aborted", v_bool(0));
+        raw_set(sig, "addEventListener", mk_native("addEventListener", n_elem_add_event));
+        raw_set(sig, "removeEventListener", mk_native("removeEventListener", n_elem_remove_event));
+    }
+    JsObj *o = mk_obj(KJ_PLAIN);
+    if (!o) return v_null();
+    if (sig) raw_set(o, "signal", v_obj(sig));
+    raw_set(o, "abort", mk_native("abort", n_elem_noop));
+    return v_obj(o);
+}
+
+static JsVal n_event_ctor(JsVal t, JsVal *a, int c)
+{
+    (void)t;
+    JsObj *o = mk_obj(KJ_PLAIN);
+    if (!o) return v_null();
+    const char *type = (c > 0 && a[0].t == JV_STR && a[0].u.s) ? a[0].u.s->s : "";
+    raw_set(o, "type", v_str(type));
+    raw_set(o, "bubbles", v_bool(0));
+    raw_set(o, "cancelable", v_bool(0));
+    raw_set(o, "defaultPrevented", v_bool(0));
+    raw_set(o, "target", v_null());
+    raw_set(o, "currentTarget", v_null());
+    raw_set(o, "preventDefault", mk_native("preventDefault", n_elem_noop));
+    raw_set(o, "stopPropagation", mk_native("stopPropagation", n_elem_noop));
+    raw_set(o, "stopImmediatePropagation", mk_native("stopImmediatePropagation", n_elem_noop));
+    return v_obj(o);
+}
+
+static JsVal n_customevent_ctor(JsVal t, JsVal *a, int c)
+{
+    JsVal e = n_event_ctor(t, a, c);
+    if (e.t == JV_OBJ && e.u.o) {
+        JsVal detail = (c > 1) ? a[1] : v_undef();
+        if (detail.t == JV_OBJ && detail.u.o) {
+            JsVal d = raw_get(detail.u.o, "detail");
+            if (d.t != JV_UNDEF) detail = d;
+        }
+        raw_set(e.u.o, "detail", detail);
+    }
+    return e;
 }
 
 static JsVal n_blob_ctor(JsVal t, JsVal *a, int c)
@@ -9233,6 +9298,10 @@ static void install_globals(JsEnv *g)
     env_define(g, "Blob", mk_native("Blob", n_blob_ctor));
     env_define(g, "File", mk_native("Blob", n_blob_ctor));
     env_define(g, "FormData", mk_native("FormData", n_formdata_ctor));
+    env_define(g, "Headers", mk_native("Headers", n_headers_ctor));
+    env_define(g, "AbortController", mk_native("AbortController", n_abortcontroller_ctor));
+    env_define(g, "Event", mk_native("Event", n_event_ctor));
+    env_define(g, "CustomEvent", mk_native("CustomEvent", n_customevent_ctor));
     env_define(g, "URLSearchParams", mk_native("URLSearchParams", n_searchparams_ctor));
     env_define(g, "TextEncoder", mk_native("TextEncoder", n_encoder_ctor));
     env_define(g, "TextDecoder", mk_native("TextDecoder", n_encoder_ctor));
