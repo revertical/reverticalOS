@@ -8265,7 +8265,7 @@ static void grecaptcha_set_check(int checked)
     if (el.t != JV_OBJ || !el.u.o) return;
     JsVal fn = get_prop(el, "querySelector");
     if (!is_callable(fn)) return;
-    JsVal av[1]; av[0] = v_str("#recaptcha-check");
+    JsVal av[1]; av[0] = v_str("#rc-check");
     JsVal chk = call_value(fn, el, av, 1);
     if (js_exc) js_exc = 0;
     if (chk.t == JV_OBJ && chk.u.o) {
@@ -8368,7 +8368,7 @@ static JsVal n_grecaptcha_render(JsVal thisv, JsVal *args, int argc)
                     "display:flex;align-items:center;width:216px;height:56px");
                 int cb = html_dom_create(1, "span");
                 if (cb >= 0) {
-                    html_dom_set_attr(cb, "id", "recaptcha-check");
+                    html_dom_set_attr(cb, "id", "rc-check");
                     html_dom_set_attr(cb, "class", "recaptcha-checkbox");
                     html_dom_set_attr(cb, "style",
                         "display:inline-block;width:28px;height:28px;box-sizing:border-box;"
@@ -8480,6 +8480,8 @@ static void js_recaptcha_click(void)
     if (grecaptcha_widget_node < 0) return;
     grecaptcha_token = v_undef();
     grecaptcha_set_check(0);
+    /* Hand off to the browser-side JS implementation's flow. */
+    js_call_global("__rc_begin");
 }
 
 /* ------------------------------------------------------------------------- */
@@ -9108,6 +9110,15 @@ static int node_has_click_handler(int node)
 int js_dom_click_at(int px, int py)
 {
     if (!js_started || js_failed) return 0;
+    /* Native reCAPTCHA anchor box (rendered before the JS widget took over). */
+    if (grecaptcha_widget_node >= 0) {
+        int x = 0, y = 0, w = 0, h = 0;
+        html_dom_box(grecaptcha_widget_node, &x, &y, &w, &h);
+        if (w > 0 && h > 0 && px >= x && px < x + w && py >= y && py < y + h) {
+            js_recaptcha_click();
+            return 1;
+        }
+    }
     /* Walk up from the topmost element under the point so a click on a
        child (an icon or label) still reaches the ancestor that registered
        the listener, e.g. the reCAPTCHA anchor box. */
