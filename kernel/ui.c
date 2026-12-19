@@ -417,6 +417,25 @@ static void layout_rebuild(void)
 static void window_defaults(int app)
 {
     Window *w = &wins[app];
+    w->open = 0;
+    w->minimized = 0;
+    /* The browser opens maximized over the work area, like a desktop
+       browser: full width and down to just above the dock. */
+    if (app == APP_BROWSER) {
+        int margin = S(12);
+        int top = S(10);
+        w->x = margin;
+        w->y = top;
+        w->w = screen_w - margin * 2;
+        w->h = L.pill_y - S(10) - top;
+        if (w->w < S(520)) w->w = screen_w - S(8);
+        if (w->h < S(340)) w->h = screen_h - top - S(88);
+        if (w->w > screen_w - S(8)) w->w = screen_w - S(8);
+        if (w->h > screen_h - S(20)) w->h = screen_h - S(20);
+        if (w->x < S(4)) w->x = S(4);
+        if (w->y < S(4)) w->y = S(4);
+        return;
+    }
     w->w = S(600);
     w->h = S(412);
     if (app == APP_INSTALLER) {
