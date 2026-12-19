@@ -47,4 +47,10 @@ const char *res_css(int *len);
 /* Resolve a relative reference against the page URL. */
 void res_join(const char *base, const char *rel, char *out, int max);
 
+/* Iframes collected by res_scan: source URL and fetched document body. */
+#define RES_MAX_IFRAMES 8
+int  res_iframe_count(void);
+const char *res_iframe_src(int index);
+const char *res_iframe_html(int index, int *len);
+
 #endif

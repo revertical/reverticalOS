@@ -1917,6 +1917,90 @@ void app_browser_body(int x, int y, int w, int h)
             gfx_fill_round(x + w - S(4), sy, S(3), sh, S(2), 0xE2E9F5, 200);
             gfx_fill_round(x + w - S(4), ty, S(3), th, S(2), 0x9FB0CC, 230);
         }
+
+        /* Stage 3: render fetched iframe documents into their boxes. */
+        for (int fi = 0; fi < html_page.iframe_count; fi++) {
+            int dlen = 0;
+            const char *doc = 0;
+            if (res_iframe_count() > fi)
+                doc = res_iframe_html(fi, &dlen);
+            if (!doc || dlen <= 0)
+                continue;
+            HtmlIframe *fr = &html_page.iframes[fi];
+            int ifw = fr->w > 0 ? (int)fr->w : 300;
+            int ifx = ox + (int)fr->x;
+            int ify = oy + (int)fr->y;
+            gfx_set_clip(ifx, ify, (int)fr->w, (int)fr->h);
+            static HtmlPage saved_page;
+            saved_page = html_page;
+            char base[HTML_URL_MAX];
+            int bk = 0;
+            while (fr->src[bk] && bk < HTML_URL_MAX - 1) {
+                base[bk] = fr->src[bk];
+                bk++;
+            }
+            base[bk] = 0;
+            html_set_base(base);
+            html_set_css_base("");
+            html_set_external_css(0, 0);
+            html_layout(doc, dlen, ifw);
+            for (int i2 = 0; i2 < html_page.block_count; i2++) {
+                HtmlBlock *b = &html_page.blocks[i2];
+                if (b->h <= 0)
+                    continue;
+                int by = ify + b->y;
+                if (by > ify + (int)fr->h || by + (int)b->h < ify)
+                    continue;
+                int bx = ifx + b->x;
+                if (b->has_bg)
+                    gfx_fill_rect_a(bx, by, b->w, b->h,
+                                    b->bg & 0xFFFFFFu, (u8)(b->bg >> 24));
+                if (b->has_border) {
+                    gfx_fill_rect_a(bx, by, b->w, 1,
+                                    b->border & 0xFFFFFFu, (u8)(b->border >> 24));
+                    gfx_fill_rect_a(bx, by + b->h - 1, b->w, 1,
+                                    b->border & 0xFFFFFFu, (u8)(b->border >> 24));
+                    gfx_fill_rect_a(bx, by, 1, b->h,
+                                    b->border & 0xFFFFFFu, (u8)(b->border >> 24));
+                    gfx_fill_rect_a(bx + b->w - 1, by, 1, b->h,
+                                    b->border & 0xFFFFFFu, (u8)(b->border >> 24));
+                }
+            }
+            for (int i2 = 0; i2 < html_page.line_count; i2++) {
+                HtmlLine *l = &html_page.lines[i2];
+                int ly = ify + l->y;
+                if (ly + (int)l->h < ify || ly > ify + (int)fr->h)
+                    continue;
+                int px = ifx + l->x;
+                int baseline = ly + l->ascent;
+                for (int k2 = 0; k2 < l->count; k2++) {
+                    HtmlRun *r = &html_page.runs[l->first + k2];
+                    const FontDef *f = html_font(r->font);
+                    const char *t = html_page.text + r->off;
+                    int rw = gfx_text_width(f, t, 0);
+                    u8 ta = (u8)(r->color >> 24);
+                    ta = (u8)((int)ta * 240 / 255);
+                    text_at(f, px, baseline, t, r->color & 0xFFFFFFu, ta);
+                    px += rw;
+                }
+            }
+            for (int i2 = 0; i2 < html_page.image_count; i2++) {
+                HtmlImage *im = &html_page.images[i2];
+                const Img *pic = res_image_get((int)im->img);
+                if (!pic)
+                    continue;
+                RvImage rv;
+                rv.width = (u32)pic->w;
+                rv.height = (u32)pic->h;
+                rv.pixels = (u32 *)pic->px;
+                gfx_blit_scaled(&rv, ifx + im->x, ify + im->y,
+                                (int)im->w, (int)im->h);
+            }
+            html_page = saved_page;
+            html_set_base(browser_base);
+        }
+        gfx_reset_clip();
+
         return;
     }
 
