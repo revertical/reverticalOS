@@ -972,14 +972,23 @@ static void rc_set_prompt(const char *id, const char *label)
 {
     const char *m = 0;
     if (id) {
-        if (strcmp(id, "/m/01bjv") == 0) m = "Select all images with buses";
+        if (strcmp(id, "/m/0pg52") == 0) m = "Select all images with taxis";
+        else if (strcmp(id, "/m/01bjv") == 0) m = "Select all images with buses";
+        else if (strcmp(id, "/m/02yvhj") == 0) m = "Select all images with school buses";
         else if (strcmp(id, "/m/04_sv") == 0) m = "Select all images with motorcycles";
-        else if (strcmp(id, "/m/0k4j") == 0) m = "Select all images with cars";
+        else if (strcmp(id, "/m/013xlm") == 0) m = "Select all images with tractors";
+        else if (strcmp(id, "/m/01jk_4") == 0) m = "Select all images with chimneys";
+        else if (strcmp(id, "/m/014xcs") == 0) m = "Select all images with crosswalks";
         else if (strcmp(id, "/m/015qff") == 0) m = "Select all images with traffic lights";
-        else if (strcmp(id, "/m/07yv9") == 0) m = "Select all images with vehicles";
-        else if (strcmp(id, "/m/01g317") == 0) m = "Select all images with crosswalks";
-        else if (strcmp(id, "/m/0dgw9r") == 0) m = "Select all images with bicycles";
+        else if (strcmp(id, "/m/0199g") == 0) m = "Select all images with bicycles";
+        else if (strcmp(id, "/m/015qbp") == 0) m = "Select all images with parking meters";
+        else if (strcmp(id, "/m/0k4j") == 0) m = "Select all images with cars";
+        else if (strcmp(id, "/m/015kr") == 0) m = "Select all images with bridges";
+        else if (strcmp(id, "/m/019jd") == 0) m = "Select all images with boats";
+        else if (strcmp(id, "/m/0cdl1") == 0) m = "Select all images with palm trees";
+        else if (strcmp(id, "/m/09d_r") == 0) m = "Select all images with mountains or hills";
         else if (strcmp(id, "/m/01pns0") == 0) m = "Select all images with fire hydrants";
+        else if (strcmp(id, "/m/01lynh") == 0) m = "Select all images with stairs";
     }
     if (m) {
         rc_copy(rc_prompt, m, sizeof(rc_prompt));
