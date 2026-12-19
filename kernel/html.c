@@ -4460,6 +4460,9 @@ static void apply_defaults(const char *n, Style *st)
         st->margin_top = 6; st->margin_bottom = 6;
     } else if (str_eq(n, "pre")) {
         st->pre = 1;
+    } else if (str_eq(n, "template")) {
+        st->hidden = 1;
+        st->hide_text = 1;
         st->font = HTML_FONT_BODY;
         st->margin_top = 6; st->margin_bottom = 6;
     } else if (str_eq(n, "center")) {
