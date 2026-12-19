@@ -2398,6 +2398,7 @@ static JsVal n_elem_click(JsVal, JsVal *, int);
 static JsVal n_elem_focus(JsVal, JsVal *, int);
 static JsVal n_elem_blur(JsVal, JsVal *, int);
 static JsVal n_elem_noop(JsVal, JsVal *, int);
+static JsVal n_window_matchmedia(JsVal, JsVal *, int);
 static JsVal n_elem_attach_shadow(JsVal, JsVal *, int);
 static JsVal n_elem_submit(JsVal, JsVal *, int);
 static JsVal n_elem_get_context(JsVal, JsVal *, int);
@@ -3267,6 +3268,15 @@ static JsVal dom_elem_get(JsObj *o, const char *name, int *handled)
         return mk_native("getAttributeNames", n_elem_attr_names);
     if (strcmp(name, "attachShadow") == 0)
         return mk_native("attachShadow", n_elem_attach_shadow);
+    if (strcmp(name, "requestFullscreen") == 0 ||
+        strcmp(name, "webkitRequestFullscreen") == 0 ||
+        strcmp(name, "mozRequestFullScreen") == 0)
+        return mk_native(name, n_elem_noop);
+    if (strcmp(name, "play") == 0 || strcmp(name, "pause") == 0 ||
+        strcmp(name, "load") == 0)
+        return mk_native(name, n_elem_noop);
+    if (strcmp(name, "canPlayType") == 0)
+        return mk_native("canPlayType", n_elem_null_method);
     if (strcmp(name, "appendChild") == 0)
         return mk_native("appendChild", n_elem_append_child);
     if (strcmp(name, "insertBefore") == 0)
@@ -3678,6 +3688,12 @@ static JsVal dom_doc_get(const char *name, int *handled)
         return v_str("visible");
     if (strcmp(name, "hidden") == 0)
         return v_bool(0);
+    if (strcmp(name, "fullscreenEnabled") == 0 ||
+        strcmp(name, "webkitFullscreenEnabled") == 0)
+        return v_bool(1);
+    if (strcmp(name, "fullscreenElement") == 0 ||
+        strcmp(name, "webkitFullscreenElement") == 0)
+        return v_null();
     if (strcmp(name, "hasFocus") == 0)
         return mk_native("hasFocus", n_true_method);
     if (strcmp(name, "activeElement") == 0) {
@@ -3756,6 +3772,21 @@ static JsVal n_elem_noop(JsVal t, JsVal *a, int c)
     return v_undef();
 }
 
+static JsVal n_window_matchmedia(JsVal t, JsVal *a, int c)
+{
+    (void)t;
+    JsObj *mql = mk_obj(KJ_PLAIN);
+    if (!mql) return v_null();
+    raw_set(mql, "matches", v_bool(1));
+    raw_set(mql, "media", (c > 0 && a[0].t == JV_STR && a[0].u.s) ? v_str(a[0].u.s->s) : v_str("all"));
+    raw_set(mql, "addEventListener", mk_native("addEventListener", n_elem_add_event));
+    raw_set(mql, "removeEventListener", mk_native("removeEventListener", n_elem_remove_event));
+    raw_set(mql, "addListener", mk_native("addListener", n_elem_noop));
+    raw_set(mql, "removeListener", mk_native("removeListener", n_elem_noop));
+    raw_set(mql, "dispatchEvent", mk_native("dispatchEvent", n_elem_dispatch_event));
+    return v_obj(mql);
+}
+
 static JsVal n_elem_null_method(JsVal t, JsVal *a, int c)
 {
     (void)t; (void)a; (void)c;
@@ -3783,6 +3814,8 @@ static JsVal dom_window_get(const char *name, int *handled)
         return v_num(html_page.height > 0 ? html_page.height : 600);
     if (strcmp(name, "devicePixelRatio") == 0)
         return v_num(1);
+    if (strcmp(name, "matchMedia") == 0)
+        return mk_native("matchMedia", n_window_matchmedia);
     if (strcmp(name, "scrollX") == 0 || strcmp(name, "scrollY") == 0 ||
         strcmp(name, "pageXOffset") == 0 || strcmp(name, "pageYOffset") == 0)
         return v_num(0);
