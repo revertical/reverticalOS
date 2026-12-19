@@ -3690,6 +3690,8 @@ static JsVal dom_doc_get(const char *name, int *handled)
         }
         return f ? v_obj(f) : v_null();
     }
+    if (strcmp(name, "currentScript") == 0)
+        return v_null();
     if (strcmp(name, "title") == 0)
         return dom_doc_title_get();
     if (strcmp(name, "readyState") == 0)
@@ -9310,6 +9312,8 @@ static void install_globals(JsEnv *g)
     raw_set(env_get(g, "navigator").u.o, "userAgent", v_str("ReverticalOS Browser"));
     raw_set(env_get(g, "navigator").u.o, "language", v_str("en-US"));
     raw_set(env_get(g, "navigator").u.o, "onLine", v_bool(1));
+    raw_set(env_get(g, "navigator").u.o, "platform", v_str("Linux x86_64"));
+    raw_set(env_get(g, "navigator").u.o, "vendor", v_str(""));
     JsObj *uaData = mk_obj(KJ_PLAIN);
     if (uaData) raw_set(uaData, "brands", make_array());
     raw_set(env_get(g, "navigator").u.o, "userAgentData", uaData ? v_obj(uaData) : v_null());
@@ -9413,6 +9417,14 @@ static void install_globals(JsEnv *g)
     }
     env_define(g, "crypto", crypto ? v_obj(crypto) : v_null());
     if (dom_win_obj) raw_set(dom_win_obj, "crypto", crypto ? v_obj(crypto) : v_null());
+
+    /* window aliases */
+    env_define(g, "self", dom_win_obj ? v_obj(dom_win_obj) : v_null());
+    env_define(g, "top", dom_win_obj ? v_obj(dom_win_obj) : v_null());
+    env_define(g, "parent", dom_win_obj ? v_obj(dom_win_obj) : v_null());
+    env_define(g, "isSecureContext", v_bool(0));
+    env_define(g, "onerror", mk_native("onerror", n_elem_noop));
+    env_define(g, "onunhandledrejection", mk_native("onunhandledrejection", n_elem_noop));
 
     /* grecaptcha emulation */
     grecaptcha_obj = mk_obj(KJ_PLAIN);
