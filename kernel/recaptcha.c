@@ -1281,6 +1281,18 @@ static void rc_copy_current_group(void)
     int n = 0;
     for (int i = 0; i < tiles; i++)
         if (rc_sel_on[i]) rc_mc_groups[g][n++] = i;
+    /* reCAPTCHA expects each round's tile indices in ascending order.
+       Sending them in click order makes the server reject the answer and
+       issue another challenge, which looks like endless rounds. */
+    for (int i = 1; i < n; i++) {
+        int v = rc_mc_groups[g][i];
+        int j = i - 1;
+        while (j >= 0 && rc_mc_groups[g][j] > v) {
+            rc_mc_groups[g][j + 1] = rc_mc_groups[g][j];
+            j--;
+        }
+        rc_mc_groups[g][j + 1] = v;
+    }
     rc_mc_group_n[g] = n;
     if (g + 1 > rc_mc_groups_n) rc_mc_groups_n = g + 1;
 }
