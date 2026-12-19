@@ -28,6 +28,10 @@ const Img *res_view_image(const u8 *data, int len);
 
 /* Decoded image index for a URL, or -1. */
 int  res_image_index(const char *url);
+
+/* Fetch and decode an image on demand if it is not already in the pool.
+   Returns its image index, or -1 on failure. */
+int  res_ensure_image(const char *url);
 const Img *res_image_get(int index);
 const char *res_image_url(int index);
 int  res_image_count(void);

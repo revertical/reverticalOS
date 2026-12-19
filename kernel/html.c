@@ -6040,7 +6040,7 @@ static void lay_box_style(int idx, const Style *st, int border_x, int border_y,
             if (!(dec[0] == 'd' && dec[1] == 'a' && dec[2] == 't' &&
                   dec[3] == 'a' && dec[4] == ':')) {
                 res_join(g_base, dec, full, sizeof(full));
-                ix = res_image_index(full);
+                ix = res_ensure_image(full);
                 im = res_image_get(ix);
             }
         }

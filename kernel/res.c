@@ -790,6 +790,52 @@ int res_image_index(const char *url)
     return -1;
 }
 
+int res_ensure_image(const char *url)
+{
+    if (!url || !url[0])
+        return -1;
+    for (int i = 0; i < image_count; i++) {
+        if (strcmp(images[i].url, url) != 0)
+            continue;
+        if (images[i].img.px)
+            return i;
+        if (pool_used >= RES_POOL_PX)
+            return -1;
+        int n = fetch(url);
+        if (n <= 0)
+            return -1;
+        Img img;
+        if (!img_decode(res_buf, n, pool + pool_used,
+                        RES_POOL_PX - pool_used, &img))
+            return -1;
+        if (img.w <= 0 || img.h <= 0)
+            return -1;
+        images[i].img = img;
+        pool_used += img.w * img.h;
+        return i;
+    }
+    if (image_count >= RES_MAX_IMAGES)
+        return -1;
+    add_image(url);
+    int i = image_count - 1;
+    if (i < 0)
+        return -1;
+    if (pool_used >= RES_POOL_PX)
+        return -1;
+    int n = fetch(url);
+    if (n <= 0)
+        return -1;
+    Img img;
+    if (!img_decode(res_buf, n, pool + pool_used,
+                    RES_POOL_PX - pool_used, &img))
+        return -1;
+    if (img.w <= 0 || img.h <= 0)
+        return -1;
+    images[i].img = img;
+    pool_used += img.w * img.h;
+    return i;
+}
+
 const Img *res_image_get(int index)
 {
     if (index < 0 || index >= image_count || !images[index].img.px)
