@@ -2713,7 +2713,8 @@ static void prop_apply(Style *st, const char *p, int pn,
     } else if (ci_eqn(p, pn, "outline") ||
                ci_eqn(p, pn, "transition") || ci_eqn(p, pn, "animation") ||
                ci_eqn(p, pn, "cursor") ||
-               ci_eqn(p, pn, "pointer-events")) {
+               ci_eqn(p, pn, "pointer-events") ||
+               ci_eqn(p, pn, "text-shadow")) {
         /* ignored */
     }
 }
