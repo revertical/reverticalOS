@@ -9651,6 +9651,21 @@ void js_load(const char *src, int len, const char *url)
         eval_stmt(st, e);
     js_drain_microtasks();
     if (!js_failed && !js_exc) {
+        /* invoke connectedCallback on upgraded custom elements */
+        for (int r = 0; r < ce_count; r++) {
+            for (int i = 1; i < html_dom_count(); i++) {
+                const char *tag = html_dom_tag(i);
+                if (!tag || strcmp(tag, ce_name[r]) != 0) continue;
+                JsVal o = dom_mk_node(i);
+                if (o.t != JV_OBJ || !o.u.o) continue;
+                JsVal cb = get_prop(o, "connectedCallback");
+                if (is_callable(cb)) {
+                    JsVal rv = call_value(cb, o, 0, 0);
+                    if (js_exc) { js_exc = 0; }
+                    (void)rv;
+                }
+            }
+        }
         dispatch_event(0, "DOMContentLoaded", 1);
         if (!js_exc) dispatch_event(-1, "load", 0);
     }
