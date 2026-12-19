@@ -9437,6 +9437,7 @@ static void install_globals(JsEnv *g)
 
     /* misc globals Nysara may touch early */
     env_define(g, "requestAnimationFrame", mk_native("requestAnimationFrame", n_raf));
+    env_define(g, "requestIdleCallback", mk_native("requestIdleCallback", n_raf));
     env_define(g, "cancelAnimationFrame", mk_native("cancelAnimationFrame", n_clear_timer));
     env_define(g, "performance", v_obj(make_static_ns("performance", (const char *const[]){ "now", 0 })));
 }
