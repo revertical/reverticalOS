@@ -660,6 +660,18 @@ void res_scan(const char *html, int len, const char *base_url)
                         add_image(full);
                 }
             }
+        } else if (!close && nl == 5 && ci_eq(html + ns, "video", 5)) {
+            char poster[RES_URL_MAX];
+            if (attr_get(html + j, gt - j, "poster", poster, sizeof(poster)) && poster[0]) {
+                char dec[RES_URL_MAX];
+                decode_entities(poster, dec, sizeof(dec));
+                if (!starts_ci(dec, "data:")) {
+                    char full[RES_URL_MAX];
+                    url_join(base_url, dec, full, sizeof(full));
+                    if (url_is_absolute(full))
+                        add_image(full);
+                }
+            }
         } else if (!close && nl == 4 && ci_eq(html + ns, "link", 4)) {
             char rel[32], href[RES_URL_MAX];
             rel[0] = href[0] = 0;
