@@ -8611,6 +8611,9 @@ static JsVal n_grecaptcha_reset(JsVal t, JsVal *a, int c)
 
 static JsVal n_url_tostring(JsVal thisv, JsVal *a, int c);
 static JsVal n_sp_get(JsVal thisv, JsVal *a, int c);
+static JsVal n_sp_set(JsVal thisv, JsVal *a, int c);
+static JsVal n_sp_has(JsVal thisv, JsVal *a, int c);
+static JsVal n_sp_delete(JsVal thisv, JsVal *a, int c);
 static JsVal n_sp_tostring(JsVal thisv, JsVal *a, int c);
 static JsVal n_searchparams_ctor(JsVal t, JsVal *a, int c);
 static JsVal n_encoder_encode(JsVal t, JsVal *a, int c);
@@ -8915,6 +8918,10 @@ static JsVal n_searchparams_ctor(JsVal t, JsVal *a, int c)
         }
     }
     raw_set(o, "get", mk_native("get", n_sp_get));
+    raw_set(o, "set", mk_native("set", n_sp_set));
+    raw_set(o, "append", mk_native("append", n_sp_set));
+    raw_set(o, "has", mk_native("has", n_sp_has));
+    raw_set(o, "delete", mk_native("delete", n_sp_delete));
     raw_set(o, "toString", mk_native("toString", n_sp_tostring));
     return v_obj(o);
 }
@@ -8927,6 +8934,34 @@ static JsVal n_sp_get(JsVal thisv, JsVal *a, int c)
     JsVal v = raw_get(thisv.u.o, k.u.s->s);
     if (v.t == JV_UNDEF) return v_null();
     return v;
+}
+
+static JsVal n_sp_set(JsVal thisv, JsVal *a, int c)
+{
+    if (thisv.t != JV_OBJ || !thisv.u.o) return v_undef();
+    JsVal k = to_strv(arg(a, c, 0));
+    JsVal v = to_strv(arg(a, c, 1));
+    if (k.t == JV_STR && k.u.s)
+        raw_set(thisv.u.o, k.u.s->s, v);
+    return v_undef();
+}
+
+static JsVal n_sp_has(JsVal thisv, JsVal *a, int c)
+{
+    if (thisv.t != JV_OBJ || !thisv.u.o) return v_bool(0);
+    JsVal k = to_strv(arg(a, c, 0));
+    if (k.t != JV_STR || !k.u.s) return v_bool(0);
+    JsVal v = raw_get(thisv.u.o, k.u.s->s);
+    return v_bool(v.t != JV_UNDEF);
+}
+
+static JsVal n_sp_delete(JsVal thisv, JsVal *a, int c)
+{
+    if (thisv.t != JV_OBJ || !thisv.u.o) return v_undef();
+    JsVal k = to_strv(arg(a, c, 0));
+    if (k.t == JV_STR && k.u.s)
+        raw_set(thisv.u.o, k.u.s->s, v_undef());
+    return v_undef();
 }
 
 static JsVal n_sp_tostring(JsVal thisv, JsVal *a, int c)
