@@ -1927,8 +1927,8 @@ void app_browser_body(int x, int y, int w, int h)
                 ih = (int)pic->h * sc / 256;
                 if (iw < 1) iw = 1;
                 if (ih < 1) ih = 1;
-                ix = ox + im->x + ((int)im->w - iw) / 2;
-                iy2 = iy + ((int)im->h - ih) / 2;
+                ix = ox + im->x + ((int)im->w - iw) * (int)im->pos_x / 100;
+                iy2 = iy + ((int)im->h - ih) * (int)im->pos_y / 100;
             }
             int ob = -1, best = 0;
             for (int bi = 0; bi < html_page.block_count; bi++) {

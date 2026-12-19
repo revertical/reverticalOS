@@ -493,6 +493,7 @@ typedef struct {
     u8  opacity;     /* 0..255, inherited */
     u8  off_mask;    /* 1 top, 2 right, 4 bottom, 8 left */
     u8  object_fit;  /* 0 fill, 1 contain, 2 cover */
+    u8  object_pos_x, object_pos_y; /* percent */
     i16 letter_spacing;
     u8  list_none;
     u8  text_overflow; /* 0 clip, 1 ellipsis */
@@ -532,6 +533,8 @@ static void style_base(Style *s)
     s->align = HTML_ALIGN_LEFT;
     s->shrink_f = 256;
     s->opacity = 255;
+    s->object_pos_x = 50;
+    s->object_pos_y = 50;
 }
 
 /* Block boxes do not inherit their parent's block properties. */
@@ -585,6 +588,8 @@ static void block_reset(Style *s)
     s->off_bottom = 0;
     s->off_left = 0;
     s->bg_fit = 0;
+    s->object_pos_x = 50;
+    s->object_pos_y = 50;
     s->order = 0;
     s->grid_cols = 0;
     s->grid_minw = 0;
@@ -2454,6 +2459,39 @@ static void prop_apply(Style *st, const char *p, int pn,
         if (i < vn && v[i] == '-') { neg = 1; i++; }
         while (i < vn && v[i] >= '0' && v[i] <= '9') { px = px * 10 + (v[i] - '0'); i++; }
         st->z_index = (i16)(neg ? -px : px);
+    } else if (ci_eqn(p, pn, "object-position")) {
+        int xp = 50, yp = 50, xset = 0, yset = 0, ntok = 0;
+        int i = 0;
+        while (i < vn) {
+            while (i < vn && is_space(v[i])) i++;
+            if (i >= vn) break;
+            int s = i;
+            while (i < vn && !is_space(v[i])) i++;
+            int tl = i - s;
+            ntok++;
+            int pct = 50;
+            int isPct = 0;
+            for (int q = s; q < s + tl; q++) if (v[q] == '%') isPct = 1;
+            if (isPct) {
+                int n = 0;
+                for (int q = s; q < s + tl; q++) {
+                    if (v[q] >= '0' && v[q] <= '9') n = n * 10 + (v[q] - '0');
+                    else if (v[q] == '%') break;
+                }
+                pct = n;
+            } else if (ci_eqn(v + s, tl, "center")) pct = 50;
+            else if (ci_eqn(v + s, tl, "right") ||
+                     ci_eqn(v + s, tl, "bottom")) pct = 100;
+            else if (ci_eqn(v + s, tl, "left") ||
+                     ci_eqn(v + s, tl, "top")) pct = 0;
+            if (!xset) { xp = pct; xset = 1; }
+            else if (!yset) { yp = pct; yset = 1; }
+        }
+        if (ntok == 1 && !yset) yp = 50;
+        if (xp < 0) xp = 0; if (xp > 100) xp = 100;
+        if (yp < 0) yp = 0; if (yp > 100) yp = 100;
+        st->object_pos_x = (u8)xp;
+        st->object_pos_y = (u8)yp;
     } else if (ci_eqn(p, pn, "visibility")) {
         if (ci_has(v, vn, "hidden"))
             st->hide_text = 1;
@@ -4697,6 +4735,8 @@ static void handle_open(const char *name, const char *at, int an)
     st.off_bottom = 0;
     st.off_left = 0;
     st.bg_fit = 0;
+    st.object_pos_x = 50;
+    st.object_pos_y = 50;
     st.margin_l = 0;
     st.margin_r = 0;
     st.pad_l = 0;
@@ -4849,6 +4889,8 @@ static void handle_open(const char *name, const char *at, int an)
                 hi->h = (u16)h;
                 hi->img = (u16)idx;
                 hi->fit = st.object_fit;
+                hi->pos_x = st.object_pos_x;
+                hi->pos_y = st.object_pos_y;
             }
             cur_y += h + 4;
             pending_gap = 0;

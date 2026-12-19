@@ -107,6 +107,7 @@ typedef struct {
     u16 w, h;
     u16 img;       /* index into the resource image table */
     u8  fit;       /* 0 fill, 1 contain, 2 cover */
+    u8  pos_x, pos_y; /* object position in percent */
 } HtmlImage;
 
 /* An embedded frame: a sub-document rendered into a box on the page.  The
