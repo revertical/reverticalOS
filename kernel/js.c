@@ -8812,6 +8812,41 @@ static JsVal n_raf(JsVal t, JsVal *a, int c)
     return v_num(1);
 }
 
+static JsVal n_noop(JsVal t, JsVal *a, int c) { (void)t;(void)a;(void)c; return v_undef(); }
+static JsVal n_observer_ctor(JsVal t, JsVal *a, int c)
+{
+    (void)t;(void)a;(void)c;
+    JsObj *o = mk_obj(KJ_PLAIN);
+    if (!o) return v_null();
+    raw_set(o, "observe", mk_native("observe", n_noop));
+    raw_set(o, "disconnect", mk_native("disconnect", n_noop));
+    raw_set(o, "unobserve", mk_native("unobserve", n_noop));
+    raw_set(o, "takeRecords", mk_native("takeRecords", n_noop));
+    return v_obj(o);
+}
+static JsVal n_html_element_ctor(JsVal t, JsVal *a, int c)
+{
+    (void)t;(void)a;(void)c;
+    return v_null();
+}
+static JsVal n_custom_elements_define(JsVal t, JsVal *a, int c)
+{
+    (void)t;(void)a;(void)c;
+    return v_undef();
+}
+static JsVal n_custom_elements_get(JsVal t, JsVal *a, int c)
+{
+    (void)t;(void)a;(void)c;
+    return v_undef();
+}
+static JsVal n_custom_elements_whenDefined(JsVal t, JsVal *a, int c)
+{
+    (void)t;(void)a;(void)c;
+    JsObj *p = mk_obj(KJ_PLAIN);
+    if (p) raw_set(p, "then", mk_native("then", n_noop));
+    return p ? v_obj(p) : v_undef();
+}
+
 static void install_globals(JsEnv *g)
 {
     /* prototypes */
@@ -9054,6 +9089,22 @@ static void install_globals(JsEnv *g)
     env_define(g, "addEventListener", mk_native("addEventListener", n_elem_add_event));
     env_define(g, "removeEventListener", mk_native("removeEventListener", n_elem_remove_event));
     env_define(g, "dispatchEvent", mk_native("dispatchEvent", n_elem_dispatch_event));
+
+    /* custom elements + observers (minimal) */
+    JsObj *ce = mk_obj(KJ_PLAIN);
+    if (ce) {
+        raw_set(ce, "define", mk_native("define", n_custom_elements_define));
+        raw_set(ce, "get", mk_native("get", n_custom_elements_get));
+        raw_set(ce, "whenDefined", mk_native("whenDefined", n_custom_elements_whenDefined));
+        raw_set(ce, "upgrade", mk_native("upgrade", n_noop));
+    }
+    env_define(g, "customElements", ce ? v_obj(ce) : v_null());
+    env_define(g, "HTMLElement", mk_native("HTMLElement", n_html_element_ctor));
+    env_define(g, "Element", mk_native("Element", n_html_element_ctor));
+    env_define(g, "IntersectionObserver", mk_native("IntersectionObserver", n_observer_ctor));
+    env_define(g, "MutationObserver", mk_native("MutationObserver", n_observer_ctor));
+    env_define(g, "ResizeObserver", mk_native("ResizeObserver", n_observer_ctor));
+    env_define(g, "PerformanceObserver", mk_native("PerformanceObserver", n_observer_ctor));
 
     /* grecaptcha emulation */
     grecaptcha_obj = mk_obj(KJ_PLAIN);
