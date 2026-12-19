@@ -9111,6 +9111,9 @@ static void install_globals(JsEnv *g)
     raw_set(env_get(g, "navigator").u.o, "userAgent", v_str("ReverticalOS Browser"));
     raw_set(env_get(g, "navigator").u.o, "language", v_str("en-US"));
     raw_set(env_get(g, "navigator").u.o, "onLine", v_bool(1));
+    JsObj *uaData = mk_obj(KJ_PLAIN);
+    if (uaData) raw_set(uaData, "brands", make_array());
+    raw_set(env_get(g, "navigator").u.o, "userAgentData", uaData ? v_obj(uaData) : v_null());
 
     env_define(g, "NaN", v_num(0));
     env_define(g, "Infinity", v_num(0));
@@ -9145,6 +9148,8 @@ static void install_globals(JsEnv *g)
         raw_set(ytcsi, "setStart", mk_native("setStart", n_noop));
     }
     env_define(g, "ytcsi", ytcsi ? v_obj(ytcsi) : v_null());
+    env_define(g, "unhandledErrorCount", v_num(0));
+    env_define(g, "unhandledErrorMessages", make_array());
     if (dom_win_obj) raw_set(dom_win_obj, "ytcsi", ytcsi ? v_obj(ytcsi) : v_null());
 
     JsObj *ytcfg = mk_obj(KJ_PLAIN);
