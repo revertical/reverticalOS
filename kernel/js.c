@@ -2400,6 +2400,9 @@ static JsVal n_elem_blur(JsVal, JsVal *, int);
 static JsVal n_elem_noop(JsVal, JsVal *, int);
 static JsVal n_crypto_randomuuid(JsVal, JsVal *, int);
 static JsVal n_crypto_getrandomvalues(JsVal, JsVal *, int);
+static JsVal n_blob_ctor(JsVal, JsVal *, int);
+static JsVal n_formdata_ctor(JsVal, JsVal *, int);
+static JsVal n_url_createobjecturl(JsVal, JsVal *, int);
 static JsVal n_window_matchmedia(JsVal, JsVal *, int);
 static JsVal n_elem_attach_shadow(JsVal, JsVal *, int);
 static JsVal n_elem_submit(JsVal, JsVal *, int);
@@ -3784,6 +3787,35 @@ static JsVal n_crypto_getrandomvalues(JsVal t, JsVal *a, int c)
 {
     (void)t; (void)a; (void)c;
     return (c > 0) ? a[0] : v_undef();
+}
+
+static JsVal n_blob_ctor(JsVal t, JsVal *a, int c)
+{
+    (void)t; (void)a; (void)c;
+    JsObj *o = mk_obj(KJ_PLAIN);
+    if (!o) return v_null();
+    raw_set(o, "size", v_num(0));
+    raw_set(o, "type", v_str(""));
+    return v_obj(o);
+}
+
+static JsVal n_formdata_ctor(JsVal t, JsVal *a, int c)
+{
+    (void)t; (void)a; (void)c;
+    JsObj *o = mk_obj(KJ_PLAIN);
+    if (!o) return v_null();
+    raw_set(o, "append", mk_native("append", n_elem_noop));
+    raw_set(o, "get", mk_native("get", n_elem_null_method));
+    raw_set(o, "getAll", mk_native("getAll", n_elem_noop));
+    raw_set(o, "has", mk_native("has", n_false_method));
+    raw_set(o, "delete", mk_native("delete", n_elem_noop));
+    return v_obj(o);
+}
+
+static JsVal n_url_createobjecturl(JsVal t, JsVal *a, int c)
+{
+    (void)t; (void)a; (void)c;
+    return v_str("blob:revertical");
 }
 
 static JsVal n_window_matchmedia(JsVal t, JsVal *a, int c)
@@ -9194,7 +9226,13 @@ static void install_globals(JsEnv *g)
     env_define(g, "atob", mk_native("atob", n_atob));
     env_define(g, "btoa", mk_native("btoa", n_btoa));
     env_define(g, "btoa", mk_native("btoa", n_btoa));
-    env_define(g, "URL", mk_native("URL", n_url_ctor));
+    JsVal urlCtorV = mk_native("URL", n_url_ctor);
+    if (urlCtorV.t == JV_OBJ && urlCtorV.u.o)
+        raw_set(urlCtorV.u.o, "createObjectURL", mk_native("createObjectURL", n_url_createobjecturl));
+    env_define(g, "URL", urlCtorV);
+    env_define(g, "Blob", mk_native("Blob", n_blob_ctor));
+    env_define(g, "File", mk_native("Blob", n_blob_ctor));
+    env_define(g, "FormData", mk_native("FormData", n_formdata_ctor));
     env_define(g, "URLSearchParams", mk_native("URLSearchParams", n_searchparams_ctor));
     env_define(g, "TextEncoder", mk_native("TextEncoder", n_encoder_ctor));
     env_define(g, "TextDecoder", mk_native("TextDecoder", n_encoder_ctor));
