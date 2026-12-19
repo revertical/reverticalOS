@@ -1879,7 +1879,20 @@ void app_browser_body(int x, int y, int w, int h)
             rv.width = (u32)pic->w;
             rv.height = (u32)pic->h;
             rv.pixels = (u32 *)pic->px;
-            gfx_blit_scaled(&rv, ox + im->x, iy, (int)im->w, (int)im->h);
+            int ix = ox + im->x, iy2 = iy, iw = (int)im->w, ih = (int)im->h;
+            if (im->fit == 1 || im->fit == 2) {
+                int sx = (int)im->w * 256 / (int)pic->w;
+                int sy = (int)im->h * 256 / (int)pic->h;
+                int sc = (im->fit == 1) ? (sx < sy ? sx : sy) : (sx > sy ? sx : sy);
+                if (sc < 1) sc = 1;
+                iw = (int)pic->w * sc / 256;
+                ih = (int)pic->h * sc / 256;
+                if (iw < 1) iw = 1;
+                if (ih < 1) ih = 1;
+                ix = ox + im->x + ((int)im->w - iw) / 2;
+                iy2 = iy + ((int)im->h - ih) / 2;
+            }
+            gfx_blit_scaled(&rv, ix, iy2, iw, ih);
         }
 
         for (int i = 0; i < html_page.line_count; i++) {

@@ -23,6 +23,7 @@
 #include "font.h"
 #include "res.h"
 #include "string.h"
+static int g_letter_spacing = 0;
 
 HtmlPage html_page;
 
@@ -165,7 +166,14 @@ static int find_ci(const char *s, int from, int len, const char *needle)
 /* ------------------------------------------------------------------------- */
 static int text_w(int font, const char *s)
 {
-    return gfx_text_width(font_tab[font], s, 0);
+    int w = gfx_text_width(font_tab[font], s, 0);
+    if (g_letter_spacing && s && s[0]) {
+        int n = 0;
+        while (s[n]) n++;
+        if (n > 1)
+            w += (n - 1) * g_letter_spacing;
+    }
+    return w;
 }
 
 static int measure_n(int font, const char *s, int n)
@@ -484,6 +492,8 @@ typedef struct {
     u8  align_self;  /* 0 auto, 1 start, 2 center, 3 end, 4 stretch */
     u8  opacity;     /* 0..255, inherited */
     u8  off_mask;    /* 1 top, 2 right, 4 bottom, 8 left */
+    u8  object_fit;  /* 0 fill, 1 contain, 2 cover */
+    i16 letter_spacing;
     i16 off_top, off_right, off_bottom, off_left;
     u8  bg_fit;      /* 0 stretch, 1 contain, 2 cover, 3 full width, 1 px high */
     i16 order;
@@ -1732,6 +1742,20 @@ static void prop_apply(Style *st, const char *p, int pn,
     if (pn <= 0 || vn <= 0)
         return;
 
+    /* Strip a leading vendor prefix (-webkit-, -moz-, -o-, -ms-). */
+    while (pn > 0 && p[0] == '-') {
+        int q = 1;
+        while (q < pn && p[q] != '-') q++;
+        if (q >= pn || q <= 1)
+            break;
+        p += q + 1;
+        pn -= q + 1;
+    }
+    while (pn > 0 && is_space(p[0])) { p++; pn--; }
+    while (pn > 0 && is_space(p[pn - 1])) pn--;
+    if (pn <= 0 || vn <= 0)
+        return;
+
     /* Strip a trailing !important token from the value. */
     for (int k = 0; k < vn; k++) {
         if (v[k] == '!' && k + 1 < vn) {
@@ -2299,6 +2323,40 @@ static void prop_apply(Style *st, const char *p, int pn,
         else if (ci_has(v, vn, "contain")) st->bg_fit = 1;
         else if (ci_has(v, vn, "1px")) st->bg_fit = 3;
         else st->bg_fit = 0;
+    } else if (ci_eqn(p, pn, "border-top-color") ||
+               ci_eqn(p, pn, "border-right-color") ||
+               ci_eqn(p, pn, "border-bottom-color") ||
+               ci_eqn(p, pn, "border-left-color")) {
+        u32 c;
+        if (color_parse(v, vn, &c))
+            st->border = c;
+    } else if (ci_eqn(p, pn, "border-top-width") ||
+               ci_eqn(p, pn, "border-right-width") ||
+               ci_eqn(p, pn, "border-bottom-width") ||
+               ci_eqn(p, pn, "border-left-width")) {
+        int side = 0;
+        if (ci_eqn(p, pn, "border-top-width")) side = 1;
+        else if (ci_eqn(p, pn, "border-bottom-width")) side = 2;
+        else if (ci_eqn(p, pn, "border-left-width")) side = 4;
+        else if (ci_eqn(p, pn, "border-right-width")) side = 8;
+        int px = 0;
+        if (parse_len_ctx(v, vn, fpx, W_REF, &px) && px > 0)
+            st->bsides |= (u8)side;
+        else
+            st->bsides &= (u8)~side;
+        st->has_border = st->bsides != 0;
+    } else if (ci_eqn(p, pn, "letter-spacing")) {
+        if (ci_has(v, vn, "normal"))
+            st->letter_spacing = 0;
+        else {
+            int px;
+            if (parse_len_ctx(v, vn, fpx, fpx, &px))
+                st->letter_spacing = (i16)px;
+        }
+    } else if (ci_eqn(p, pn, "object-fit")) {
+        if (ci_has(v, vn, "contain")) st->object_fit = 1;
+        else if (ci_has(v, vn, "cover")) st->object_fit = 2;
+        else st->object_fit = 0;
     } else if (ci_eqn(p, pn, "visibility")) {
         if (ci_has(v, vn, "hidden"))
             st->hide_text = 1;
@@ -3558,6 +3616,7 @@ static void place_text(const Style *st, const char *s, int n)
 {
     if (st->hide_text)
         return;
+    g_letter_spacing = st->letter_spacing;
     int font = eff_font(st);
     int guard = 0;
     int pos = 0;
@@ -4670,6 +4729,7 @@ static void handle_open(const char *name, const char *at, int an)
                 hi->w = (u16)w;
                 hi->h = (u16)h;
                 hi->img = (u16)idx;
+                hi->fit = st.object_fit;
             }
             cur_y += h + 4;
             pending_gap = 0;
