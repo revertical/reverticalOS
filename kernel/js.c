@@ -9373,6 +9373,23 @@ static void install_globals(JsEnv *g)
     env_define(g, "Polymer", polymer ? v_obj(polymer) : v_null());
     if (dom_win_obj) raw_set(dom_win_obj, "Polymer", polymer ? v_obj(polymer) : v_null());
 
+    /* storage */
+    JsObj *storage = mk_obj(KJ_PLAIN);
+    if (storage) {
+        raw_set(storage, "getItem", mk_native("getItem", n_elem_null_method));
+        raw_set(storage, "setItem", mk_native("setItem", n_elem_noop));
+        raw_set(storage, "removeItem", mk_native("removeItem", n_elem_noop));
+        raw_set(storage, "clear", mk_native("clear", n_elem_noop));
+        raw_set(storage, "key", mk_native("key", n_elem_null_method));
+        raw_set(storage, "length", v_num(0));
+    }
+    env_define(g, "localStorage", storage ? v_obj(storage) : v_null());
+    env_define(g, "sessionStorage", storage ? v_obj(storage) : v_null());
+    if (dom_win_obj) {
+        raw_set(dom_win_obj, "localStorage", storage ? v_obj(storage) : v_null());
+        raw_set(dom_win_obj, "sessionStorage", storage ? v_obj(storage) : v_null());
+    }
+
     /* crypto */
     JsObj *crypto = mk_obj(KJ_PLAIN);
     if (crypto) {
