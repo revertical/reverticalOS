@@ -2329,6 +2329,92 @@ static void prop_apply(Style *st, const char *p, int pn,
             st->off_top = st->off_right = st->off_bottom = st->off_left = (i16)px;
             st->off_mask |= 15;
         }
+    } else if (ci_eqn(p, pn, "transform")) {
+        /* Only translation is applied; rotation and scaling are visual only
+           and would need a transform matrix in the renderer. */
+        int i = 0;
+        while (i < vn) {
+            /* translateX(...) */
+            if (i + 11 <= vn && lower_c(v[i]) == 't' &&
+                lower_c(v[i + 1]) == 'r' && lower_c(v[i + 2]) == 'a' &&
+                lower_c(v[i + 3]) == 'n' && lower_c(v[i + 4]) == 's' &&
+                lower_c(v[i + 5]) == 'l' && lower_c(v[i + 6]) == 'a' &&
+                lower_c(v[i + 7]) == 't' && lower_c(v[i + 8]) == 'e' &&
+                lower_c(v[i + 9]) == 'x' && v[i + 10] == '(') {
+                int j = i + 11, depth = 1, s0 = j;
+                while (j < vn && depth > 0) {
+                    if (v[j] == '(') depth++;
+                    else if (v[j] == ')') depth--;
+                    if (depth > 0) j++;
+                }
+                int px;
+                if (parse_len_ctx(v + s0, j - s0, fpx, W_REF, &px)) {
+                    st->off_left = (i16)px; st->off_mask |= 8;
+                }
+                i = j + 1;
+                continue;
+            }
+            /* translateY(...) */
+            if (i + 11 <= vn && lower_c(v[i]) == 't' &&
+                lower_c(v[i + 1]) == 'r' && lower_c(v[i + 2]) == 'a' &&
+                lower_c(v[i + 3]) == 'n' && lower_c(v[i + 4]) == 's' &&
+                lower_c(v[i + 5]) == 'l' && lower_c(v[i + 6]) == 'a' &&
+                lower_c(v[i + 7]) == 't' && lower_c(v[i + 8]) == 'e' &&
+                lower_c(v[i + 9]) == 'y' && v[i + 10] == '(') {
+                int j = i + 11, depth = 1, s0 = j;
+                while (j < vn && depth > 0) {
+                    if (v[j] == '(') depth++;
+                    else if (v[j] == ')') depth--;
+                    if (depth > 0) j++;
+                }
+                int px;
+                if (parse_len_ctx(v + s0, j - s0, fpx, VH_REF, &px)) {
+                    st->off_top = (i16)px; st->off_mask |= 1;
+                }
+                i = j + 1;
+                continue;
+            }
+            /* translate(...) */
+            if (i + 10 <= vn && lower_c(v[i]) == 't' &&
+                lower_c(v[i + 1]) == 'r' && lower_c(v[i + 2]) == 'a' &&
+                lower_c(v[i + 3]) == 'n' && lower_c(v[i + 4]) == 's' &&
+                lower_c(v[i + 5]) == 'l' && lower_c(v[i + 6]) == 'a' &&
+                lower_c(v[i + 7]) == 't' && lower_c(v[i + 8]) == 'e' &&
+                v[i + 9] == '(') {
+                int j = i + 10, depth = 1, s0 = j;
+                while (j < vn && depth > 0) {
+                    if (v[j] == '(') depth++;
+                    else if (v[j] == ')') depth--;
+                    if (depth > 0) j++;
+                }
+                /* split on top-level comma */
+                int k = s0, d2 = 0, comma = -1;
+                while (k < j) {
+                    if (v[k] == '(') d2++;
+                    else if (v[k] == ')') d2--;
+                    else if (v[k] == ',' && d2 == 0) { comma = k; break; }
+                    k++;
+                }
+                if (comma >= 0) {
+                    int px;
+                    if (parse_len_ctx(v + s0, comma - s0, fpx, W_REF, &px)) {
+                        st->off_left = (i16)px; st->off_mask |= 8;
+                    }
+                    if (parse_len_ctx(v + comma + 1, j - comma - 1, fpx, VH_REF, &px)) {
+                        st->off_top = (i16)px; st->off_mask |= 1;
+                    }
+                } else {
+                    int px;
+                    if (parse_len_ctx(v + s0, j - s0, fpx, W_REF, &px)) {
+                        st->off_left = (i16)px; st->off_mask |= 8;
+                        st->off_top = (i16)px; st->off_mask |= 1;
+                    }
+                }
+                i = j + 1;
+                continue;
+            }
+            i++;
+        }
     } else if (ci_eqn(p, pn, "background-size")) {
         if (ci_has(v, vn, "cover")) st->bg_fit = 2;
         else if (ci_has(v, vn, "contain")) st->bg_fit = 1;
@@ -2499,7 +2585,7 @@ static void prop_apply(Style *st, const char *p, int pn,
         /* generated content is not rendered */
     } else if (ci_eqn(p, pn, "outline") || ci_eqn(p, pn, "box-shadow") ||
                ci_eqn(p, pn, "transition") || ci_eqn(p, pn, "animation") ||
-               ci_eqn(p, pn, "transform") || ci_eqn(p, pn, "cursor") ||
+               ci_eqn(p, pn, "cursor") ||
                ci_eqn(p, pn, "pointer-events")) {
         /* ignored */
     }
@@ -6354,7 +6440,12 @@ static void lay_box_style(int idx, const Style *st, int border_x, int border_y,
             h = iw > 0 ? ih * w / iw : ih;
             if (h < 1) h = 1;
         }
-        int x = border_x;
+        int dx = 0, dy = 0;
+        if (st->off_mask & 8) dx += st->off_left;
+        else if (st->off_mask & 2) dx -= st->off_right;
+        if (st->off_mask & 1) dy += st->off_top;
+        else if (st->off_mask & 4) dy -= st->off_bottom;
+        int x = border_x + dx;
         if (!forced_w && st->align == HTML_ALIGN_CENTER)
             x += (avail_w - w) / 2;
         const char *at = dom_attr + n->attr_off;
@@ -6378,10 +6469,13 @@ static void lay_box_style(int idx, const Style *st, int border_x, int border_y,
             if (!lay_dry && html_page.image_count < HTML_IMAGES_MAX) {
                 HtmlImage *hi = &html_page.images[html_page.image_count++];
                 hi->x = x;
-                hi->y = border_y;
+                hi->y = border_y + dy;
                 hi->w = (u16)(w > 65535 ? 65535 : w);
                 hi->h = (u16)(h > 65535 ? 65535 : h);
                 hi->img = (u16)ix;
+                hi->fit = st->object_fit;
+                hi->pos_x = st->object_pos_x;
+                hi->pos_y = st->object_pos_y;
             }
         } else if (alt[0] && !lay_dry) {
             Style ts = *st;
@@ -6391,7 +6485,7 @@ static void lay_box_style(int idx, const Style *st, int border_x, int border_y,
             flow_x0 = x;
             flow_w = w;
             flow_block = 0;
-            cur_y = border_y;
+            cur_y = border_y + dy;
             pending_gap = 0;
             pending_space = 0;
             line_runs = 0;
@@ -6726,17 +6820,28 @@ static void lay_flow_children(int idx, const Style *st, FlowCtx *ctx)
 
         /* Block, flex or grid container. */
         lay_flow_flush(ctx, ctx->content_x, ctx->content_w, ctx->block_id);
-        int y = ctx->cursor_y + (int)cst.margin_top;
+        int dx = 0, dy = 0;
+        if (cst.off_mask & 8) dx += cst.off_left;
+        else if (cst.off_mask & 2) dx -= cst.off_right;
+        if (cst.off_mask & 1) dy += cst.off_top;
+        else if (cst.off_mask & 4) dy -= cst.off_bottom;
+        int saved_cursor = ctx->cursor_y;
+        int y = ctx->cursor_y + (int)cst.margin_top + dy;
         int off = 0, bw = 1;
         dom_block_metrics(&cst, ctx->content_w, &off, &bw);
-        int x = ctx->content_x + off;
+        int x = ctx->content_x + off + dx;
         dom_push_ctx(c, &cst);
         LayoutRes lr;
         lay_box_style(c, &cst, x, y, ctx->content_w, bw, 0, F_BLOCK_FILL, &lr);
         dom_pop_ctx();
         css_var_count = vm;
-        ctx->cursor_y = y + lr.h + (int)cst.margin_bottom;
-        cur_y = ctx->cursor_y;
+        if (cst.abs) {
+            ctx->cursor_y = saved_cursor;
+            cur_y = saved_cursor;
+        } else {
+            ctx->cursor_y = y + lr.h + (int)cst.margin_bottom;
+            cur_y = ctx->cursor_y;
+        }
         pending_gap = 0;
         pending_space = 0;
         line_open = 0;
