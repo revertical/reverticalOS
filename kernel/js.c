@@ -9398,6 +9398,7 @@ static void install_globals(JsEnv *g)
         raw_set(ytcsi, "gt", mk_native("gt", n_noop));
         raw_set(ytcsi, "now", mk_native("now", n_perf_now));
         raw_set(ytcsi, "setStart", mk_native("setStart", n_noop));
+        raw_set(ytcsi, "infoGel", mk_native("infoGel", n_noop));
     }
     env_define(g, "ytcsi", ytcsi ? v_obj(ytcsi) : v_null());
     env_define(g, "unhandledErrorCount", v_num(0));
