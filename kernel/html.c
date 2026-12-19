@@ -494,6 +494,10 @@ typedef struct {
     u8  off_mask;    /* 1 top, 2 right, 4 bottom, 8 left */
     u8  object_fit;  /* 0 fill, 1 contain, 2 cover */
     u8  object_pos_x, object_pos_y; /* percent */
+    u8  has_shadow;
+    i16 shadow_x, shadow_y;
+    u8  shadow_blur, shadow_spread;
+    u32 shadow_color;
     i16 letter_spacing;
     u8  list_none;
     u8  text_overflow; /* 0 clip, 1 ellipsis */
@@ -588,6 +592,12 @@ static void block_reset(Style *s)
     s->off_bottom = 0;
     s->off_left = 0;
     s->bg_fit = 0;
+    s->has_shadow = 0;
+    s->shadow_x = 0;
+    s->shadow_y = 0;
+    s->shadow_blur = 0;
+    s->shadow_spread = 0;
+    s->shadow_color = 0;
     s->object_pos_x = 50;
     s->object_pos_y = 50;
     s->order = 0;
@@ -2330,6 +2340,69 @@ static void prop_apply(Style *st, const char *p, int pn,
             st->off_top = st->off_right = st->off_bottom = st->off_left = (i16)px;
             st->off_mask |= 15;
         }
+    } else if (ci_eqn(p, pn, "box-shadow")) {
+        if (ci_has(v, vn, "none")) {
+            st->has_shadow = 0;
+        } else if (!ci_has(v, vn, "inset")) {
+            /* Only the first shadow of a comma-separated list is used. */
+            int segEnd = vn;
+            int depth = 0;
+            for (int q = 0; q < vn; q++) {
+                if (v[q] == '(') depth++;
+                else if (v[q] == ')' && depth > 0) depth--;
+                else if (v[q] == ',' && depth == 0) { segEnd = q; break; }
+            }
+            /* Find the colour, if any, at the tail of the shadow. */
+            int colorStart = -1;
+            for (int q = 0; q < segEnd; q++) {
+                if (v[q] == '#') { colorStart = q; break; }
+                if (q + 3 < segEnd && lower_c(v[q]) == 'r' &&
+                    lower_c(v[q + 1]) == 'g' && lower_c(v[q + 2]) == 'b') {
+                    colorStart = q; break;
+                }
+                if (q + 3 < segEnd && lower_c(v[q]) == 'h' &&
+                    lower_c(v[q + 1]) == 's' && lower_c(v[q + 2]) == 'l') {
+                    colorStart = q; break;
+                }
+            }
+            u32 shcolor = 0x80000000u;
+            int hasColor = 0;
+            int lenEnd = segEnd;
+            if (colorStart >= 0) {
+                char tmp[CSS_VAR_VAL];
+                int tl = segEnd - colorStart;
+                if (tl > CSS_VAR_VAL - 1) tl = CSS_VAR_VAL - 1;
+                for (int q = 0; q < tl; q++) tmp[q] = v[colorStart + q];
+                tmp[tl] = 0;
+                u32 c;
+                if (color_parse(tmp, tl, &c)) { shcolor = c; hasColor = 1; }
+                lenEnd = colorStart;
+                while (lenEnd > 0 && is_space(v[lenEnd - 1])) lenEnd--;
+            }
+            /* Parse the leading length tokens. */
+            int lens[4];
+            int nlen = 0;
+            int i = 0;
+            while (i < lenEnd && nlen < 4) {
+                while (i < lenEnd && is_space(v[i])) i++;
+                if (i >= lenEnd) break;
+                int s0 = i;
+                while (i < lenEnd && !is_space(v[i])) i++;
+                int px;
+                if (parse_len_ctx(v + s0, i - s0, fpx, W_REF, &px))
+                    lens[nlen++] = px;
+            }
+            if (nlen >= 2) {
+                st->has_shadow = 1;
+                st->shadow_x = (i16)lens[0];
+                st->shadow_y = (i16)lens[1];
+                st->shadow_blur = (u8)(nlen >= 3 ? (lens[2] > 255 ? 255 : lens[2]) : 0);
+                st->shadow_spread = (u8)(nlen >= 4 ? (lens[3] > 255 ? 255 : lens[3]) : 0);
+                st->shadow_color = shcolor;
+            } else {
+                st->has_shadow = 0;
+            }
+        }
     } else if (ci_eqn(p, pn, "transform")) {
         /* Only translation is applied; rotation and scaling are visual only
            and would need a transform matrix in the renderer. */
@@ -2584,7 +2657,7 @@ static void prop_apply(Style *st, const char *p, int pn,
             st->hide_text = 1;
     } else if (ci_eqn(p, pn, "content")) {
         /* generated content is not rendered */
-    } else if (ci_eqn(p, pn, "outline") || ci_eqn(p, pn, "box-shadow") ||
+    } else if (ci_eqn(p, pn, "outline") ||
                ci_eqn(p, pn, "transition") || ci_eqn(p, pn, "animation") ||
                ci_eqn(p, pn, "cursor") ||
                ci_eqn(p, pn, "pointer-events")) {
@@ -4020,6 +4093,12 @@ static int block_new(const Style *st, int off, int w)
     b->bg_pos_x = st->bg_pos_x;
     b->bg_pos_y = st->bg_pos_y;
     b->overflow = st->overflow;
+    b->has_shadow = st->has_shadow;
+    b->shadow_x = st->shadow_x;
+    b->shadow_y = st->shadow_y;
+    b->shadow_blur = st->shadow_blur;
+    b->shadow_spread = st->shadow_spread;
+    b->shadow_color = st->shadow_color;
     b->z_index = st->z_index;
     b->grad_n = st->grad_n;
     for (int gi = 0; gi < st->grad_n && gi < HTML_GRAD_LAYERS; gi++)

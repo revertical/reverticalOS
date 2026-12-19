@@ -1782,6 +1782,15 @@ void app_browser_body(int x, int y, int w, int h)
                 brad = (b->w < b->h ? (int)b->w : (int)b->h) / 2;
             if (brad > (int)b->w / 2) brad = (int)b->w / 2;
             if (brad > (int)b->h / 2) brad = (int)b->h / 2;
+            if (b->has_shadow) {
+                int sx = bx + (int)b->shadow_x;
+                int sy = by + (int)b->shadow_y;
+                u8 sa = (u8)(b->shadow_color >> 24);
+                if (!sa) sa = 96;
+                int spr = b->shadow_blur > b->shadow_spread ? b->shadow_blur : b->shadow_spread;
+                gfx_shadow_round(sx, sy, b->w, b->h, brad, spr,
+                                 b->shadow_color & 0xFFFFFFu, sa);
+            }
             if (brad > 0) {
                 if (b->has_bg)
                     gfx_fill_round(bx, by, b->w, b->h, brad, bg_rgb, bg_a);
