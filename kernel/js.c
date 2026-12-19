@@ -3660,6 +3660,16 @@ static JsVal dom_doc_get(const char *name, int *handled)
         return dom_mk_node(html_dom_query(0, "body"));
     if (strcmp(name, "head") == 0)
         return dom_mk_node(html_dom_query(0, "head"));
+    if (strcmp(name, "fonts") == 0) {
+        JsObj *f = mk_obj(KJ_PLAIN);
+        if (f) {
+            raw_set(f, "ready", v_obj(mk_obj(KJ_PLAIN)));
+            raw_set(f, "add", mk_native("add", n_elem_noop));
+            raw_set(f, "load", mk_native("load", n_elem_noop));
+            raw_set(f, "check", mk_native("check", n_true_method));
+        }
+        return f ? v_obj(f) : v_null();
+    }
     if (strcmp(name, "title") == 0)
         return dom_doc_title_get();
     if (strcmp(name, "readyState") == 0)
@@ -9125,6 +9135,34 @@ static void install_globals(JsEnv *g)
     env_define(g, "MutationObserver", mk_native("MutationObserver", n_observer_ctor));
     env_define(g, "ResizeObserver", mk_native("ResizeObserver", n_observer_ctor));
     env_define(g, "PerformanceObserver", mk_native("PerformanceObserver", n_observer_ctor));
+
+    /* YouTube early globals */
+    JsObj *ytcsi = mk_obj(KJ_PLAIN);
+    if (ytcsi) {
+        raw_set(ytcsi, "tick", mk_native("tick", n_noop));
+        raw_set(ytcsi, "gt", mk_native("gt", n_noop));
+        raw_set(ytcsi, "now", mk_native("now", n_perf_now));
+        raw_set(ytcsi, "setStart", mk_native("setStart", n_noop));
+    }
+    env_define(g, "ytcsi", ytcsi ? v_obj(ytcsi) : v_null());
+    if (dom_win_obj) raw_set(dom_win_obj, "ytcsi", ytcsi ? v_obj(ytcsi) : v_null());
+
+    JsObj *ytcfg = mk_obj(KJ_PLAIN);
+    if (ytcfg) {
+        raw_set(ytcfg, "set", mk_native("set", n_noop));
+        raw_set(ytcfg, "get", mk_native("get", n_noop));
+        raw_set(ytcfg, "data_", v_obj(mk_obj(KJ_PLAIN)));
+    }
+    env_define(g, "ytcfg", ytcfg ? v_obj(ytcfg) : v_null());
+    if (dom_win_obj) raw_set(dom_win_obj, "ytcfg", ytcfg ? v_obj(ytcfg) : v_null());
+
+    JsObj *polymer = mk_obj(KJ_PLAIN);
+    if (polymer) {
+        raw_set(polymer, "dom", v_obj(mk_obj(KJ_PLAIN)));
+        raw_set(polymer, "updateStyles", mk_native("updateStyles", n_noop));
+    }
+    env_define(g, "Polymer", polymer ? v_obj(polymer) : v_null());
+    if (dom_win_obj) raw_set(dom_win_obj, "Polymer", polymer ? v_obj(polymer) : v_null());
 
     /* grecaptcha emulation */
     grecaptcha_obj = mk_obj(KJ_PLAIN);
