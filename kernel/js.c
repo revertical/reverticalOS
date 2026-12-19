@@ -9312,6 +9312,12 @@ static void install_globals(JsEnv *g)
     raw_set(env_get(g, "navigator").u.o, "userAgent", v_str("ReverticalOS Browser"));
     raw_set(env_get(g, "navigator").u.o, "language", v_str("en-US"));
     raw_set(env_get(g, "navigator").u.o, "onLine", v_bool(1));
+    JsObj *clip = mk_obj(KJ_PLAIN);
+    if (clip) {
+        raw_set(clip, "readText", mk_native("readText", n_elem_null_method));
+        raw_set(clip, "writeText", mk_native("writeText", n_elem_noop));
+    }
+    raw_set(env_get(g, "navigator").u.o, "clipboard", clip ? v_obj(clip) : v_null());
     raw_set(env_get(g, "navigator").u.o, "platform", v_str("Linux x86_64"));
     raw_set(env_get(g, "navigator").u.o, "vendor", v_str(""));
     JsObj *uaData = mk_obj(KJ_PLAIN);
