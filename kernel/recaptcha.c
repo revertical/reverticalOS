@@ -24,6 +24,8 @@
 #define RC_P_MAX       2048
 #define RC_ID_MAX      256
 
+#define RC_TOK_MAX     8192
+
 enum { RC_KIND_NONE = 0, RC_KIND_DYNAMIC, RC_KIND_MULTI, RC_KIND_STATIC };
 
 typedef struct {
@@ -69,7 +71,7 @@ static int rc_kind;
 static char rc_msg[96];
 
 static char rc_version[64];
-static char rc_anchor_token[4096];
+static char rc_anchor_token[RC_TOK_MAX];
 static char rc_bft[256];
 static char rc_referer[1024];
 static char rc_hdr_ref[1152];
@@ -77,8 +79,8 @@ static char rc_hdr_post[1216];
 static char rc_cookie_jar[2048];
 static char rc_cookies_hdr[2100];
 
-static char rc_c_token[4096];
-static char rc_token[4096];
+static char rc_c_token[RC_TOK_MAX];
+static char rc_token[RC_TOK_MAX];
 static char rc_p[RC_P_MAX];
 static char rc_type[32];
 static char rc_mc_id[RC_ID_MAX];
@@ -105,7 +107,7 @@ static int rc_mc_groups_n;
 #define RC_HTTP_BUF    (320 * 1024)
 static char rc_http_buf[RC_HTTP_BUF];
 static int rc_http_len;
-static char rc_post[16384];
+static char rc_post[32768];
 static char rc_url[8192];
 static u32 rc_pixels[RC_IMG_MAX_PX];
 static u32 rc_grid_px[RC_IMG_MAX_PX];
@@ -533,7 +535,8 @@ static int rj_str(int node, int idx, char *out, int max)
     int off = rc_j[c].off;
     int len = rc_j[c].len;
     int o = 0;
-    for (int i = 0; i < len && o < max - 1; i++) {
+    int i = 0;
+    for (; i < len && o < max - 1; i++) {
         char ch = rc_js[off + i];
         if (ch == '\\' && i + 1 < len) {
             char e = rc_js[off + ++i];
@@ -570,7 +573,11 @@ static int rj_str(int node, int idx, char *out, int max)
         }
         if (out) out[o++] = ch;
     }
-    if (out && max > 0) out[o] = 0;
+    if (out && max > 0) {
+        out[o] = 0;
+        /* Report failure instead of silently handing back a truncated token. */
+        if (i < len) return 0;
+    }
     return 1;
 }
 
@@ -1041,7 +1048,7 @@ static void rc_clear_selection(void)
 static int rc_apply_rresp(int root)
 {
     if (root < 0 || root >= rc_jn || rc_j[root].type != 4) return 0;
-    char tok[4096];
+    char tok[RC_TOK_MAX];
     if (!rj_str(root, 1, tok, sizeof(tok)) || !tok[0]) return 0;
     rc_copy(rc_c_token, tok, sizeof(rc_c_token));
     rc_token[0] = 0;
@@ -1222,7 +1229,7 @@ static int rc_dynamic_select(int pos)
         return 0;
     }
     int root = rc_j_parse();
-    char tok[4096], pbuf[RC_P_MAX], idbuf[RC_ID_MAX];
+    char tok[RC_TOK_MAX], pbuf[RC_P_MAX], idbuf[RC_ID_MAX];
     if (root < 0 || !rj_str(root, 1, tok, sizeof(tok)) || !tok[0] ||
         !rj_str(root, 5, pbuf, sizeof(pbuf)) || !pbuf[0]) {
         rc_err("Could not update the challenge. Try again.");
@@ -1317,7 +1324,7 @@ static int rc_multi_next(void)
         return 0;
     }
     int root = rc_j_parse();
-    char tok[4096], newp[RC_P_MAX];
+    char tok[RC_TOK_MAX], newp[RC_P_MAX];
     if (root < 0 || !rj_str(root, 1, tok, sizeof(tok)) || !tok[0] ||
         !rj_str(root, 5, newp, sizeof(newp)) || !newp[0]) {
         rc_err("Could not start the next round. Try again.");
@@ -1433,7 +1440,7 @@ static int rc_submit_verify(void)
         return 0;
     }
     int okflag = rj_int(root, 2, 0);
-    char tok[4096];
+    char tok[RC_TOK_MAX];
     if (okflag == 1 && rj_str(root, 1, tok, sizeof(tok)) && tok[0]) {
         rc_copy(rc_token, tok, sizeof(rc_token));
         rc_active = 0;
