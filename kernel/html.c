@@ -494,8 +494,12 @@ typedef struct {
     u8  off_mask;    /* 1 top, 2 right, 4 bottom, 8 left */
     u8  object_fit;  /* 0 fill, 1 contain, 2 cover */
     i16 letter_spacing;
+    u8  list_none;
+    u8  text_overflow; /* 0 clip, 1 ellipsis */
     i16 off_top, off_right, off_bottom, off_left;
     u8  bg_fit;      /* 0 stretch, 1 contain, 2 cover, 3 full width, 1 px high */
+    u8  bg_repeat;   /* 0 repeat, 1 no-repeat, 2 repeat-x, 3 repeat-y */
+    u8  bg_pos_x, bg_pos_y; /* percent */
     i16 order;
     u8  grid_cols;   /* number of explicit/auto grid columns, 0 = none */
     u16 grid_minw;   /* minmax width for auto-fill grids */
@@ -2345,6 +2349,15 @@ static void prop_apply(Style *st, const char *p, int pn,
         else
             st->bsides &= (u8)~side;
         st->has_border = st->bsides != 0;
+    } else if (ci_eqn(p, pn, "text-overflow")) {
+        if (ci_has(v, vn, "ellipsis")) st->text_overflow = 1;
+        else st->text_overflow = 0;
+    } else if (ci_eqn(p, pn, "list-style") ||
+               ci_eqn(p, pn, "list-style-type")) {
+        if (ci_has(v, vn, "none"))
+            st->list_none = 1;
+        else
+            st->list_none = 0;
     } else if (ci_eqn(p, pn, "letter-spacing")) {
         if (ci_has(v, vn, "normal"))
             st->letter_spacing = 0;
@@ -2357,6 +2370,75 @@ static void prop_apply(Style *st, const char *p, int pn,
         if (ci_has(v, vn, "contain")) st->object_fit = 1;
         else if (ci_has(v, vn, "cover")) st->object_fit = 2;
         else st->object_fit = 0;
+    } else if (ci_eqn(p, pn, "padding-inline-start")) {
+        int px;
+        if (parse_len_ctx(v, vn, fpx, W_REF, &px))
+            st->pad_l = (u16)clamp_u16(px);
+    } else if (ci_eqn(p, pn, "padding-inline-end")) {
+        int px;
+        if (parse_len_ctx(v, vn, fpx, W_REF, &px))
+            st->pad_r = (u16)clamp_u16(px);
+    } else if (ci_eqn(p, pn, "margin-block-start")) {
+        int px;
+        if (parse_len_ctx(v, vn, fpx, VH_REF, &px))
+            st->margin_top = (u16)clamp_u16(px);
+    } else if (ci_eqn(p, pn, "margin-block-end")) {
+        int px;
+        if (parse_len_ctx(v, vn, fpx, VH_REF, &px))
+            st->margin_bottom = (u16)clamp_u16(px);
+    } else if (ci_eqn(p, pn, "border-inline-start-color")) {
+        u32 c;
+        if (color_parse(v, vn, &c)) st->border = c;
+    } else if (ci_eqn(p, pn, "border-inline-start-width")) {
+        int px;
+        if (parse_len_ctx(v, vn, fpx, W_REF, &px) && px > 0)
+            st->bsides |= 4;
+        else
+            st->bsides &= (u8)~4;
+        st->has_border = st->bsides != 0;
+    } else if (ci_eqn(p, pn, "background-repeat")) {
+        if (ci_has(v, vn, "no-repeat")) st->bg_repeat = 1;
+        else if (ci_has(v, vn, "repeat-x")) st->bg_repeat = 2;
+        else if (ci_has(v, vn, "repeat-y")) st->bg_repeat = 3;
+        else st->bg_repeat = 0;
+    } else if (ci_eqn(p, pn, "background-position")) {
+        int xp = 0, yp = 0, xset = 0, yset = 0, ntok = 0;
+        int i = 0;
+        while (i < vn) {
+            while (i < vn && is_space(v[i])) i++;
+            if (i >= vn) break;
+            int s = i;
+            while (i < vn && !is_space(v[i])) i++;
+            int tl = i - s;
+            ntok++;
+            int pct = 0, isPct = 0;
+            for (int q = s; q < s + tl; q++) if (v[q] == '%') isPct = 1;
+            if (isPct) {
+                int n = 0;
+                for (int q = s; q < s + tl; q++) {
+                    if (v[q] >= '0' && v[q] <= '9') n = n * 10 + (v[q] - '0');
+                    else if (v[q] == '%') break;
+                }
+                pct = n;
+            } else if (ci_eqn(v + s, tl, "center")) pct = 50;
+            else if (ci_eqn(v + s, tl, "right") ||
+                     ci_eqn(v + s, tl, "bottom")) pct = 100;
+            else if (ci_eqn(v + s, tl, "left") ||
+                     ci_eqn(v + s, tl, "top")) pct = 0;
+            else {
+                int px;
+                if (parse_len_ctx(v + s, tl, fpx, W_REF, &px))
+                    pct = 0; /* pixel positions approximate to left */
+            }
+            if (!xset) { xp = pct; xset = 1; }
+            else if (!yset) { yp = pct; yset = 1; }
+        }
+        if (ntok == 1 && !yset)
+            yp = 50;
+        if (xp < 0) xp = 0; if (xp > 100) xp = 100;
+        if (yp < 0) yp = 0; if (yp > 100) yp = 100;
+        st->bg_pos_x = (u8)xp;
+        st->bg_pos_y = (u8)yp;
     } else if (ci_eqn(p, pn, "visibility")) {
         if (ci_has(v, vn, "hidden"))
             st->hide_text = 1;
@@ -3633,6 +3715,23 @@ static void place_text(const Style *st, const char *s, int n)
                 pos++;
             continue;
         }
+        if (st->nowrap && line_runs == 0 && line_w == 0 && w > avail) {
+            if (st->text_overflow) {
+                int ew = measure_n(font, "...", 3);
+                int cut = fit_prefix(font, s + pos, n - pos, avail - ew);
+                if (cut < 1) cut = 1;
+                if (cut > n - pos) cut = n - pos;
+                append_run(st, s + pos, cut);
+                if (cut < n - pos)
+                    append_run(st, "...", 3);
+            } else {
+                int cut = fit_prefix(font, s + pos, n - pos, avail);
+                if (cut < 1) cut = 1;
+                append_run(st, s + pos, cut);
+            }
+            pos = n;
+            break;
+        }
         if (!st->nowrap && line_runs == 0 && line_w == 0 && w > avail) {
             int cut = fit_prefix(font, s + pos, n - pos, avail);
             append_run(st, s + pos, cut);
@@ -3763,6 +3862,9 @@ static int block_new(const Style *st, int off, int w)
        over all of its content; only a box that sizes itself gets one. */
     b->bg_img = st->h ? st->bg_img : 0;
     b->bg_fit = st->bg_fit;
+    b->bg_repeat = st->bg_repeat;
+    b->bg_pos_x = st->bg_pos_x;
+    b->bg_pos_y = st->bg_pos_y;
     b->grad_n = st->grad_n;
     for (int gi = 0; gi < st->grad_n && gi < HTML_GRAD_LAYERS; gi++)
         b->grad[gi] = st->grad[gi];
@@ -4769,26 +4871,21 @@ static void handle_open(const char *name, const char *at, int an)
                 break;
             }
         }
-        char mark[12];
-        int mn = 0;
-        if (kind == 2) {
-            if (idx >= 10) mark[mn++] = (char)('0' + idx / 10);
-            mark[mn++] = (char)('0' + idx % 10);
-            mark[mn++] = '.';
-        } else {
-            mark[mn++] = (char)0x95;   /* bullet: rendered as a fallback */
-            mark[mn++] = (char)0xB7;
+        if (!st.list_none) {
+            char mark[12];
+            int mn = 0;
+            if (kind == 2) {
+                if (idx >= 10) mark[mn++] = (char)('0' + idx / 10);
+                mark[mn++] = (char)('0' + idx % 10);
+                mark[mn++] = '.';
+            } else {
+                mark[mn++] = '*';
+            }
+            mark[mn++] = ' ';
+            mark[mn] = 0;
+            for (int i = 0; mark[i]; i++)
+                word_push(mark[i]);
         }
-        mark[mn++] = ' ';
-        mark[mn] = 0;
-        /* The glyph set has no bullet, so use an ASCII disc. */
-        if (kind != 2) {
-            mark[0] = '*';
-            mark[1] = ' ';
-            mark[2] = 0;
-        }
-        for (int i = 0; mark[i]; i++)
-            word_push(mark[i]);
         pending_space = 1;
         st.margin_top = 0;
         st.margin_bottom = 0;

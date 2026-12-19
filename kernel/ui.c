@@ -1804,14 +1804,13 @@ void app_browser_body(int x, int y, int w, int h)
                 }
             }
             if (b->bg_img && b->w && b->h) {
-                /* background-image: stretch by default, or fit by bg_fit. */
                 const Img *pic = res_image_get((int)b->bg_img - 1);
                 if (pic && pic->w > 0 && pic->h > 0) {
                     RvImage rv;
                     rv.width = (u32)pic->w;
                     rv.height = (u32)pic->h;
                     rv.pixels = (u32 *)pic->px;
-                    int iw = (int)b->w, ih = (int)b->h, ix = bx, iy = by;
+                    int iw = (int)b->w, ih = (int)b->h;
                     if (b->bg_fit == 1 || b->bg_fit == 2) {
                         int sx = (int)b->w * 256 / (int)pic->w;
                         int sy = (int)b->h * 256 / (int)pic->h;
@@ -1822,15 +1821,40 @@ void app_browser_body(int x, int y, int w, int h)
                         ih = (int)pic->h * sc / 256;
                         if (iw < 1) iw = 1;
                         if (ih < 1) ih = 1;
-                        ix = bx + ((int)b->w - iw) / 2;
-                        iy = by + ((int)b->h - ih) / 2;
                     } else if (b->bg_fit == 3) {
                         iw = (int)b->w;
                         ih = 1;
-                        ix = bx;
-                        iy = by;
+                    } else if (b->bg_repeat != 0) {
+                        iw = (int)pic->w;
+                        ih = (int)pic->h;
                     }
-                    gfx_blit_scaled(&rv, ix, iy, iw, ih);
+                    int x0 = bx + ((int)b->w - iw) * (int)b->bg_pos_x / 100;
+                    int y0 = by + ((int)b->h - ih) * (int)b->bg_pos_y / 100;
+                    if (b->bg_repeat == 0 && b->bg_fit == 0) {
+                        /* default stretch */
+                        gfx_blit_scaled(&rv, bx, by, (int)b->w, (int)b->h);
+                    } else if (b->bg_repeat == 1) {
+                        gfx_blit_scaled(&rv, x0, y0, iw, ih);
+                    } else {
+                        int xs = (b->bg_repeat == 2 || b->bg_repeat == 0) ? 1 : 0;
+                        int ys = (b->bg_repeat == 3 || b->bg_repeat == 0) ? 1 : 0;
+                        /* tile */
+                        int xi = x0;
+                        while (ys ? (xi < bx + (int)b->w) : (xi == x0)) {
+                            int yi = y0;
+                            while (xs ? (yi < by + (int)b->h) : (yi == y0)) {
+                                if (xi + iw > bx && yi + ih > by &&
+                                    xi < bx + (int)b->w && yi < by + (int)b->h)
+                                    gfx_blit_scaled(&rv, xi, yi, iw, ih);
+                                if (!xs) break;
+                                yi += ih;
+                                if (ih <= 0) break;
+                            }
+                            if (!ys) break;
+                            xi += iw;
+                            if (iw <= 0) break;
+                        }
+                    }
                 }
             }
         }

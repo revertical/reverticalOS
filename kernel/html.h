@@ -93,6 +93,8 @@ typedef struct {
     u8  bsides;    /* 1 top, 2 bottom, 4 left, 8 right */
     u8  bg_img;    /* 1-based resource image painted behind the block */
     u16 radius;    /* corner radius in px, 0xFFFF = pill/percentage */
+    u8  bg_repeat; /* 0 repeat, 1 no-repeat, 2 repeat-x, 3 repeat-y */
+    u8  bg_pos_x, bg_pos_y; /* background position in percent */
     u8  bg_fit;    /* 0 stretch, 1 contain, 2 cover, 3 full width, 1 px high */
     u8  grad_n;    /* CSS gradient background layers, topmost first */
     u8  grad[HTML_GRAD_LAYERS]; /* indices into HtmlPage.grads */
