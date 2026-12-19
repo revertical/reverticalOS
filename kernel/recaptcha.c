@@ -1223,22 +1223,6 @@ static int rc_fetch_payload_for(int kind)
     return rc_fetch_dynamic_first();
 }
 
-/* Elapsed milliseconds since the current challenge loaded.  The server
-   expects t and ct on challenge POSTs. */
-static void rc_timing(char *t, int tmax, char *ct, int ctmax)
-{
-    u64 now = timer_ms();
-    u32 ms = now >= rc_t0_ms ? (u32)(now - rc_t0_ms) : 0;
-    char num[16];
-    rc_utoa(num, ms);
-    int n = 0;
-    t[0] = 0;
-    rc_cat(t, &n, tmax, num);
-    n = 0;
-    ct[0] = 0;
-    rc_cat(ct, &n, ctmax, num);
-}
-
 /* ---- challenge interaction ----------------------------------------------- */
 static int rc_dynamic_select(int pos)
 {
@@ -1255,15 +1239,11 @@ static int rc_dynamic_select(int pos)
     rc_cat(ds, &dn, sizeof(ds), num);
     rc_ch(ds, &dn, sizeof(ds), ']');
 
-    char tbuf[16], ctbuf[16];
-    rc_timing(tbuf, sizeof(tbuf), ctbuf, sizeof(ctbuf));
     Form f;
     form_init(&f, rc_post, sizeof(rc_post));
     form_add(&f, "v", rc_version, 1);
     form_add(&f, "c", rc_c_token, 1);
     form_add(&f, "ds", ds, 1);
-    form_add(&f, "t", tbuf, 1);
-    form_add(&f, "ct", ctbuf, 1);
 
     int un = 0;
     rc_url[0] = 0;
@@ -1370,15 +1350,11 @@ static int rc_multi_next(void)
     rc_ch(ds, &dn, sizeof(ds), ']');
     rc_ch(ds, &dn, sizeof(ds), ']');
 
-    char tbuf[16], ctbuf[16];
-    rc_timing(tbuf, sizeof(tbuf), ctbuf, sizeof(ctbuf));
     Form f;
     form_init(&f, rc_post, sizeof(rc_post));
     form_add(&f, "v", rc_version, 1);
     form_add(&f, "c", rc_c_token, 1);
     form_add(&f, "ds", ds, 1);
-    form_add(&f, "t", tbuf, 1);
-    form_add(&f, "ct", ctbuf, 1);
 
     int un = 0;
     rc_url[0] = 0;
@@ -1475,7 +1451,7 @@ static int rc_build_response_json(char *out, int max)
             rc_cat(out, &n, max, num);
         }
     }
-    rc_cat(out, &n, max, "],\"e\":\"\"}");
+    rc_cat(out, &n, max, "]}");
     return n;
 }
 
@@ -1496,15 +1472,11 @@ static int rc_submit_verify(void)
         return 0;
     }
 
-    char tbuf[16], ctbuf[16];
-    rc_timing(tbuf, sizeof(tbuf), ctbuf, sizeof(ctbuf));
     Form f;
     form_init(&f, rc_post, sizeof(rc_post));
     form_add(&f, "v", rc_version, 1);
     form_add(&f, "c", rc_c_token, 1);
     form_add(&f, "response", resp, 1);
-    form_add(&f, "t", tbuf, 1);
-    form_add(&f, "ct", ctbuf, 1);
 
     int un = 0;
     rc_url[0] = 0;
@@ -1525,8 +1497,6 @@ static int rc_submit_verify(void)
     char num[16];
     rc_utoa(num, (u32)(okflag < 0 ? 0 : okflag));
     serial_write(num);
-    serial_write(" t=");
-    serial_write(tbuf);
     serial_write("\r\n");
     char tok[RC_TOK_MAX];
     if (okflag == 1 && rj_str(root, 1, tok, sizeof(tok)) && tok[0]) {
