@@ -2343,6 +2343,39 @@ static void prop_apply(Style *st, const char *p, int pn,
             st->off_top = st->off_right = st->off_bottom = st->off_left = (i16)px;
             st->off_mask |= 15;
         }
+    } else if (ci_eqn(p, pn, "filter")) {
+        /* Only opacity() is translated to element opacity. */
+        int i = 0;
+        while (i < vn) {
+            if (i + 8 <= vn && lower_c(v[i]) == 'o' &&
+                lower_c(v[i + 1]) == 'p' && lower_c(v[i + 2]) == 'a' &&
+                lower_c(v[i + 3]) == 'c' && lower_c(v[i + 4]) == 'i' &&
+                lower_c(v[i + 5]) == 't' && lower_c(v[i + 6]) == 'y' &&
+                v[i + 7] == '(') {
+                int j = i + 8, depth = 1, s0 = j;
+                while (j < vn && depth > 0) {
+                    if (v[j] == '(') depth++;
+                    else if (v[j] == ')') depth--;
+                    if (depth > 0) j++;
+                }
+                int has_pct = 0;
+                for (int q = s0; q < j; q++) if (v[q] == '%') has_pct = 1;
+                i64 fixed = 0;
+                if (parse_len_fixed(v + s0, j - s0, 100, 100, &fixed) && fixed >= 0) {
+                    int factor;
+                    if (has_pct)
+                        factor = (int)(fixed * 255 / 256 / 100);
+                    else
+                        factor = (int)(fixed * 255 / 256);
+                    if (factor < 0) factor = 0;
+                    if (factor > 255) factor = 255;
+                    st->opacity = (u8)((int)st->opacity * factor / 255);
+                }
+                i = j + 1;
+                continue;
+            }
+            i++;
+        }
     } else if (ci_eqn(p, pn, "aspect-ratio")) {
         if (ci_has(v, vn, "auto"))
             st->aspect_ratio = 0;
