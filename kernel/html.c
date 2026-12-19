@@ -4406,7 +4406,10 @@ static int is_block_tag(const char *n)
         "tfoot", "tr", "section", "article", "header", "footer", "nav",
         "aside", "main", "form", "fieldset", "blockquote", "pre",
         "figure", "figcaption", "address", "center", "details", "summary",
-                 "hr", "head", "noscript", "title", "iframe",
+                 "hr", "head", "noscript", "title", "iframe", "search",
+                 "dialog", "menu", "datalist", "output", "progress", "meter",
+                 "canvas", "picture", "audio", "video", "map", "object",
+                 "embed", "slot", "hgroup", "portal",
     };
     for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++)
         if (str_eq(n, names[i]))
