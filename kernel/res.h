@@ -48,6 +48,9 @@ const char *res_css_base(void);
 /* CSS collected from <link rel=stylesheet>, for html_layout. */
 const char *res_css(int *len);
 
+/* JavaScript collected from <script src=...>, for evaluation after layout. */
+const char *res_scripts(int *len);
+
 /* Resolve a relative reference against the page URL. */
 void res_join(const char *base, const char *rel, char *out, int max);
 

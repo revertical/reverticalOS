@@ -15,6 +15,8 @@
 #define RES_CSS_MAX    (112 * 1024)
 #define RES_MAX_CSS    3
 #define RES_MAX_FONTS  2
+#define RES_MAX_SCRIPTS 8
+#define RES_SCRIPT_MAX (256 * 1024)
 #define RES_IFRAME_MAX  32768
 
 typedef struct {
@@ -48,6 +50,11 @@ static char iframe_src[RES_MAX_IFRAMES][RES_URL_MAX];
 static char iframe_buf[RES_MAX_IFRAMES][RES_IFRAME_MAX];
 static int  iframe_len[RES_MAX_IFRAMES];
 static int  iframe_count;
+
+static char script_url[RES_MAX_SCRIPTS][RES_URL_MAX];
+static int  script_count;
+static char script_buf[RES_SCRIPT_MAX];
+static int  script_len;
 
 /* ------------------------------------------------------------------------- */
 /*  Small text helpers                                                        */
@@ -312,6 +319,22 @@ static void add_link(const char *url)
     link_count++;
 }
 
+static void add_script(const char *url)
+{
+    if (script_count >= RES_MAX_SCRIPTS || !url[0])
+        return;
+    for (int i = 0; i < script_count; i++)
+        if (strcmp(script_url[i], url) == 0)
+            return;
+    int k = 0;
+    while (url[k] && k < RES_URL_MAX - 1) {
+        script_url[script_count][k] = url[k];
+        k++;
+    }
+    script_url[script_count][k] = 0;
+    script_count++;
+}
+
 /* Pull font-family and the first src url out of one @font-face block. */
 static void parse_font_face(const char *s, int n, const char *base)
 {
@@ -466,6 +489,9 @@ void res_reset(void)
     link_count = 0;
     font_count = 0;
     iframe_count = 0;
+    script_count = 0;
+    script_len = 0;
+    script_buf[0] = 0;
     classes_clear();
 }
 
@@ -681,6 +707,18 @@ void res_scan(const char *html, int len, const char *base_url)
                     }
                 }
             }
+        } else if (!close && nl == 6 && ci_eq(html + ns, "script", 6)) {
+            char src[RES_URL_MAX];
+            if (attr_get(html + j, gt - j, "src", src, sizeof(src)) && src[0]) {
+                char dec[RES_URL_MAX];
+                decode_entities(src, dec, sizeof(dec));
+                if (!starts_ci(dec, "data:")) {
+                    char full[RES_URL_MAX];
+                    url_join(base_url, dec, full, sizeof(full));
+                    if (url_is_absolute(full))
+                        add_script(full);
+                }
+            }
         }
         i = gt + 1;
     }
@@ -699,7 +737,7 @@ static int fetch(const char *url)
 
 int res_load(void (*step)(int done, int total))
 {
-    int total = link_count + font_count + image_count + iframe_count;
+    int total = link_count + font_count + image_count + iframe_count + script_count;
     int done = 0;
 
     /* Stylesheets first: they carry the @font-face rules most sites use. */
@@ -718,6 +756,22 @@ int res_load(void (*step)(int done, int total))
             css_buf[css_len] = 0;
         }
         scan_css_fonts((const char *)res_buf, n, link_url[i]);
+    }
+
+    for (int i = 0; i < script_count; i++) {
+        if (step) step(done++, total);
+        int n = fetch(script_url[i]);
+        if (n <= 0)
+            continue;
+        if (script_len < RES_SCRIPT_MAX - 1) {
+            int room = RES_SCRIPT_MAX - 1 - script_len;
+            int take = n < room ? n : room;
+            memcpy(script_buf + script_len, res_buf, (size_t)take);
+            script_len += take;
+            script_buf[script_len] = 0;
+            script_buf[script_len++] = '\n';
+            script_buf[script_len] = 0;
+        }
     }
 
     for (int i = 0; i < font_count; i++) {
@@ -870,6 +924,13 @@ const char *res_css(int *len)
     if (len)
         *len = css_len;
     return css_buf;
+}
+
+const char *res_scripts(int *len)
+{
+    if (len)
+        *len = script_len;
+    return script_buf;
 }
 
 int res_iframe_count(void)

@@ -180,6 +180,7 @@ int  html_layout(const char *src, int len, int width);
 void html_set_base(const char *url);
 void html_set_css_base(const char *url);
 void html_set_external_css(const char *css, int len);
+void html_append_script(const char *src, int len);
 
 /* Drawing helpers. */
 const FontDef *html_font(int id);

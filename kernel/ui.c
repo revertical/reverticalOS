@@ -1339,6 +1339,12 @@ static void browser_navigate(const char *url, int w, int record)
                 html_set_css_base(res_css_base());
             }
             html_layout(browser_body, r, browser_html_w);
+            {
+                int esn = 0;
+                const char *es = res_scripts(&esn);
+                if (es && esn > 0)
+                    html_append_script(es, esn);
+            }
             browser_html = 1;
             browser_scroll = 0;
             /* The document is laid out, so the page's inline script can run

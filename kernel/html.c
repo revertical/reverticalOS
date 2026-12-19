@@ -4632,6 +4632,20 @@ const char *html_scripts(void) { return js_src; }
 int html_script_len(void) { return js_src_len; }
 void html_script_reset(void) { js_src_len = 0; if (JS_SRC_MAX) js_src[0] = 0; }
 
+void html_append_script(const char *src, int len)
+{
+    if (!src || len <= 0)
+        return;
+    int room = JS_SRC_MAX - 2 - js_src_len;
+    if (room <= 0)
+        return;
+    int take = len < room ? len : room;
+    for (int i = 0; i < take; i++)
+        js_src[js_src_len++] = src[i];
+    js_src[js_src_len++] = '\n';
+    js_src[js_src_len] = 0;
+}
+
 static int script_type_ok(const char *at, int an)
 {
     char type[40];
