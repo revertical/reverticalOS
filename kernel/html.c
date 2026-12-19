@@ -2308,12 +2308,14 @@ static void prop_apply(Style *st, const char *p, int pn,
         else if (ci_has(v, vn, "relative")) { st->pos = 1; st->abs = 0; }
         else if (ci_has(v, vn, "static")) { st->pos = 0; st->abs = 0; }
     } else if (ci_eqn(p, pn, "white-space")) {
-        if (ci_has(v, vn, "pre"))
+        if (ci_has(v, vn, "pre") || ci_has(v, vn, "pre-wrap") ||
+            ci_has(v, vn, "pre-line"))
             st->pre = 1;
         else if (ci_has(v, vn, "nowrap"))
             st->nowrap = 1;
         else if (ci_has(v, vn, "normal"))
             st->nowrap = 0;
+            st->pre = 0;
     } else if (ci_eqn(p, pn, "opacity")) {
         int op = opacity_parse(v, vn);
         st->opacity = (u8)(((u16)op * st->opacity + 127) / 255);
