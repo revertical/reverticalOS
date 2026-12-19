@@ -1849,7 +1849,8 @@ static void prop_apply(Style *st, const char *p, int pn,
             st->align = HTML_ALIGN_RIGHT;
         else if (ci_has(v, vn, "left") || ci_has(v, vn, "justify"))
             st->align = HTML_ALIGN_LEFT;
-    } else if (ci_eqn(p, pn, "text-decoration")) {
+    } else if (ci_eqn(p, pn, "text-decoration") ||
+               ci_eqn(p, pn, "text-decoration-line")) {
         if (ci_has(v, vn, "underline"))
             st->underline = 1;
         else if (ci_has(v, vn, "none"))
