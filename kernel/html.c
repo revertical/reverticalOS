@@ -3865,7 +3865,7 @@ static int is_block_tag(const char *n)
         "tfoot", "tr", "section", "article", "header", "footer", "nav",
         "aside", "main", "form", "fieldset", "blockquote", "pre",
         "figure", "figcaption", "address", "center", "details", "summary",
-        "hr", "head", "noscript", "title",
+                 "hr", "head", "noscript", "title", "iframe",
     };
     for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++)
         if (str_eq(n, names[i]))
@@ -5279,7 +5279,7 @@ static int dom_display(const Style *st, const char *tag)
         return 2;
     if (str_eq(tag, "button") || str_eq(tag, "input") ||
         str_eq(tag, "textarea") || str_eq(tag, "select") ||
-        str_eq(tag, "img"))
+        str_eq(tag, "img") || str_eq(tag, "iframe"))
         return 4;
     return 3;
 }
@@ -5508,6 +5508,29 @@ static int dom_img_width_dims(int idx, int *out_w, int *out_h)
     return iw > 0 && ih > 0;
 }
 
+static int dom_iframe_width_dims(int idx, int *out_w, int *out_h)
+{
+    DomNode *n = &dom_nodes[idx];
+    const char *at = dom_attr + n->attr_off;
+    int an = (int)n->attr_len;
+    char wa[16], ha[16];
+    wa[0] = ha[0] = 0;
+    attr_get(at, an, "width", wa, sizeof(wa));
+    attr_get(at, an, "height", ha, sizeof(ha));
+    int ww = 0, wh = 0;
+    for (int i = 0; wa[i]; i++)
+        if (wa[i] >= '0' && wa[i] <= '9') ww = ww * 10 + (wa[i] - '0');
+    for (int i = 0; ha[i]; i++)
+        if (ha[i] >= '0' && ha[i] <= '9') wh = wh * 10 + (ha[i] - '0');
+    if (!ww)
+        ww = 300;
+    if (!wh)
+        wh = 150;
+    if (out_w) *out_w = ww;
+    if (out_h) *out_h = wh;
+    return 1;
+}
+
 static int dom_intrinsic_width(int idx, const Style *parent_st, const Style *st,
                                int wref, int depth)
 {
@@ -5526,6 +5549,11 @@ static int dom_intrinsic_width(int idx, const Style *parent_st, const Style *st,
     if (str_eq(n->tag, "img")) {
         int w, h;
         dom_img_width_dims(idx, &w, &h);
+        return w + st->pad_l + st->pad_r;
+    }
+    if (str_eq(n->tag, "iframe")) {
+        int w, h;
+        dom_iframe_width_dims(idx, &w, &h);
         return w + st->pad_l + st->pad_r;
     }
     int pads = (int)st->pad_l + (int)st->pad_r;
@@ -5921,6 +5949,65 @@ static void lay_box_style(int idx, const Style *st, int border_x, int border_y,
     if (disp == 1)
         return;
 
+    if (str_eq(n->tag, "iframe")) {
+        int iw, ih;
+        dom_iframe_width_dims(idx, &iw, &ih);
+        int exp = dom_explicit_outer_w(st);
+        int w = forced_w > 0 ? forced_w : (exp ? exp : iw);
+        if (w > avail_w && !forced_w)
+            w = avail_w > 0 ? avail_w : w;
+        int h;
+        if (forced_h > 0)
+            h = forced_h;
+        else if (st->h)
+            h = st->border_box ? (int)st->h : (int)st->h + st->pad_t + st->pad_b;
+        else {
+            h = ih * w / (iw ? iw : 1);
+            if (h < 1) h = ih;
+            if (h < 1) h = 1;
+        }
+        if (h < 1)
+            h = 1;
+        int x = border_x;
+        if (!forced_w && st->align == HTML_ALIGN_CENTER)
+            x += (avail_w - w) / 2;
+        const char *at = dom_attr + n->attr_off;
+        char src[HTML_URL_MAX];
+        src[0] = 0;
+        attr_get(at, (int)n->attr_len, "src", src, sizeof(src));
+        if (!lay_dry && html_page.iframe_count < HTML_IFRAMES_MAX) {
+            HtmlIframe *fi = &html_page.iframes[html_page.iframe_count++];
+            fi->x = x;
+            fi->y = border_y;
+            fi->w = (u16)(w > 65535 ? 65535 : w);
+            fi->h = (u16)(h > 65535 ? 65535 : h);
+            fi->node = (u32)idx;
+            fi->loaded = 0;
+            fi->src[0] = 0;
+            if (src[0]) {
+                char dec[HTML_URL_MAX];
+                attr_decode(src, (int)strlen(src), dec, sizeof(dec));
+                int k = 0;
+                while (dec[k] && k < HTML_URL_MAX - 1) {
+                    fi->src[k] = dec[k];
+                    k++;
+                }
+                fi->src[k] = 0;
+            }
+        }
+        /* Draw a placeholder box for the frame. */
+        if (!lay_dry && dom_has_box(st)) {
+            int bid = dom_add_block(st, x, border_y, w, h, 0xF0F0F0u,
+                                    st->border, 1, 1, 15, st->radius,
+                                    st->pad_l, st->pad_r, 0);
+            (void)bid;
+        }
+        res->w = w;
+        res->h = h;
+        dom_bx[idx] = x; dom_by[idx] = border_y;
+        dom_bw[idx] = w; dom_bh[idx] = h;
+        return;
+    }
     if (str_eq(n->tag, "img")) {
         int iw, ih;
         dom_img_width_dims(idx, &iw, &ih);

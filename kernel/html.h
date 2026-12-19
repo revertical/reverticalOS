@@ -19,6 +19,7 @@
 #define HTML_BLOCKS_MAX   640
 #define HTML_LINKS_MAX     96
 #define HTML_IMAGES_MAX    24
+#define HTML_IFRAMES_MAX     8
 #define HTML_FIELDS_MAX     8
 #define HTML_URL_MAX      192
 
@@ -102,6 +103,17 @@ typedef struct {
     u16 img;       /* index into the resource image table */
 } HtmlImage;
 
+/* An embedded frame: a sub-document rendered into a box on the page.  The
+   engine records its geometry and source URL here; fetching and laying out
+   the sub-document is a later stage. */
+typedef struct {
+    i32 x, y;      /* top-left, relative to the page */
+    u16 w, h;
+    u32 node;      /* owning DOM node, 0 = none */
+    char src[HTML_URL_MAX];
+    u8 loaded;     /* 1 once its sub-document has been fetched */
+} HtmlIframe;
+
 /* A text field of a form, kept so that a click can focus it and typing can
    change what it holds.  The box itself is an ordinary block. */
 typedef struct {
@@ -130,6 +142,8 @@ typedef struct {
     HtmlBlock blocks[HTML_BLOCKS_MAX];
     HtmlImage images[HTML_IMAGES_MAX];
     int  image_count;
+    HtmlIframe iframes[HTML_IFRAMES_MAX];
+    int  iframe_count;
     HtmlField fields[HTML_FIELDS_MAX];
     int  field_count;
     char links[HTML_LINKS_MAX][HTML_URL_MAX];
