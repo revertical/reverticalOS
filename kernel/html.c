@@ -2836,19 +2836,33 @@ static int compound_match(const char *sel, int n, const char *tag,
         char kind = sel[i];
         if (kind == '.' || kind == '#') {
             i++;
-            int s = i;
-            while (i < n && is_name_char(sel[i])) i++;
-            int len = i - s;
+            char namebuf[128];
+            int nlen = 0;
+            while (i < n) {
+                if (sel[i] == '\\' && i + 1 < n) {
+                    i++;
+                    if (nlen < 127)
+                        namebuf[nlen++] = sel[i];
+                    i++;
+                } else if (is_name_char(sel[i])) {
+                    if (nlen < 127)
+                        namebuf[nlen++] = sel[i];
+                    i++;
+                } else {
+                    break;
+                }
+            }
+            int len = nlen;
             if (len <= 0)
                 return 0;
             if (kind == '.') {
-                if (!class_has(cls, sel + s, len))
+                if (!class_has(cls, namebuf, len))
                     return 0;
             } else {
                 if ((int)strlen(id) != len)
                     return 0;
                 for (int k = 0; k < len; k++)
-                    if (id[k] != sel[s + k])
+                    if (id[k] != namebuf[k])
                         return 0;
             }
         } else if (kind == '[') {
