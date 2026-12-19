@@ -13,6 +13,7 @@
 #include "assets.h"
 #include "net.h"
 #include "timer.h"
+#include "serial.h"
 #include "string.h"
 
 #define RC_BASE        "https://www.google.com/recaptcha/api2/"
@@ -85,6 +86,7 @@ static char rc_p[RC_P_MAX];
 static char rc_type[32];
 static char rc_mc_id[RC_ID_MAX];
 
+static u64 rc_t0_ms;
 static char rc_prompt[160];
 static RcMeta rc_metas[RC_MAX_METAS];
 static int rc_meta_count;
@@ -1071,6 +1073,7 @@ static int rc_apply_rresp(int root)
     rc_mc_groups_n = 0;
     rc_meta_count = 0;
     rc_meta_pos = 0;
+    rc_t0_ms = timer_ms();
 
     if (strcmp(rc_type, "dynamic") == 0 || strcmp(rc_type, "imageselect") == 0) {
         RcMeta m;
@@ -1080,6 +1083,11 @@ static int rc_apply_rresp(int root)
         rc_rows = m.rows;
         rc_cols = m.cols;
         rc_set_prompt(m.id, m.label);
+        serial_write("rc: challenge type=");
+        serial_write(rc_type);
+        serial_write(" prompt=");
+        serial_write(rc_prompt);
+        serial_write("\r\n");
         int tiles = rc_rows * rc_cols;
         if (tiles > RC_MAX_TILES) tiles = RC_MAX_TILES;
         for (int i = 0; i < tiles; i++) rc_tile_ids[i] = i;
@@ -1116,6 +1124,15 @@ static int rc_apply_rresp(int root)
         rc_rows = rc_metas[0].rows;
         rc_cols = rc_metas[0].cols;
         rc_set_prompt(rc_metas[0].id, rc_metas[0].label);
+        serial_write("rc: challenge type=");
+        serial_write(rc_type);
+        serial_write(" prompt=");
+        serial_write(rc_prompt);
+        serial_write(" rounds=");
+        char num[16];
+        rc_utoa(num, (u32)count);
+        serial_write(num);
+        serial_write("\r\n");
         rc_copy(rc_mc_id, "2", sizeof(rc_mc_id));
         return 1;
     }
@@ -1206,6 +1223,22 @@ static int rc_fetch_payload_for(int kind)
     return rc_fetch_dynamic_first();
 }
 
+/* Elapsed milliseconds since the current challenge loaded.  The server
+   expects t and ct on challenge POSTs. */
+static void rc_timing(char *t, int tmax, char *ct, int ctmax)
+{
+    u64 now = timer_ms();
+    u32 ms = now >= rc_t0_ms ? (u32)(now - rc_t0_ms) : 0;
+    char num[16];
+    rc_utoa(num, ms);
+    int n = 0;
+    t[0] = 0;
+    rc_cat(t, &n, tmax, num);
+    n = 0;
+    ct[0] = 0;
+    rc_cat(ct, &n, ctmax, num);
+}
+
 /* ---- challenge interaction ----------------------------------------------- */
 static int rc_dynamic_select(int pos)
 {
@@ -1222,11 +1255,15 @@ static int rc_dynamic_select(int pos)
     rc_cat(ds, &dn, sizeof(ds), num);
     rc_ch(ds, &dn, sizeof(ds), ']');
 
+    char tbuf[16], ctbuf[16];
+    rc_timing(tbuf, sizeof(tbuf), ctbuf, sizeof(ctbuf));
     Form f;
     form_init(&f, rc_post, sizeof(rc_post));
     form_add(&f, "v", rc_version, 1);
     form_add(&f, "c", rc_c_token, 1);
     form_add(&f, "ds", ds, 1);
+    form_add(&f, "t", tbuf, 1);
+    form_add(&f, "ct", ctbuf, 1);
 
     int un = 0;
     rc_url[0] = 0;
@@ -1275,6 +1312,10 @@ static int rc_dynamic_select(int pos)
         return 0;
     }
     rc_composite_tile(&rep, pos);
+    serial_write("rc: dynamic sel real=");
+    rc_utoa(num, (u32)real);
+    serial_write(num);
+    serial_write("\r\n");
     rc_msg[0] = 0;
     return 1;
 }
@@ -1329,11 +1370,15 @@ static int rc_multi_next(void)
     rc_ch(ds, &dn, sizeof(ds), ']');
     rc_ch(ds, &dn, sizeof(ds), ']');
 
+    char tbuf[16], ctbuf[16];
+    rc_timing(tbuf, sizeof(tbuf), ctbuf, sizeof(ctbuf));
     Form f;
     form_init(&f, rc_post, sizeof(rc_post));
     form_add(&f, "v", rc_version, 1);
     form_add(&f, "c", rc_c_token, 1);
     form_add(&f, "ds", ds, 1);
+    form_add(&f, "t", tbuf, 1);
+    form_add(&f, "ct", ctbuf, 1);
 
     int un = 0;
     rc_url[0] = 0;
@@ -1379,7 +1424,15 @@ static int rc_multi_next(void)
     rc_meta_pos++;
     rc_rows = rc_metas[rc_meta_pos].rows;
     rc_cols = rc_metas[rc_meta_pos].cols;
+    rc_t0_ms = timer_ms();
     rc_set_prompt(rc_metas[rc_meta_pos].id, rc_metas[rc_meta_pos].label);
+    serial_write("rc: multi round ");
+    char rnum[16];
+    rc_utoa(rnum, (u32)rc_meta_pos);
+    serial_write(rnum);
+    serial_write(" prompt=");
+    serial_write(rc_prompt);
+    serial_write("\r\n");
     rc_clear_selection();
     rc_msg[0] = 0;
     return 1;
@@ -1422,7 +1475,7 @@ static int rc_build_response_json(char *out, int max)
             rc_cat(out, &n, max, num);
         }
     }
-    rc_cat(out, &n, max, "]}");
+    rc_cat(out, &n, max, "],\"e\":\"\"}");
     return n;
 }
 
@@ -1440,11 +1493,15 @@ static int rc_submit_verify(void)
         return 0;
     }
 
+    char tbuf[16], ctbuf[16];
+    rc_timing(tbuf, sizeof(tbuf), ctbuf, sizeof(ctbuf));
     Form f;
     form_init(&f, rc_post, sizeof(rc_post));
     form_add(&f, "v", rc_version, 1);
     form_add(&f, "c", rc_c_token, 1);
     form_add(&f, "response", resp, 1);
+    form_add(&f, "t", tbuf, 1);
+    form_add(&f, "ct", ctbuf, 1);
 
     int un = 0;
     rc_url[0] = 0;
@@ -1461,6 +1518,13 @@ static int rc_submit_verify(void)
         return 0;
     }
     int okflag = rj_int(root, 2, 0);
+    serial_write("rc: verify ok=");
+    char num[16];
+    rc_utoa(num, (u32)(okflag < 0 ? 0 : okflag));
+    serial_write(num);
+    serial_write(" t=");
+    serial_write(tbuf);
+    serial_write("\r\n");
     char tok[RC_TOK_MAX];
     if (okflag == 1 && rj_str(root, 1, tok, sizeof(tok)) && tok[0]) {
         rc_copy(rc_token, tok, sizeof(rc_token));
@@ -1475,6 +1539,12 @@ static int rc_submit_verify(void)
     }
     int nested = rj_find_rresp(root);
     if (nested >= 0) {
+        char ntype[32];
+        ntype[0] = 0;
+        rj_str(nested, 5, ntype, sizeof(ntype));
+        serial_write("rc: nested rresp type=");
+        serial_write(ntype);
+        serial_write("\r\n");
         if (!rc_apply_rresp(nested)) {
             rc_err("Could not start the next challenge.");
             return 0;
