@@ -2398,6 +2398,7 @@ static JsVal n_elem_click(JsVal, JsVal *, int);
 static JsVal n_elem_focus(JsVal, JsVal *, int);
 static JsVal n_elem_blur(JsVal, JsVal *, int);
 static JsVal n_elem_noop(JsVal, JsVal *, int);
+static JsVal n_elem_attach_shadow(JsVal, JsVal *, int);
 static JsVal n_elem_submit(JsVal, JsVal *, int);
 static JsVal n_elem_get_context(JsVal, JsVal *, int);
 static JsVal n_elem_to_data_url(JsVal, JsVal *, int);
@@ -3264,6 +3265,8 @@ static JsVal dom_elem_get(JsObj *o, const char *name, int *handled)
         return mk_native("toggleAttribute", n_elem_toggle_attr);
     if (strcmp(name, "getAttributeNames") == 0)
         return mk_native("getAttributeNames", n_elem_attr_names);
+    if (strcmp(name, "attachShadow") == 0)
+        return mk_native("attachShadow", n_elem_attach_shadow);
     if (strcmp(name, "appendChild") == 0)
         return mk_native("appendChild", n_elem_append_child);
     if (strcmp(name, "insertBefore") == 0)
@@ -3718,6 +3721,23 @@ static JsVal n_false_method(JsVal t, JsVal *a, int c)
 {
     (void)t; (void)a; (void)c;
     return v_bool(0);
+}
+
+static JsVal n_elem_attach_shadow(JsVal t, JsVal *a, int c)
+{
+    (void)t; (void)a; (void)c;
+    JsObj *sr = mk_obj(KJ_PLAIN);
+    if (!sr) return v_null();
+    raw_set(sr, "appendChild", mk_native("appendChild", n_elem_noop));
+    raw_set(sr, "append", mk_native("append", n_elem_noop));
+    raw_set(sr, "prepend", mk_native("prepend", n_elem_noop));
+    raw_set(sr, "querySelector", mk_native("querySelector", n_elem_noop));
+    raw_set(sr, "querySelectorAll", mk_native("querySelectorAll", n_elem_noop));
+    raw_set(sr, "innerHTML", v_str(""));
+    raw_set(sr, "mode", v_str("open"));
+    if (t.t == JV_OBJ && t.u.o)
+        raw_set(t.u.o, "shadowRoot", v_obj(sr));
+    return v_obj(sr);
 }
 
 static JsVal n_elem_noop(JsVal t, JsVal *a, int c)
