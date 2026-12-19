@@ -9091,18 +9091,39 @@ static void js_fire_script_event(int node, const char *type)
 }
 
 /* Find a clickable element under a point (browser coordinates in page space). */
+static int node_has_click_handler(int node)
+{
+    for (JsListener *l = listeners; l; l = l->next)
+        if (l->node == node && strcmp(l->type, "click") == 0)
+            return 1;
+    JsVal o = dom_mk_node(node);
+    if (o.t == JV_OBJ && o.u.o) {
+        JsVal h = raw_get(o.u.o, "onclick");
+        if (is_callable(h))
+            return 1;
+    }
+    return 0;
+}
+
 int js_dom_click_at(int px, int py)
 {
     if (!js_started || js_failed) return 0;
-    if (grecaptcha_widget_node >= 0) {
-        int x = 0, y = 0, w = 0, h = 0;
-        html_dom_box(grecaptcha_widget_node, &x, &y, &w, &h);
-        if (w > 0 && h > 0 && px >= x && px < x + w && py >= y && py < y + h) {
-            js_recaptcha_click();
-            return 1;
-        }
+    /* Walk up from the topmost element under the point so a click on a
+       child (an icon or label) still reaches the ancestor that registered
+       the listener, e.g. the reCAPTCHA anchor box. */
+    int node = html_dom_hit(px, py);
+    int target = -1;
+    for (int guard = 0; guard < 64 && node > 0; guard++) {
+        if (node_has_click_handler(node)) { target = node; break; }
+        node = html_dom_parent(node);
     }
-    /* Any element with an onclick handler */
+    if (target > 0) {
+        dispatch_event(target, "click", 1);
+        js_drain_microtasks();
+        if (js_exc) { js_exc = 0; }
+        return 1;
+    }
+    /* Fallback: any element with an onclick handler. */
     int best = -1;
     for (int i = 1; i < JS_DOM_CACHE_MAX; i++) {
         JsObj *o = dom_cache[i];
