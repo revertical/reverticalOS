@@ -28,7 +28,11 @@
 #define DNS_CACHE 8
 #define TCP_CONNS 8
 #define TCP_RXMAX 8192
-#define TCP_TXMAX 4096
+/* Large enough for one TLS record plus a request head/body burst without
+   falling out of the retransmission window.  Anything sent without a copy
+   here cannot be retransmitted, and a dropped tail stalls the request until
+   its timeout fires. */
+#define TCP_TXMAX 65536
 
 static NetIf *ifs[NET_MAX_IFS];
 static int if_count;
@@ -1103,15 +1107,21 @@ static void tcp_input(NetIf *ifp, const u8 *ip, const u8 *tcp, u32 len)
         /* Retire the bytes the peer has acknowledged. */
         u32 ack = rd32(tcp + 8);
         if (c->state != TS_SYN_SENT && ack > c->snd_una) {
+            if (ack > c->snd_nxt)
+                ack = c->snd_nxt;
             u32 adv = ack - c->snd_una;
-            if (adv > (u32)c->txlen)
-                adv = (u32)c->txlen;
-            if (adv) {
-                memmove(c->tx, c->tx + adv, (size_t)(c->txlen - (int)adv));
-                c->txlen -= (int)adv;
-                c->snd_una += adv;
+            int drop = adv > (u32)c->txlen ? c->txlen : (int)adv;
+            if (drop) {
+                memmove(c->tx, c->tx + drop, (size_t)(c->txlen - drop));
+                c->txlen -= drop;
                 c->tx_ms = timer_ms();
             }
+            /* Advance to the actual ACK even if it acknowledged bytes that
+               were sent without room in the retransmit buffer (a request
+               larger than TCP_TXMAX).  Keeping snd_una behind would make
+               the next ACK look like a huge cumulative advance and corrupt
+               the retransmit window. */
+            c->snd_una = ack;
         }
     }
 
