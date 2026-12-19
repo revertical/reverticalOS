@@ -1483,6 +1483,9 @@ static int rc_submit_verify(void)
 {
     char json[4096];
     int jn = rc_build_response_json(json, sizeof(json));
+    serial_write("rc: verify json=");
+    serial_write(json);
+    serial_write("\r\n");
     if (jn <= 0) {
         rc_err("Nothing selected.");
         return 0;
